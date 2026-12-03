@@ -29,8 +29,9 @@ const grab = (name) => {
   if (end < 0) throw new Error("no top-level close for " + name);
   return lines.slice(start, end + 1).join("\n");
 };
-// rewriteFocusBlockPrerequisites needs stripAllSubsectionsNamed, which needs findMatchingBrace.
-const make = new Function(`${grab("findMatchingBrace")}\n${grab("stripAllSubsectionsNamed")}\n${grab("rewriteFocusBlockPrerequisites")}\nreturn { rewriteFocusBlockPrerequisites };`);
+// rewriteFocusBlockPrerequisites needs stripAllSubsectionsNamed, which finds its sections with findFocusSections
+// (#second-section-on-one-line), which needs maskPdxComments and findMatchingBrace.
+const make = new Function(`${grab("findMatchingBrace")}\n${grab("maskPdxComments")}\n${grab("findFocusSections")}\n${grab("stripAllSubsectionsNamed")}\n${grab("rewriteFocusBlockPrerequisites")}\nreturn { rewriteFocusBlockPrerequisites };`);
 const { rewriteFocusBlockPrerequisites } = make();
 
 // A REAL Millennium Dawn focus (israel_tree.txt): requires ISR_un_inspections AND (atheism OR religion) — two

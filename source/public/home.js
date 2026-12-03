@@ -11,6 +11,26 @@
     return localStorage.getItem("activeModPath") || "";
   }
 
+  // ⛔ #home-says-read-only-while-vanilla-editing-is-on — the allow-vanilla-edits answer, the one the "⚠ Vanilla editing is ON" line
+  // reads (initVanillaEditToggle). With it on, the badge still said "Vanilla (Read-Only)" and the progress line "read-only" beside
+  // that line, while every page's Save wrote into the game's own files (#a-label-never-says-read-only-while-save-writes).
+  let vanillaEditsAllowed = false;
+  const vanillaEditsWatchers = [];
+  function setVanillaEditsAllowed(on) {
+    vanillaEditsAllowed = !!on;
+    for (const fn of vanillaEditsWatchers) { try { fn(); } catch (_) {} }
+  }
+  /** The progress line while the base game's own files are selected, as the switch says. */
+  function vanillaHealthWords() {
+    return vanillaEditsAllowed
+      ? "Viewing the base game's own files, and vanilla editing is ON: what you save is written into them. Switch to your mod to track progress."
+      : "Viewing vanilla game files (read-only) — switch to your mod to track progress.";
+  }
+  vanillaEditsWatchers.push(() => {
+    const health = $("modProgressHealth");
+    if (health && health.dataset.vanilla === "1") health.textContent = vanillaHealthWords();
+  });
+
   async function initModSelector() {
     const sel = $("homeModSelector");
     const badge = $("modStatusBadge");
@@ -41,6 +61,8 @@
         o.value = m.path;
         o.textContent = m.name || m.path.split(/[\\/]/).pop();
         if (m.isVanilla) o.dataset.vanilla = "1";
+        // ⛔ #first-run-lands-on-a-workshop-download — the server's flag, from the test every save refuses a download by.
+        if (m.isWorkshop) o.dataset.workshop = "1";
         if (normalizePath(m.path) === normalizePath(getActiveModPath())) {
           o.selected = true;
         }
@@ -63,16 +85,28 @@
 
       // Default fallback if no active mod is remembered
       if (!getActiveModPath() && mods.length > 0) {
-        const nonVanilla = mods.find((m) => !m.isVanilla);
-        const fallback = nonVanilla || mods[0];
-        localStorage.setItem("activeModPath", fallback.path);
-        sel.value = fallback.path;
+        // ⛔ #first-run-lands-on-a-workshop-download — NEVER A STEAM WORKSHOP DOWNLOAD. The list puts the Workshop first, and this
+        // took the first row that was not vanilla, so a new user's workspace was someone else's download, called "Modded
+        // Workspace", with the "Create a New Mod" card unlit. The user's own mod, else the base game's files (read-only, which
+        // lights that card); with neither (no game found, nothing of their own) nothing is chosen rather than a download.
+        const own = mods.find((m) => !m.isVanilla && !m.isWorkshop);
+        const fallback = own || mods.find((m) => m.isVanilla) || null;
+        if (fallback) {
+          localStorage.setItem("activeModPath", fallback.path);
+          sel.value = fallback.path;
+        } else {
+          const o = document.createElement("option");
+          o.value = "";
+          o.textContent = "-- Choose a mod --";
+          sel.insertBefore(o, sel.firstChild);
+          sel.value = "";
+        }
       }
 
       function updateStatus() {
         const activePath = sel.value;
         localStorage.setItem("activeModPath", activePath);
-        pathText.textContent = `Active path: ${activePath}`;
+        pathText.textContent = `Active path: ${activePath || "none"}`;
 
         const selectedOption = sel.options[sel.selectedIndex];
         // Vanilla/read-only = the active path IS the game root (from the server's flagged entry), or the
@@ -80,18 +114,35 @@
         // mislabels real mods like "Vanilla Plus" as read-only and re-lights the first-run hero.
         const isVanilla = (!!vanillaPath && normalizePath(activePath) === normalizePath(vanillaPath))
           || (selectedOption && selectedOption.dataset.vanilla === "1");
+        // A Steam Workshop download is the modder's to edit (#a-workshop-download-is-the-users-to-edit): the badge says Steam may put back its files.
+        const isWorkshop = !!(selectedOption && selectedOption.dataset.workshop === "1");
+        badge.title = !isVanilla && isWorkshop
+          ? "A Steam Workshop download: you can edit it, but Steam puts its author's files back whenever the author updates it, and "
+            + "unsubscribing deletes it. Keep a copy of what you change."
+          : "";
 
         if (isVanilla) {
-          badge.textContent = "Vanilla (Read-Only)";
+          badge.textContent = vanillaEditsAllowed ? "Vanilla (Editing ON)" : "Vanilla (Read-Only)"; // #home-says-read-only-while-vanilla-editing-is-on
+          badge.className = "mod-status-badge vanilla";
+        } else if (isWorkshop) {
+          badge.textContent = "Workshop download";
+          badge.className = "mod-status-badge";
+        } else if (!activePath) {
+          badge.textContent = "No mod chosen";
           badge.className = "mod-status-badge vanilla";
         } else {
           badge.textContent = "Modded Workspace";
           badge.className = "mod-status-badge";
         }
+        // The "Create a New Mod" card follows the badge, here, as the badge changes. The page's own change listener (DOMContentLoaded
+        // below) is added before this one, so it read the badge of the PREVIOUS pick: picked by hand, the base game or a download
+        // left the card unlit and the modder's own mod lit it. And with nothing chosen nothing else lights it.
+        reflectFirstRun();
       }
 
       sel.addEventListener("change", updateStatus);
       updateStatus();
+      vanillaEditsWatchers.push(updateStatus); // the badge follows the switch's answer when it comes, and when it changes
 
     } catch (err) {
       console.error("Failed to load mod catalog:", err);
@@ -145,9 +196,10 @@
         // doubles as the next-step prompt; non-zero read "Open …".
         return `<a class="mp-stat ${n ? "" : "is-zero"}" href="${escAttr(s.href)}" title="${escAttr(verb)} in this mod"><span class="mp-num">${n}</span> ${s.icon} ${label}</a>`;
       }).join("");
+      health.dataset.vanilla = data.isVanilla ? "1" : "";
       if (data.isVanilla) {
         health.className = "mod-progress-health mp-health-muted";
-        health.textContent = "Viewing vanilla game files (read-only) — switch to your mod to track progress.";
+        health.textContent = vanillaHealthWords();
       } else {
         const errs = c.errors || 0, warns = c.warnings || 0;
         // The "open Mod Health" phrase is a real link to the fixer (counts are numbers → safe innerHTML).
@@ -510,16 +562,20 @@
         toggle.checked = Boolean(d && d.allowed);
         if (toggle.checked) setStatus("⚠ Vanilla editing is ON — Nova can write into your real game files. It resets to OFF next launch.", "warn");
         else setStatus("Vanilla editing is off — Nova only writes into mods (recommended).", "info");
+        setVanillaEditsAllowed(toggle.checked); // #home-says-read-only-while-vanilla-editing-is-on
       })
       .catch(() => {});
 
     toggle.addEventListener("change", async () => {
       const allowed = toggle.checked;
       if (allowed) {
+        // ⛔ #verify-integrity-leaves-what-nova-adds (MW-3) — Verify puts back what the game ships and leaves the rest: see map.js's Save confirm. This switch opens every page, not the map alone, so it names the new files they add (a new event saved on the base game goes into a new events/custom_events.txt by default; one saved into a file the game ships is put back by Verify)
         const okConfirm = window.confirm(
           "Allow editing the real Hearts of Iron IV game files?\n\n" +
           "Nova will be able to write directly into your installed game (not just mods). " +
-          "Changes to vanilla files can affect every save and are undone by Steam's 'Verify integrity of game files'.\n\n" +
+          "Changes to vanilla files can affect every save. Steam's 'Verify integrity of game files' restores the files the game ships with, but a file Nova adds there stays until you delete it. " +
+          "That includes the new files any page saves there: an event, decision, national spirit or character file, a new state, country, flag, strategic region or supply area, " +
+          "and the files that name them. They load under every mod until you delete them by hand.\n\n" +
           "Only do this if you know what you're doing. Turn it on?"
         );
         if (!okConfirm) { toggle.checked = false; return; }
@@ -534,6 +590,7 @@
         toggle.checked = Boolean(d.allowed);
         if (d.allowed) setStatus("⚠ Vanilla editing is ON — Nova can now write into your real game files. It resets to OFF next launch.", "warn");
         else setStatus("Vanilla editing is off. Nova will only write into mods.", "info");
+        setVanillaEditsAllowed(d.allowed); // #home-says-read-only-while-vanilla-editing-is-on
       } catch (e) {
         toggle.checked = false;
         setStatus("Couldn't update setting: " + (e.message || e), "warn");

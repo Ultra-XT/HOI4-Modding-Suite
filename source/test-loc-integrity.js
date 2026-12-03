@@ -55,6 +55,20 @@ check("french header file → no problem (l_<any-language> counts)", !byFile("fr
 check("American 'localization' folder is scanned too, valid header → no problem", !byFile("us_l_english.yml"), JSON.stringify(byFile("us_l_english.yml")));
 check("comments-only file (no header, no keys) → NOT flagged (can't tell, don't cry wolf)", !byFile("commentsonly_l_english.yml"), JSON.stringify(byFile("commentsonly_l_english.yml")));
 check("exactly 2 errors + 1 warning total", res.problems.filter((p) => p.severity === "error").length === 2 && res.problems.filter((p) => p.severity === "warning").length === 1, JSON.stringify(res.problems.map((p) => [p.file, p.severity])));
+
+// ⛔ #the-crash-card-and-the-list-disagreed-about-the-bom — ONE PAGE, ONE ANSWER ABOUT THE SAME FILE. The "Will it crash?" card
+// shows this scan's no_bom row; Mod Health's list, below it, shows mod-index's loc_missing_bom row for the same file, with the
+// "Add the BOM" button. The card said "most HOI4 setups still read it" while the list said "HOI4 won't read it". The sentence that
+// says whether the game reads the file is DERIVED from the list's own message, so whichever way it is worded the two must agree.
+{
+  const { buildModIndex } = require("./mod-index.js");
+  const listRow = (buildModIndex(mod, {}).problems || []).find((p) => p.rule === "loc_missing_bom" && String(p.file).endsWith("nobom_l_english.yml"));
+  const cardRow = byFile("nobom_l_english.yml");
+  const verdict = listRow ? (String(listRow.message).split(/(?<=\.)\s+/).find((s) => /\bHOI4\b/.test(s)) || "") : "";
+  check("THE CONTROL: the list reports the same file, with a sentence on what HOI4 does with it", !!listRow && verdict.length > 10, listRow && listRow.message);
+  check("⭐⭐ the crash card says that same sentence", !!cardRow && !!verdict && String(cardRow.message).includes(verdict), cardRow && cardRow.message);
+  check("…and does not say the game still reads the file", !!cardRow && !/still read/i.test(cardRow.message), cardRow && cardRow.message);
+}
 check("a no-mod path → empty, no throw", scanLocalizationIntegrity("").scanned === 0);
 
 try { fs.rmSync(mod, { recursive: true, force: true }); } catch (_) {}

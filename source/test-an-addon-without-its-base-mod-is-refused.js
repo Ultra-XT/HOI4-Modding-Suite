@@ -60,17 +60,25 @@ function mkMod(name, extra) {
 
     console.log("1. Declared and resolved are told apart");
     rec("there is a declaredDependencyNames helper", /function declaredDependencyNames\(activeRoot\)/.test(SERVER));
+    // (with a third parameter since the new-storyline wizard asks it about a mod not written yet, by the base mod names its form gives)
     rec("…and a baseGuiSourceRoots that reports what is missing",
-      /function baseGuiSourceRoots\(modRoot, gameRoot\)/.test(SERVER));
-    rec("…flagging ONLY declared-but-none-resolved",
+      /function baseGuiSourceRoots\(modRoot, gameRoot\b/.test(SERVER));
+    // #an-addon-of-an-addon-reads-the-mod-under-it — at the top; a mod of the chain missing what IT depends on is refused too
+    // (test-an-addon-of-an-addon-reads-the-mod-under-it.js pins that one by request).
+    rec("…flagging declared-but-none-resolved",
       /\(declared\.length && resolved\.length === 0\) \? declared : \[\]/.test(SERVER),
       "a mod that declares nothing must keep falling back to vanilla, which is correct for it");
     // ⭐ DERIVED: every base-copy site must use it, not a hand-kept list of endpoints.
     const uses = (SERVER.match(/baseGuiSourceRoots\(modRoot, gameRoot\)/g) || []).length;
-    const raws = (SERVER.match(/\[\.\.\.resolveDependencyRootsForAssets\(modRoot\), gameRoot\]/g) || []).length;
+    // #an-addon-of-an-addon-reads-the-mod-under-it — whatever the game root's variable is called: addGridboxesForNewTechs' folder
+    // pick spelled it gameRootForPick, which the old pattern never matched, so it kept reading the declared names alone.
+    // …and whatever the mod's: the research-background upload's reset spelled it activeRoot. A copy list built from a variable
+    // first (`const baseRoots = [...depRoots, gameRoot]`, the tab reorder's) is the same list by hand.
+    const raws = (SERVER.match(/\[\.\.\.resolveDependencyRootsForAssets\(\w+\),\s*\w+\]/g) || []).length
+      + (SERVER.match(/\bbaseRoots\s*=\s*\[\.\.\./g) || []).length;
     rec("every base-copy site goes through it", uses >= 4, uses + " sites");
     rec("…and none still builds the roots by hand", raws === 0, raws + " left");
-    rec("the refusal is worded in one place", /function baseModMissingError\(missing, what\)/.test(SERVER),
+    rec("the refusal is worded in one place", /function baseModMissingError\(missing, what\b/.test(SERVER),
       "four sites throwing four different messages is how the wording drifts");
 
     console.log("\n2. Runtime — the three outcomes");

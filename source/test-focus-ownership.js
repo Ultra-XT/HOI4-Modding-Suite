@@ -76,7 +76,10 @@ const tree2 = `focus_tree = {
 }
 
 // --- Case 3: real Hellenic Ascendancy focus tree (19 focuses) ---
-const HELLENIC_TREE = require("path").join(require("os").homedir(), "OneDrive", "Documents", "Paradox Interactive", "Hearts of Iron IV", "mod", "hellenic_ascendancy", "common", "national_focus", "hellenic_ascendancy_focus_tree.txt");
+// Read only, from either Documents folder: on 2026-12-01 this machine had no OneDrive folder, where it was looked for alone.
+const HELLENIC_TREE = [["OneDrive", "Documents"], ["Documents"]]
+  .map((d) => require("path").join(require("os").homedir(), ...d, "Paradox Interactive", "Hearts of Iron IV", "mod", "hellenic_ascendancy", "common", "national_focus", "hellenic_ascendancy_focus_tree.txt"))
+  .find((p) => fs.existsSync(p)) || "";
 if (fs.existsSync(HELLENIC_TREE)) {
   const orig = fs.readFileSync(HELLENIC_TREE, "utf8");
   const idsBefore = focusIds(orig);

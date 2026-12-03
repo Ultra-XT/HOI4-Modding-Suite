@@ -103,11 +103,21 @@ function part2() {
     // ⭐ It must be read on the SUCCESS path. Reading it only inside catch() would never fire: the server
     // answers 200 with the warning attached, so `res.ok` is true and `data.error` is undefined.
     const at = CODE.indexOf('status.textContent = "✓ Added to "');
-    const before = at === -1 ? "" : CODE.slice(Math.max(0, at - 700), at);
-    rec("…on the success path, before the tick", /data\.refWarning/.test(before), "read too late to matter");
+    const sent = at === -1 ? -1 : CODE.lastIndexOf('fetch("/api/history/set-startup"', at);
+    // #an-add-the-inherited-history-has-copies-it — an `unchanged` branch now sits between this read and the tick, with a
+    // `return;` of its own. So the read is the last `if` on refWarning between the request and the tick, and the return
+    // looked for below is the one in that if's own block: any `return;` after the read no longer proves it.
+    let ifAt = -1, open = -1;
+    for (const m of CODE.slice(0, Math.max(0, at)).matchAll(/if \([^{;]*data\.refWarning[^{;]*\)\s*\{/g)) { ifAt = m.index; open = m.index + m[0].length - 1; }
+    rec("…on the success path, before the tick", sent !== -1 && ifAt > sent, "read too late to matter");
     // And it must stop the rescan: mod-index's grant walk finds the add_ideas line in the dead file, so a
     // rescan would report the problem fixed and contradict the warning printed a line above it.
-    rec("…and suppresses the rescan", /return;/.test(before.slice(before.indexOf("data.refWarning"))), "rescans anyway");
+    let close = -1;
+    for (let i = open, d = 0; open !== -1 && i < CODE.length; i++) {
+      if (CODE[i] === "{") d++;
+      else if (CODE[i] === "}" && --d === 0) { close = i; break; }
+    }
+    rec("…and suppresses the rescan", close !== -1 && /return;/.test(CODE.slice(open, close)), "rescans anyway");
   }
 
   console.log("\n[why this page needs its own read] it has no automatic drain");

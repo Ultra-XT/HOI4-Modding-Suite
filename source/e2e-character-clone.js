@@ -1,6 +1,18 @@
 // Verifies the Character Maker's "Duplicate" button: with a character in the form, Duplicate makes an
 // editable copy — fresh "<token>_copy" + "(copy)" name — leaving the rest of the form intact, so Save
 // creates a NEW character (original untouched). Run: node e2e-character-clone.js
+//
+// The page works in a mod of its own. Duplicate is one of the write controls the page greys out on the base game's files
+// while vanilla editing is off, and since #first-run-lands-on-a-workshop-download a fresh page with no mod of its own lands
+// there (never in a Steam Workshop download, someone else's mod): this test once relied on whatever mod came first, and
+// every Duplicate click went to a disabled button. So, as e2e-character-save-deep.js does, HOI4_MODS_ROOT points at a temp
+// workspace BEFORE server.js is required, the mod lives under it, and the page is told it is the active mod.
+"use strict";
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const MODS_PARENT = fs.mkdtempSync(path.join(os.tmpdir(), "nova-modroot-"));
+process.env.HOI4_MODS_ROOT = MODS_PARENT;
 const { chromium } = require("playwright");
 const { createApp } = require("./server.js");
 
@@ -11,19 +23,29 @@ const ok = (c, m, x) => { if (c) console.log("  ok  " + m); else { console.error
 
 (async () => {
   console.log("=== CHARACTER CLONE E2E ===");
+  const mod = fs.mkdtempSync(path.join(MODS_PARENT, "charclone-"));
+  fs.writeFileSync(path.join(mod, "descriptor.mod"), 'name="Nova Character Clone E2E"\n');
   const app = createApp();
   const server = await new Promise((res) => { const s = app.listen(PORT, () => res(s)); });
   const browser = await chromium.launch();
   const ctx = await browser.newContext({ viewport: { width: 1400, height: 950 } });
-  await ctx.addInitScript(() => { try { localStorage.setItem("nova_seen_welcome", "1"); localStorage.setItem("hoi4_help_dismissed", "1"); } catch (_) {} });
+  await ctx.addInitScript((m) => { try { localStorage.setItem("activeModPath", m); localStorage.setItem("nova_seen_welcome", "1"); localStorage.setItem("hoi4_help_dismissed", "1"); } catch (_) {} }, mod);
   const page = await ctx.newPage();
   const errs = [];
   page.on("pageerror", (e) => errs.push(String(e.message || e)));
+  await page.route("**/api/mods/list", (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ mods: [{ path: mod, name: "Nova Character Clone E2E" }] }) }));
 
   try {
     await page.goto(`${BASE}/characters.html`, { waitUntil: "domcontentloaded" });
     await page.waitForSelector("#duplicateCharBtn", { timeout: 10000 });
     ok(true, "Duplicate button is present");
+    const enabled = await page.waitForFunction(() => { const b = document.getElementById("duplicateCharBtn"); return !!b && !b.disabled; }, null, { timeout: 10000 }).then(() => true, () => false);
+    ok(enabled, "Duplicate is enabled in the test's own mod (it is greyed out only on read-only game files)");
+    // The page's startup ENDS by blanking the form: newChar() runs after the mod selector, the advisor slots and the character
+    // list have loaded. Under load that can land after Duplicate is already enabled and wipe a token the test has typed, which
+    // once made the second Duplicate below read ''. So wait for the blank form's own status line, written by that last step.
+    const settled = await page.waitForFunction(() => /New character/.test((document.getElementById("charStatus") || {}).textContent || ""), null, { timeout: 30000 }).then(() => true, () => false);
+    ok(settled, "the page has finished starting up (the blank form's status line is showing)");
 
     const warned = await page.evaluate(() => {
       window.__msg = null; window.nbAlert = (m) => { window.__msg = m; };
@@ -60,6 +82,7 @@ const ok = (c, m, x) => { if (c) console.log("  ok  " + m); else { console.error
   } finally {
     await browser.close();
     server.close();
+    try { fs.rmSync(MODS_PARENT, { recursive: true, force: true }); } catch (_) { /* temp: left to the OS */ }
   }
   if (failed) { console.error(`\ne2e-character-clone: ${failed} FAILED`); process.exit(1); }
   console.log("\ne2e-character-clone: all checks passed");

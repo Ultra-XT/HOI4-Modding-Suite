@@ -63,8 +63,11 @@ function mkMod(states, snapStates, where) {
   const dir = where === "mod" ? path.join(mod, SUB) : store;
   fs.mkdirSync(dir, { recursive: true });
   const snapPath = path.join(dir, "ZZA.json");
+  // reassignedTo: what Remove country writes when it gives the land to ZZB, which is what the live states below say. (⛔
+  // #a-restore-keeps-what-was-written-since — MOVED with that fix: without it this snapshot named no country given the land while
+  // the mod's states named ZZB, the shape of a state given to another country AFTER the removal, which Restore now leaves as it is.)
   fs.writeFileSync(snapPath, JSON.stringify({
-    tag: "ZZA", name: "Zedland", when: "2026-09-06T00:00:00.000Z",
+    tag: "ZZA", name: "Zedland", when: "2026-09-06T00:00:00.000Z", reassignedTo: "ZZB",
     states: snapStates.map((id) => ({
       id,
       originalBlock: `state = {\n\tid = ${id}\n\tname = "STATE_${id}"\n\tprovinces = { ${id}00 }\n\thistory = { owner = ZZA }\n}`,
@@ -153,12 +156,17 @@ console.log("\n[⭐ CONTROL: nothing here deletes an archive, ever]");
   rec("restoreCountry no longer unlinks the snapshot", !/unlinkSync\(snapPath\)/.test(body),
     "CLAUDE.md rule #4: never delete a backup");
   rec("…it renames it", /fs\.renameSync\(snapPath,/.test(body));
-  rec("…only when nothing failed", /if \(!failedStates\.length\)/.test(body));
+  // (⛔ #a-restore-keeps-what-was-written-since, WTS-2 — MOVED with that fix: a history file Restore could not take out of the mod is
+  // something left to retry too, so "nothing failed" now names it beside the states)
+  rec("…only when nothing failed", /if \(!failedStates\.length && !historyStuck\.length\)/.test(body));
   rec("…and if the move itself fails, it leaves the archive alone rather than deleting it",
     /never fall back to deleting/.test(body) || /catch \(_\) \{ archived = ""; \}/.test(body));
   // The stub-removal unlink is a DIFFERENT thing and must stay: it removes Nova's own placeholder so the
-  // dependency's file shows through again.
-  rec("…while the base-origin stub removal is untouched", /else \{ try \{ fs\.unlinkSync\(p\); \} catch \(_\) \{\} \}/.test(body),
+  // dependency's file shows through again. (⛔ #a-restore-keeps-what-was-written-since, WTS-2 — MOVED with that fix: it is now taken only
+  // for the stub THIS removal wrote, read first, and backed up before it goes, as deleteState removes a file; anything else written into
+  // that file since leaves the mod by a move, test-a-restore-moves-out-a-history-written-since.js)
+  rec("…while the base-origin stub removal stays, for this removal's own stub, backed up first",
+    /\} else if \(ours\) \{\s*backupAssetBeforeOverwrite\(p, "map-restoreCountry"\);\s*try \{ fs\.unlinkSync\(p\); \}/.test(body),
     "that unlink restores the overlay and is not a backup");
 }
 

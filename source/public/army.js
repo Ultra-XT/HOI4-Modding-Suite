@@ -233,7 +233,16 @@
       // appeared over any mod the user happened to call "Vanilla Plus" or "Improved Vanilla". The flag is
       // set from the server's path-based `isVanilla` where the options are built.
       const vOpt = sel.options[sel.selectedIndex];
-      banner.style.display = (vOpt && vOpt.dataset.vanilla === "1") ? "" : "none";
+      const onVanilla = !!(vOpt && vOpt.dataset.vanilla === "1");
+      banner.style.display = onVanilla ? "" : "none";
+      // ⛔ #a-label-never-says-read-only-while-save-writes — this page never asked whether "Allow editing vanilla game files" is
+      // on, so it called the game read-only while its saves wrote into it. Asked only when the game is selected, and not awaited:
+      // the selector's own listener below must not wait on it.
+      if (onVanilla && typeof window.novaVanillaBanner === "function") {
+        fetch("/api/settings/allow-vanilla-edits").then((r) => r.json())
+          .then((s) => window.novaVanillaBanner(banner, { editsAllowed: !!(s && s.allowed === true) }))
+          .catch(() => {});
+      }
     }
     sel.addEventListener("change", () => {
       // Ask BEFORE persisting the new mod. Persist-then-reload let the user cancel the browser's
@@ -785,7 +794,11 @@
       const d = await fetch("/api/army/stockpile", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ modPath: modPath(), tag: S.country, entries }) }).then((r) => r.json());
       if (d && d.ok) {
         S._spSavedCount = d.count;
-        if (st) { st.style.color = (d.warnings || []).length ? "#d29922" : "#3fb950"; st.textContent = `✓ Saved ${d.count} ${d.count === 1 ? "entry" : "entries"} → ${d.file}`; }
+        // #a-history-edit-that-changes-nothing-writes-nothing — `unchanged`: the history already held exactly this stockpile.
+        if (st) {
+          st.style.color = (d.warnings || []).length ? "#d29922" : d.unchanged ? "#8b949e" : "#3fb950";
+          st.textContent = d.unchanged ? "Nothing changed — nothing was written." : `✓ Saved ${d.count} ${d.count === 1 ? "entry" : "entries"} → ${d.file}`;
+        }
         // The dangling-design warning: the entry saved fine and hands the country nothing.
         // #warnings-were-computed-and-thrown-away
         showSaveWarnings("spStatus", d.warnings);
@@ -2706,7 +2719,13 @@
       // Set the ✓ AFTER the reload re-renders the editor — setting it before left a message the re-render
       // instantly wiped, so the user couldn't tell the save happened. #save-feedback
       const st2 = $("eqSaveStatus");
-      if (st2) { st2.style.color = "#3fb950"; st2.textContent = "✓ Saved → " + d.file; }
+      // #an-equipment-save-writes-no-name-it-had — `unchanged`: no stat and no name differed, and the server wrote nothing.
+      // ⛔ #a-save-names-the-files-it-wrote — …and otherwise the files it did write: the equipment's (`writtenTo`, null when its block
+      // said the same already) and the localisation file the name went into (`nameWrittenTo`). A rename in an add-on writes only the
+      // name, and this said "✓ Saved → MD_infantry_equipment.txt", a file the add-on does not have. (`file`: an answer without them.)
+      const eqFile = "writtenTo" in d ? d.writtenTo : d.file, nameFile = d.nameWrittenTo || "";
+      const saved = eqFile && nameFile ? `✓ Saved → ${eqFile} · name → ${nameFile}` : nameFile ? `✓ Name saved → ${nameFile}` : `✓ Saved → ${eqFile || d.file}`;
+      if (st2) { st2.style.color = d.unchanged ? "#8b949e" : "#3fb950"; st2.textContent = d.unchanged ? "Nothing changed — nothing was written." : saved; }
     } catch (e) { if (st) { st.style.color = "#f85149"; st.textContent = "✗ " + (e.message || e); } }
     finally { btn.disabled = false; btn.textContent = orig; }
   }
@@ -3366,9 +3385,11 @@
     // #an-upgrade-attached-to-nothing — the list of this mod's own equipment, which is the only thing an
     // upgrade can be attached to (a mod file replaces a vanilla common/ file of the same name wholesale).
     // Fetched after the first render so a slow catalogue never delays the form.
+    // #an-upgrade-is-offered-only-what-it-can-attach-to — `ownFile`, not `isMod`: in an add-on, isMod is true of every base-mod
+    // row, and the save refuses each one ("its file … is not in this mod").
     fetch("/api/equipment/list?modPath=" + encodeURIComponent(modPath())).then((r) => r.json()).then((d) => {
       if (!d || !d.ok || !S.upgDraft) return;
-      S.upgAttachable = (d.equipment || []).filter((e) => e && e.isMod && e.id).map((e) => ({ id: e.id, name: e.name || "" }));
+      S.upgAttachable = (d.equipment || []).filter((e) => e && e.ownFile && e.id).map((e) => ({ id: e.id, name: e.name || "" }));
       if ($("upgAttachBox")) renderUpgradeAttachList();
     }).catch(() => {});
   }
@@ -3377,7 +3398,7 @@
     const list = S.upgAttachable;
     if (!Array.isArray(list)) { box.innerHTML = '<div class="army-empty">Loading this mod’s equipment…</div>'; return; }
     if (!list.length) {
-      box.innerHTML = '<div class="army-empty">This mod has no equipment of its own yet. Make a family first — an upgrade can only be attached to equipment the mod owns, because a mod file replaces a base-game one of the same name wholesale.</div>';
+      box.innerHTML = '<div class="army-empty">This mod has no equipment file of its own yet. Make a family first — an upgrade can only be attached to equipment in the mod’s own files, because a mod file replaces the base game’s or base mod’s file of the same name wholesale.</div>';
       return;
     }
     const sel = new Set(S.upgDraft.attachTo || []);
@@ -3894,7 +3915,10 @@
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ modPath: modPath(), id: archId, missions: picked }),
       }).then((x) => x.json());
-      if (r && r.ok) {
+      if (r && r.ok && r.unchanged) {
+        // #save-roles-with-no-change-copies-the-base-file — the boxes are the roles the airframe already has: nothing was written.
+        if (status) { status.style.color = "#8b949e"; status.textContent = "Nothing changed — nothing was written."; }
+      } else if (r && r.ok) {
         if (status) { status.style.color = "#3fb950"; status.textContent = "✓ Saved to the mod."; }
         const arch = S.equip.all.find((eq) => eq.id === archId); if (arch) arch.missions = (r.missions || []).slice();
       } else if (status) { status.style.color = "#f85149"; status.textContent = (r && r.error) || "Save failed."; }
@@ -5010,7 +5034,7 @@
       // / setUnsaved) against it would plant THIS save's filename into the WRONG model — and a later save of that
       // country would then POST its OOB with the wrong `file`, writing it into this country's units file. Bail like
       // deployDivisions does. The finally still resets the button + _armySaving. #toctou
-      if (S.model !== modelAtRequest) { if (statusEl) { statusEl.style.color = "#8b949e"; statusEl.textContent = "Saved — country changed while saving, so this result applies to the previous country."; } return; }
+      if (S.model !== modelAtRequest) { if (statusEl) { statusEl.style.color = "#8b949e"; statusEl.textContent = d.unchanged ? "Nothing changed in the previous country's army — nothing was written." : "Saved — country changed while saving, so this result applies to the previous country."; } return; }
       S.model.file = d.file || S.model.file;
       // The file now reflects the current names, so each template's stable identity re-syncs to its saved
       // name — otherwise a SECOND rename would carry a stale _origName and miss its (now renamed) block. #tpl-identity
@@ -5021,7 +5045,15 @@
       S.model.templates.forEach((t) => { t._dirty = false; t._origName = t.name || ""; });
       S.model.divisions.forEach((dv) => { if (dv) delete dv._dirty; });
       setUnsaved(false);
-      if (statusEl) {
+      // #an-army-save-that-changes-nothing-writes-nothing — the server wrote nothing (`unchanged`): the merge came out as the file
+      // already was. So there is no file to name, nothing this Save wired, and no new version for the DLC variants to lack. The
+      // line below said "✓ Saved 0 templates + 0 divisions → ABK_nova.txt." for a file that exists nowhere, and for Germany that
+      // GER_1936_nsb.txt "still has the old version" of a Save that changed nothing. The bookkeeping above still runs: the model
+      // is what the file holds.
+      if (statusEl && d.unchanged) {
+        statusEl.style.color = "#8b949e";
+        statusEl.textContent = "Nothing changed — nothing was written.";
+      } else if (statusEl) {
         statusEl.style.color = dupWarn ? "#d29922" : "#3fb950";
         statusEl.textContent = dupWarn || (`✓ Saved ${pl(templates.length, "template")} + ${pl(S.model.divisions.length, "division")} → ${d.file}` + (d.oobWired ? " (wired)." : "."));
         // A names group the game cannot resolve leaves the divisions unnamed (#division-names-group-undefined),

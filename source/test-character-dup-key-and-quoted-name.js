@@ -92,13 +92,24 @@ const server = app.listen(PORT, async () => {
       !!gen && /politically_connected/.test(String(gen.generalTraits || "")), gen && gen.generalTraits);
 
     console.log("\n[the damage] a plain open-and-Save must not change the value");
+    const beforeAdv = read();
     let r = await post("/api/characters/save", Object.assign({}, adv, {
       modPath: MOD, file: FILE, token: "dup_advisor",
     }));
     rec("the advisor re-saved", r.s === 200 && r.b && r.b.ok !== false, r.b || r.s);
     const afterAdv = read();
-    rec("the surviving cost is 200, the value the game used", /cost\s*=\s*200/.test(afterAdv), afterAdv.slice(0, 500));
-    rec("…and it is not the shadowed 100", !/cost\s*=\s*100\b/.test(afterAdv), afterAdv.slice(0, 500));
+    // #a-character-save-that-changes-nothing-writes-nothing — a Save that changed nothing now leaves the file exactly as it
+    // was, both cost lines with it, and the game reads the last, 200, as it always did. This asserted the collapse to one
+    // `cost = 200` on that Save, because the comparison could not yet see the pair as unchanged; the collapse is what an
+    // EDIT does, so it is asserted on one, as the general's traits below always were.
+    rec("a no-edit Save leaves the file exactly as it was", afterAdv === beforeAdv, afterAdv.slice(0, 500));
+    r = await post("/api/characters/save", Object.assign({}, adv, {
+      modPath: MOD, file: FILE, token: "dup_advisor", name: "Dup Advisor Renamed",
+    }));
+    rec("an EDIT to the advisor saved", r.s === 200 && r.b && r.b.ok !== false, r.b || r.s);
+    const editedAdv = read();
+    rec("the surviving cost is 200, the value the game used", /cost\s*=\s*200/.test(editedAdv), editedAdv.slice(0, 500));
+    rec("…and it is not the shadowed 100", !/cost\s*=\s*100\b/.test(editedAdv), editedAdv.slice(0, 500));
 
     r = await post("/api/characters/save", Object.assign({}, gen, {
       modPath: MOD, file: FILE, token: "dup_general",

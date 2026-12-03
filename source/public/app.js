@@ -327,10 +327,11 @@ function getSimDateString(days) {
 // "Prerequisites not completed…", and the canvas drew them greyscale.
 // #prereq-groups-go-stale — DERIVE THE GROUPS THE WAY THE WRITER DOES, FROM THE LIVE ID LIST.
 //
-// `prerequisiteGroups` is set once, by the parser, and never updated again. Everything that edits
-// prerequisites afterwards touches `focus.prerequisites` only: linking a parent pushes to it, unlinking
-// filters it, and the delete and rename passes rewrite it. So reading the groups directly means reading
-// what the file said when it was OPENED, not what it says now:
+// `prerequisiteGroups` is set once, by the parser, and only the rename pass updates it after that
+// (#rename-turns-an-or-into-an-and: filtering cannot repair a rename, because the new id is in no group and
+// would come back as an AND). Everything else that edits prerequisites touches `focus.prerequisites` only:
+// linking a parent pushes to it, unlinking filters it, and the delete pass rewrites it. So reading the
+// groups directly means reading what the file said when it was OPENED, not what it says now:
 //   · link a new parent   -> not in any group -> the simulator ignored a prerequisite the file has
 //   · unlink one          -> still in its group -> the simulator still demanded it
 //   · rename or delete it -> the group keeps the OLD id, which nothing can ever complete, so the focus
@@ -629,6 +630,12 @@ function simFocusCostWeeks(focus) {
   return Number(raw);
 }
 function simFocusTotalDays(focus) { return simFocusCostWeeks(focus) * 7; }
+/** The days the focus sidebar shows for a focus's cost (rounded: cost = 8.6 is 60), or null when it has none. #a-fractional-cost-is-read-whole */
+function _rawCostShownDays(focus) {
+  const raw = focus && focus.cost;
+  if (raw === undefined || raw === null || raw === "" || !Number.isFinite(Number(raw))) return null;
+  return Math.round(Number(raw) * 7);
+}
 
 function updateSimUi() {
   const display = document.getElementById("simDateDisplay");
@@ -2272,6 +2279,36 @@ let pendingTreeHeaderEdits = new Map();
 // "first" has to mean the first real one, not the first one that appears in a comment.
 //
 // maskPdxComments is length-preserving, so an offset found in the masked copy indexes the real text.
+//
+// ⛔ #a-header-edit-lands-in-the-open-tree — …AND "THE FIRST" WAS WRONG WHENEVER THE OPEN TREE IS NOT THE FILE'S FIRST.
+// Novum Vexillum's japan.txt holds six trees, Japan's own the sixth; Hearts of Minecraft's generic_focus_tree.txt holds six, the
+// 🌐 generic one the second (30 shipping files in the 7 corpora hold more than one). 🔗 Link and Unlink write their line into the
+// OPEN tree on disk (POST /api/focus/shared-connection names it) and stage the same edit for the next Save, which writes the
+// page's own copy of the file. Matched against the whole file, that edit took the line out of the tree the modder changed and
+// put it into the file's first tree, which other countries start with, while the status said "Saved". The continuous-focus panel
+// read and moved the first tree's position the same way. So a staged edit carries the tree it was made for (`treeId`, plain
+// data), and is matched and inserted only inside that tree's block. With no treeId, or no tree of that id in the file, it does
+// what it did.
+/**
+ * The braces of the focus_tree whose id is `treeId` in `masked` (comments blanked, as maskPdxComments leaves them): { open, close },
+ * or null. Found the way the server's setSharedFocusConnection finds the tree it writes into: each `focus_tree = {` brace-matched,
+ * the block's first `id =` line its id.
+ */
+function focusTreeBlockById(masked, treeId) {
+  const want = String(treeId || "");
+  if (!want) return null;
+  const re = /focus_tree\s*=\s*\{/g;
+  let m;
+  while ((m = re.exec(masked)) !== null) {
+    const open = masked.indexOf("{", m.index);
+    const close = open === -1 ? -1 : findMatchingBrace(masked, open);
+    if (open === -1 || close === -1) return null;
+    const idm = masked.slice(open + 1, close).match(/(?:^|\n)\s*id\s*=\s*([A-Za-z0-9_]+)/);
+    if (idm && idm[1] === want) return { open, close };
+    re.lastIndex = close + 1;
+  }
+  return null;
+}
 /** Apply staged header edits to freshly rewritten tree text. Offsets are spent by this point. */
 function applyPendingTreeHeaderEdits(text) {
   let out = text;
@@ -2280,15 +2317,65 @@ function applyPendingTreeHeaderEdits(text) {
     try {
       const re = new RegExp(edit.match);
       const masked = maskPdxComments(out);   // #header-edit-lands-in-a-comment — look here, splice there
-      const hit = re.exec(masked);
+      // ⛔ #a-header-edit-lands-in-the-open-tree — only inside the tree the edit was made for, when the file has it
+      const scope = edit.treeId ? focusTreeBlockById(masked, edit.treeId) : null;
+      const from = scope ? scope.open + 1 : 0;
+      const hit = re.exec(scope ? masked.slice(from, scope.close) : masked);
+      if (hit) hit.index += from;
       if (edit.kind === "remove") {
-        if (hit) out = out.slice(0, hit.index) + out.slice(hit.index + hit[0].length);
+        if (hit) {
+          let from = hit.index;
+          let to = hit.index + hit[0].length;
+          // ⛔ #a-removed-link-takes-its-caption — a line that goes takes its caption with it (`caption`), as the server's
+          // setSharedFocusConnection takes it (captionStartAbove): the comment lines of words directly above it, back to the previous
+          // blank or code line — never a commented-out line of script (a disabled link, a parked template), nor anything above one —
+          // and nothing when the line after it is another statement (or a commented-out one) with no blank line between: then the
+          // caption heads that too ("# EU shared tree" over USoE001 and POTEF001), and stays. This edit is applied to the text the next
+          // Save writes, which still holds both, and put "# Gagauzia mini tree" back over whatever followed.
+          if (edit.caption && hit[1] != null) {
+            const lineAt = hit.index + hit[1].length;
+            const script = /^[ \t]*#+[ \t]*(?:[\p{L}\p{N}_.:@$-]+[ \t]*[=<>{]|[{}])/u;   // a commented-out line of script
+            let at = lineAt;
+            while (at > 0) {
+              const ps = out.lastIndexOf("\n", at - 2) + 1;
+              if (ps >= at) break;   // a backward walk must progress
+              const line = out.slice(ps, at - 1);
+              if (!/^[ \t]*#/.test(line) || script.test(line)) break;
+              at = ps;
+            }
+            if (at < lineAt) {
+              const le = out.indexOf("\n", lineAt);
+              const ne = le === -1 ? -1 : out.indexOf("\n", le + 1);
+              const next = le === -1 ? "" : out.slice(le + 1, ne === -1 ? out.length : ne);
+              const heads = /\S/.test(next) && !/^[ \t]*\}/.test(next) && (!/^[ \t]*#/.test(next) || script.test(next));
+              if (heads) at = lineAt;   // a caption of the lines after it too: it stays
+            }
+            if (hit[1] && at < lineAt) from = at - 1;
+            if (out[from] === "\n") {   // taken out from between two blank lines: one of them goes too
+              const prevStart = from > 0 ? out.lastIndexOf("\n", from - 1) + 1 : 0;
+              const nextEnd = out.indexOf("\n", to + 1);
+              const blankBefore = prevStart > 0 && !/\S/.test(out.slice(prevStart, from));
+              const blankAfter = out[to] === "\n" && nextEnd !== -1 && !/\S/.test(out.slice(to + 1, nextEnd));
+              if (blankBefore && blankAfter) to = nextEnd;
+            }
+          }
+          out = out.slice(0, from) + out.slice(to);
+        }
         continue;
       }
       if (hit) {
         const was = out.slice(hit.index, hit.index + hit[0].length);
         if (!re.test(was)) { dbgWarn("Tree header edit matched only through a comment", key); continue; }
         out = out.slice(0, hit.index) + was.replace(re, edit.replace != null ? edit.replace : edit.line) + out.slice(hit.index + hit[0].length);
+        continue;
+      }
+      // #a-header-edit-lands-in-the-open-tree — under the open tree's own `focus_tree = {` line (after its `{` when the tree is
+      // written on one line)
+      if (scope) {
+        const nl = out.indexOf("\n", scope.open);
+        out = nl !== -1 && nl < scope.close
+          ? out.slice(0, nl + 1) + "\t" + edit.line + "\n" + out.slice(nl + 1)
+          : out.slice(0, scope.open + 1) + "\n\t" + edit.line + "\n" + out.slice(scope.open + 1);
         continue;
       }
       // The insert fallback. Line-anchored on the masked copy, so a commented-out container is invisible.
@@ -2365,6 +2452,13 @@ let _globalDataModKey = null;   // the mod cachedStates/cachedCountries were fet
  * on a sentinel, never on "", or one mod's answer gets stored under another mod's name.
  */
 function editorRequestModRoot() {
+  // ⛔ #a-lower-layer-file-is-viewed-not-adopted — a tree opened from a layer BELOW the working mod (a country's generic tree in
+  // Millennium Dawn under an add-on) is asked about under the working mod: its names and catalogues are the add-on's, which
+  // include every layer, and the add-on's own keys are lost if MD is asked instead. (`typeof`: tests lift this function alone.)
+  if (typeof loadedTreeViewedFromBelow !== "undefined" && loadedTreeViewedFromBelow) {
+    const working = (localStorage.getItem("activeModPath") || "").trim();
+    if (working) return working;
+  }
   const treeRoot = (loadedPath && !isLoadedFocusUnderVanillaGameInstall(loadedPath))
     ? (inferModRootFromFocusPath(loadedPath) || "")
     : "";
@@ -2419,6 +2513,53 @@ function resolveCountryName(tag) {
 
 
 let dirty = false;
+// ── #generic-tree-list / #country-view — WHAT THE OPEN TREE IS (declared this early: markDirty and loadFile read them) ──────────
+// focusTreeList: the last GET /api/focus/tree-list answer, for the mod chosen in "Active mod" (the WORKING mod, which nothing in
+// the picker or country view changes). loadedTreeEntry: the list entry the open tree was opened as (a country, a 🌐 generic
+// entry, a tree no country starts with) — tracked by its KEY, never by file: 266 of Millennium Dawn's countries start with one
+// file. countryView: set when a country that starts with the generic tree or a group tree was PICKED — its tree shown as that
+// country sees it, read-only; the first edit offers to give the country its own tree. loadedTreeReadOnly: why the open tree's
+// file cannot be saved from this page ("" when it can). loadedTreeViewedFromBelow: it was opened from a layer below the working
+// mod (POST /api/load keepRoot), so requests about it name the working mod, not the layer the file sits in.
+let focusTreeList = null;
+let focusTreeListFor = "";
+let focusTreeListRows = [];
+let focusTreeListFetch = null;
+let loadedTreeEntry = null;
+let countryView = null;
+let countryViewSharedCounts = null;
+let loadedTreeReadOnly = "";
+let loadedTreeViewedFromBelow = false;
+// loadedTreeHeldForModChange: "Active mod" changed while a country's view (or a tree from below) was open; the tree is held
+// read-only until the new mod's tree replaces it, and a list for the new mod does not lift that (#country-view-outlives-its-mod).
+let loadedTreeHeldForModChange = false;
+// loadedTreeHeldFrom: the name of the mod a held tree is the tree of ("" when none is held) — #a-mod-switch-leaves-the-tree-editable
+let loadedTreeHeldFrom = "";
+// loadedTreeHeldOwnReason: why a held tree could not be saved under its own mod either ("" when it could): the base game with vanilla
+// editing off. Choosing that mod again shows it read-only, so the words of the hold promise no edit.
+let loadedTreeHeldOwnReason = "";
+let loadedTreeOpenedAs = "file";      // "picked" (from the list, by key) or "file" (Load, ?file=, the remembered file, a new tree)
+// heldTreeBaseline: the editor state as the tree was opened, for a tree no edit may reach (country view, read-only): a held edit is
+// rolled back to it. heldEditSinceBaseline: an edit was held since then (so Cancel has something to roll back).
+let heldTreeBaseline = null;
+let heldEditSinceBaseline = false;
+let heldRollbackTimer = 0;
+let heldRollbackRunning = false;      // rollBackHeldEdit is restoring; an edit that lands meanwhile makes it restore again
+let heldEditDuringRollback = false;
+let focusTreeListGen = 0;            // the newest tree-list request; an older answer is dropped when it lands
+let focusModChangeGen = 0;           // one per change of "Active mod" on this page: a tree still opening when it changed is dropped (loadFile)
+// giveOwnTreeState: the open "Give <country> its own tree?" confirm ({ tag, view, mod, preview, words, posting, promise });
+// giveOwnTreeOpening: one is about to open (an edit was just held), so a second edit in the same moment opens no second one.
+let giveOwnTreeState = null;
+let giveOwnTreeOpening = false;
+// ⛔ #back-to-generic-waits-for-save (C4) — pendingUnassign: "+ New Tree > 🌐 Generic tree" was chosen for a country's own tree. The
+// page shows the tree the country will start with, as it will see it, and NOTHING is written until Save, which gives the own tree
+// back (POST /api/focus/country-own-tree/unassign: its country block names nobody; the file stays in the mod). Any edit in that
+// state cancels it. { tag, name, relPath, treeId, ownKey, afterEntry, references, novaCopy, ruleDlc } — novaCopy: the list entry's
+// (Nova made the tree, so ✂ Give can give it back as it was); ruleDlc: the preview's, the has_dlc its rule checks, which Save drops
+// (#going-back-replaces-a-hand-written-rule).
+let pendingUnassign = null;
+const FTP =(typeof window !== "undefined" && window.NovaFocusTreePicker) || null;
 const DOCUMENT_TITLE_BASE = "Focus Tree — Nova Modding Suite";
 
 function applyChromeDirtyIndicator() {
@@ -2667,6 +2808,7 @@ function updateSidebarContent(focus) {
   // they handle it: the canvas node titles and the preview use the display-only stripLocDisplayCodes.
   sbFocusNameEl.value = focus.name || locName || focus.id;
   sbFocusDescEl.value = focus.desc || locDesc || "";
+  sidebarShownLoc = { id: focus.id, name: sbFocusNameEl.value, desc: sbFocusDescEl.value }; // #a-focus-save-restates-inherited-text
 
   sbFocusIconEl.value = focus.iconKey || "";
   // A focus can legitimately cost 0 — it completes instantly (vanilla ships 15 of them, MD 12, RoN 19).
@@ -2675,7 +2817,8 @@ function updateSidebarContent(focus) {
   // 10-week default only when cost is genuinely absent. #falsy-zero
   const _rawCost = focus.cost;
   const _costWeeks = (_rawCost === undefined || _rawCost === null || _rawCost === "" || !Number.isFinite(Number(_rawCost))) ? 10 : Number(_rawCost);
-  sbFocusCostEl.value = _costWeeks * 7;
+  // ⛔ #a-fractional-cost-is-read-whole — a cost may have decimals (Millennium Dawn's cost = 8.6): the box shows its days rounded, 60
+  sbFocusCostEl.value = Math.round(_costWeeks * 7);
   sbFocusXEl.value = focus.x;
   sbFocusYEl.value = focus.y;
   const availEl = document.getElementById("sb-focus-available");
@@ -2986,7 +3129,10 @@ function applySidebarLiveChanges() {
   // otherwise preserve the old behaviour (a 1-3 day entry still floors to the 1-week minimum). #falsy-zero
   const _parsedDays = parseInt(sbFocusCostEl.value, 10);
   const nDays = Number.isFinite(_parsedDays) ? Math.max(0, _parsedDays) : 70;
-  focus.cost = nDays === 0 ? 0 : Math.max(1, Math.round(nDays / 7));
+  // ⛔ #a-fractional-cost-is-read-whole — while the box still says the days it was shown with, the cost stays as it is: cost = 8.6 is
+  // shown as 60 days, and turning those back into weeks wrote cost = 9 on the next Save of a focus nobody changed.
+  const _shownDays = _rawCostShownDays(focus);
+  if (_shownDays === null || nDays !== _shownDays) focus.cost = nDays === 0 ? 0 : Math.max(1, Math.round(nDays / 7));
 
   const availEl = document.getElementById("sb-focus-available");
   const allowBranchEl = document.getElementById("sb-focus-allowbranch");
@@ -3023,9 +3169,17 @@ function applySidebarLiveChanges() {
   focus.moved = false;
 
   // Sync with localization system
-  localizationMap[focus.id] = nextName;
-  localizationDescMap[`${focus.id}_desc`] = nextDesc;
-  pendingLocalizationEdits.set(focus.id, { name: nextName, desc: nextDesc });
+  // ⛔ #a-focus-save-restates-inherited-text — the name and description are queued only when their text differs from what the boxes
+  // showed (trimmed, as they are read), or when this focus's are queued already (so they follow the boxes, back to the start too).
+  // Any change in the sidebar queued both: a Save that changed only a cost asked for a names file in a mod with none, and sent the
+  // base game's or the dependency's text back for the server to leave alone. updateSidebarContent records what was shown.
+  const shownLoc = sidebarShownLoc && sidebarShownLoc.id === focus.id ? sidebarShownLoc : null;
+  const locTextChanged = !shownLoc || nextName !== String(shownLoc.name).trim() || nextDesc !== String(shownLoc.desc).trim();
+  if (locTextChanged || pendingLocalizationEdits.has(focus.id)) {
+    localizationMap[focus.id] = nextName;
+    localizationDescMap[`${focus.id}_desc`] = nextDesc;
+    pendingLocalizationEdits.set(focus.id, { name: nextName, desc: nextDesc });
+  }
 
   markDirty(true);
   refreshParsedDerived(); // Recalculate layout (displayX/Y)
@@ -3208,9 +3362,13 @@ let pendingNewFocuses = new Map();
 let pendingDeletedBlocks = new Map();
 /** @type {Map<string, { name: string, desc: string }>} */
 let pendingLocalizationEdits = new Map();
+/** The name and description the sidebar's boxes were given for a focus (updateSidebarContent), so an edit elsewhere in the sidebar
+ *  queues them only when they changed. #a-focus-save-restates-inherited-text — { id, name, desc } | null */
+let sidebarShownLoc = null;
 /** Focus ids deleted this session whose localization (title + _desc) must be stripped from disk on save. */
 let pendingLocalizationDeletes = new Set();
 let localizationTargetPath = "";
+let lastLocalizationStatus = null; // the last GET /api/localization/status answer (#only-copied-names-is-no-names-file)
 /** @type {{ sourceId: string, mode: "add" | "remove", cursorX: number, cursorY: number } | null} */
 let mutexLinkState = null;
 /** @type {{ anchorChildId: string, mode: "add" | "remove", cursorX: number, cursorY: number } | null} */
@@ -3359,7 +3517,8 @@ function refreshPrimaryButtons() {
     loadBtn.setAttribute("aria-busy", loadInFlight ? "true" : "false");
   }
   if (saveBtn) {
-    saveBtn.disabled = !parsed || !dirty || saveInFlight || loadInFlight;
+    // #back-to-generic-waits-for-save — a country going back to the generic tree is what Save does, with nothing else unsaved
+    saveBtn.disabled = !parsed || !(dirty || pendingUnassign) || saveInFlight || loadInFlight;
     saveBtn.setAttribute("aria-busy", saveInFlight ? "true" : "false");
   }
   if (addFocusBtn) addFocusBtn.disabled = !parsed || saveInFlight || loadInFlight;
@@ -3377,6 +3536,9 @@ function updateToolbarHints() {
     if (saveInFlight) saveBtn.title = "Saving to disk...";
     else if (loadInFlight) saveBtn.title = "Wait until loading finishes.";
     else if (!parsed) saveBtn.title = "Load a focus tree first.";
+    // #going-back-replaces-a-hand-written-rule — the picker's words, which say what becomes of a hand-written tree's rule
+    else if (pendingUnassign) saveBtn.title = (FTP && FTP.pendingUnassignWords(pendingUnassign, focusTreeList, null).saveTitle)
+      || `Save gives ${pendingUnassign.name || pendingUnassign.tag} ${pendingUnassignBackWords(pendingUnassign)} back. Its own tree stays in your mod, unused.`;
     else if (!dirty) saveBtn.title = "Nothing to save yet.";
     else saveBtn.title = "Write the focus tree (and pending localization, if any) to disk.";
   }
@@ -3800,6 +3962,12 @@ async function resolveIcons(parsedData) {
 }
 
 function markDirty(value) {
+  // ⛔ #country-view-is-read-only — THE CHOKE POINT EVERY EDIT PASSES. In country view (a country that starts with the generic
+  // tree or a group tree, shown as it sees it) an edit never makes the tree dirty: it opens "Give <country> its own tree?", and
+  // Cancel puts the view back as it was opened. On a tree whose file this page cannot save (the base game, a Steam Workshop
+  // download, a mod yours depends on) the edit is put back at once and the page says why. Held here, not per control: forty
+  // call sites edit the tree, and the next one added is held too.
+  if (value && typeof focusTreeEditIsHeld === "function" && focusTreeEditIsHeld()) return;
   dirty = value;
   const tag = dirty ? " (unsaved)" : "";
   setStatus(`${parsed ? `Loaded ${parsed.focuses.length} focuses` : "Idle"}${tag}`);
@@ -4604,16 +4772,16 @@ function cleanupReferencesInBlock(blockText, deletedIds, renameMap) {
   let out = blockText;
   const sectionNames = ["prerequisite", "prerequisites", "mutually_exclusive"];
   sectionNames.forEach((sectionName) => {
-    const sectionRegex = new RegExp(`(^|\\n)\\s*${sectionName}\\s*=\\s*\\{`, "g");
-    let match;
-    while ((match = sectionRegex.exec(out)) !== null) {
-      const openIdx = out.indexOf("{", match.index);
-      const closeIdx = findMatchingBrace(out, openIdx);
-      if (openIdx === -1 || closeIdx === -1) break;
-      let sectionText = out.slice(match.index, closeIdx + 1);
+    // #second-section-on-one-line — every section the readers see. Last first, so earlier indices stay valid.
+    const sections = findFocusSections(out, sectionName);
+    for (let i = sections.length - 1; i >= 0; i -= 1) {
+      const { start, close } = sections[i];
+      let sectionText = out.slice(start, close + 1);
       deletedIds.forEach((id) => {
         const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        const removeLineRe = new RegExp(`(^|\\n)([ \\t]*)focus\\s*=\\s*${escaped}(?=\\s*(\\n|\\r|\\}))`, "g");
+        const removeLineRe = new RegExp(`(^|\\r?\\n)([ \\t]*)focus\\s*=\\s*${escaped}(?=\\s*(\\n|\\r|\\}))`, "g");
+        // `\r?\n`: in a CRLF file the `\r` before the line goes with it. It was left behind as `\r\r\n`, and a delete rebuilds
+        // no section, so it reached the disk (the 1.0.8 notes review; 1.0.7 did the same).
         sectionText = sectionText.replace(removeLineRe, "");
         // …and the INLINE form, which is how nearly all real content writes it. Measured across the
         // shipping trees: 15,534 of vanilla's 16,505 prerequisite/mutually_exclusive references (94%)
@@ -4629,11 +4797,15 @@ function cleanupReferencesInBlock(blockText, deletedIds, renameMap) {
       });
       renameMap.forEach((nextId, oldId) => {
         const escaped = oldId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        const renameRe = new RegExp(`(focus\\s*=\\s*)${escaped}(?=\\s*(\\n|\\r|\\}))`, "g");
-        sectionText = sectionText.replace(renameRe, `$1${nextId}`);
+        // #rename-misses-an-inline-alternative — the inline form, which the delete above already handles. The old
+        // lookahead `(?=\s*(\n|\r|\}))` renamed an entry only when a newline or `}` came next, so in
+        // `prerequisite = { focus = A focus = B }` A kept its old id: 11,594 of the 185,312 entries in the installed
+        // trees, 2,608 of vanilla's 17,003 (measured 2026-11-28). A function replacement: `$` in a replacement string
+        // is a token.
+        const renameRe = new RegExp(`(^|[^A-Za-z0-9_])(focus\\s*=\\s*)${escaped}(?![A-Za-z0-9_.:-])`, "g");
+        sectionText = sectionText.replace(renameRe, (m, lead, key) => `${lead}${key}${nextId}`);
       });
-      out = `${out.slice(0, match.index)}${sectionText}${out.slice(closeIdx + 1)}`;
-      sectionRegex.lastIndex = match.index + sectionText.length;
+      out = `${out.slice(0, start)}${sectionText}${out.slice(close + 1)}`;
     }
   });
   deletedIds.forEach((id) => {
@@ -10669,12 +10841,16 @@ function localizationFileListIncludes(files, candidatePath) {
 
 async function syncLocalizationTargetFromStatus(options = {}) {
   const allowAutoPick = options.allowAutoPick !== false;
-  const modRootFromFocus = inferModRootFromFocusPath(loadedPath);
+  // #a-lower-layer-file-is-viewed-not-adopted — a tree opened from below the working mod (a country's generic tree in Millennium
+  // Dawn under an add-on) names the WORKING mod's files: asked bare, the server answered for whichever mod it last had active,
+  // and a name typed next could be filed into another mod's localisation.
+  const modRootFromFocus = loadedTreeViewedFromBelow ? workingFocusModPath() : inferModRootFromFocusPath(loadedPath);
   if (localizationTargetPath && modRootFromFocus && !pathIsUnderModRoot(localizationTargetPath, modRootFromFocus)) {
     setLocalizationTargetPath("");
   }
-  const response = await fetch("/api/localization/status");
+  const response = await fetch(`/api/localization/status${editorModPathQuery(editorRequestModRoot())}`);
   const payload = await parseJsonSafe(response);
+  lastLocalizationStatus = response.ok ? payload : null;
   if (!response.ok) return false;
   const files = Array.isArray(payload.files) ? payload.files : [];
   if (localizationTargetPath && localizationFileListIncludes(files, localizationTargetPath)) return true;
@@ -10682,17 +10858,58 @@ async function syncLocalizationTargetFromStatus(options = {}) {
     setLocalizationTargetPath(payload.autoCreatedPath);
     return true;
   }
-  if (allowAutoPick && files.length > 0) {
-    setLocalizationTargetPath(files[0]);
+  // ⛔ #a-names-file-is-not-the-editors — never a file of names a tree copy wrote (the server names them in novaNamesFiles): it
+  // holds one copied tree's names, and a new name the editor adds belongs in a file of the modder's.
+  const novaNamesFiles = Array.isArray(payload.novaNamesFiles) ? payload.novaNamesFiles : [];
+  const pickable = files.filter((f) => !localizationFileListIncludes(novaNamesFiles, f));
+  if (allowAutoPick && pickable.length > 0) {
+    setLocalizationTargetPath(pickable[0]);
     return true;
   }
   setLocalizationTargetPath("");
   return false;
 }
 
+/**
+ * ⛔ #only-copied-names-is-no-names-file (C6) — the mod has no names file of its own for a new name: the only ones are the files Nova
+ * wrote for a country's copied tree (`# Nova: names for …`, which the auto-pick passes over), or it has none at all. A new focus's
+ * name had nowhere to go, the details dialog said "Failed to inspect localization folder." and Save said to "add localisation/english
+ * manually". Offer to create the mod's own file, and say where: the server's suggestion (/api/localization/status
+ * suggestedCreatePath), made by /api/localization/create. Resolves the new file's path, or "" (declined, or it could not be made).
+ */
+async function offerModLocalizationFile() {
+  const st = lastLocalizationStatus;
+  const mod = editorRequestModRoot();
+  if (!st || !st.suggestedCreatePath || !mod || isTheBaseGameFolder(mod)) return "";
+  const modName = pathEquals(mod, workingFocusModPath()) ? workingFocusModName() : String(mod).replace(/[\\/]+$/, "").split(/[\\/]/).pop();
+  const norm = (p) => String(p || "").replace(/\\/g, "/");
+  const rel = norm(st.suggestedCreatePath).toLowerCase().startsWith(norm(mod).replace(/\/+$/, "").toLowerCase() + "/")
+    ? norm(st.suggestedCreatePath).slice(norm(mod).replace(/\/+$/, "").length + 1) : norm(st.suggestedCreatePath);
+  const copiesOnly = Array.isArray(st.files) && st.files.length > 0;
+  const yes = await askFocusPage({
+    title: "A names file for your mod",
+    message: `${modName} has no names file of its own for new focus names${copiesOnly ? ": the ones it has hold the names Nova copied for a country's own tree, and new names do not go there" : ""}.\n\nNova can create ${rel} in ${modName} for them.`,
+    yes: "Create it",
+  });
+  if (!yes) return "";
+  try {
+    const r = await fetch("/api/localization/create", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: st.suggestedCreatePath, modPath: mod }) });
+    const d = await parseJsonSafe(r);
+    if (!r.ok || !d || !d.ok || !d.path) { setStatus(`Nova could not create ${rel}: ${(d && d.error) || `the server answered ${r.status}`}`, true); return ""; }
+    setLocalizationTargetPath(d.path);
+    setStatus(`Created ${rel} in ${modName}: new focus names go there.`);
+    return d.path;
+  } catch (err) {
+    setStatus(`Nova could not create ${rel}: ${(err && err.message) || err}`, true);
+    return "";
+  }
+}
+
 async function ensureLocalizationReadyForDetails() {
   const ok = await syncLocalizationTargetFromStatus({ allowAutoPick: true });
   if (!ok) {
+    // the folder was read, and no file of the mod's own is there: offer one (#only-copied-names-is-no-names-file)
+    if (lastLocalizationStatus) return Boolean(await offerModLocalizationFile());
     setStatus("Failed to inspect localization folder.", true);
     return false;
   }
@@ -10734,9 +10951,14 @@ function closeDetailsDialog() {
   if (detailsDialogEl && detailsDialogEl.open) detailsDialogEl.close();
 }
 
-async function ensureLocalizationTargetInteractive() {
+async function ensureLocalizationTargetInteractive(options = {}) {
   const ready = await syncLocalizationTargetFromStatus({ allowAutoPick: true });
   if (!ready || !localizationTargetPath) {
+    // #only-copied-names-is-no-names-file — no file of the mod's own: offer one, and say where (never from autosave)
+    if (!options.noOffer && lastLocalizationStatus) {
+      const made = await offerModLocalizationFile();
+      if (made) return made;
+    }
     setStatus("No localization file available. Create a mod from startup wizard or add localisation/english manually.", true);
     return "";
   }
@@ -10804,13 +11026,17 @@ async function promptLocalizationTargetFromDesktopPicker() {
   if (!window.focusEditor || typeof window.focusEditor.pickLocalizationFile !== "function") {
     return "";
   }
-  const modRoot = inferModRootFromFocusPath(loadedPath) || String(editorActiveRootPath || "").trim();
+  // ⛔ #a-name-goes-to-the-mod-being-edited — the mod this page edits, as the names written into the file picked here are saved
+  // (saveFileWithOptions' /api/localization/upsert): the picker opens there, and the server judges the file by it. Named by nobody,
+  // the server judged it by ITS active mod, which no tree this page opens with keepRoot moves, and refused a file of the mod being
+  // edited; and a tree from a layer below opened the picker in that layer's folder (Millennium Dawn's, under an add-on).
+  const modRoot = editorRequestModRoot() || String(editorActiveRootPath || "").trim();
   const picked = await window.focusEditor.pickLocalizationFile(modRoot ? { modRoot } : {});
   if (!picked) return "";
   const response = await fetch("/api/localization/validate", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ path: picked }),
+    body: JSON.stringify({ path: picked, modPath: modRoot }),
   });
   const payload = await parseJsonSafe(response);
   if (!response.ok || !payload || !payload.ok) {
@@ -11263,32 +11489,89 @@ function findMatchingBrace(text, openIndex) {
 }
 
 /**
+ * Every `name = { … }` section directly inside a focus block, WHEREVER IT SITS ON ITS LINE.
+ * #second-section-on-one-line
+ *
+ * The scans this replaces all anchored on `(^|\n)\s*name`, so only a section that OPENS its line was seen. Real
+ * mods put a second one after the first's closing brace —
+ *     prerequisite = { focus = A } prerequisite = { focus = B  focus = C }
+ * — Hearts of Minecraft 136 focuses, Old World Blues 76 (+10 mutually_exclusive), Rise of Nations 9; vanilla none.
+ * The second section was invisible to the editor (no link, no validation, no simulation), to the delete/rename
+ * cleanup (a deleted or renamed focus stayed named there), and to the stripper, so a reader that saw it and a
+ * stripper that did not wrote it twice. Readers and strippers must find the SAME sections, so they share this.
+ *
+ *  · masked first (comments AND quoted text, length-preserving): with no line anchor, `# prerequisite = {` would
+ *    otherwise be a section;
+ *  · depth-aware: a same-named key nested inside another section (an advisor's `ai_will_do` inside
+ *    completion_reward) is not a focus-level key;
+ *  · case-insensitive, as the stripper always was (#focus-key-case-variant).
+ * Returns [{ start, open, close, atLineStart }] as indices into blockText. The mask is memoised on the function
+ * (parseFocuses asks about one block up to fifteen times in a row), not in a module-level variable, so the tests
+ * that lift functions out of this file by name need only this function's name.
+ */
+function findFocusSections(blockText, sectionName) {
+  const text = String(blockText == null ? "" : blockText);
+  const memo = findFocusSections.memo || (findFocusSections.memo = { text: null, code: "" });
+  if (memo.text !== text) {
+    memo.code = maskPdxComments(text).replace(/"[^"]*"/g, (s) => `"${" ".repeat(s.length - 2)}"`);
+    memo.text = text;
+  }
+  const code = memo.code;
+  const escaped = String(sectionName).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`(^|[^A-Za-z0-9_])(${escaped})\\s*=\\s*\\{`, "gi");
+  const out = [];
+  let depth = 0;
+  let walked = 0;
+  for (let m = re.exec(code); m !== null; m = re.exec(code)) {
+    const start = m.index + m[1].length;
+    for (; walked < start; walked += 1) {
+      const c = code.charCodeAt(walked);
+      if (c === 123) depth += 1; // {
+      else if (c === 125) depth -= 1; // }
+    }
+    const open = m.index + m[0].length - 1;
+    if (depth > 1) { re.lastIndex = start + 1; continue; } // nested inside another section
+    const close = findMatchingBrace(text, open);
+    if (close === -1) break;
+    const lineStart = code.lastIndexOf("\n", start - 1) + 1;
+    out.push({ start, open, close, atLineStart: code.slice(lineStart, start).trim() === "" });
+    walked = close + 1; // the section is balanced, so the depth after it is the depth before it
+    re.lastIndex = close; // the `}` may itself lead the next section: `prerequisite = { … }prerequisite = { … }`
+  }
+  return out;
+}
+
+/**
  * Remove every `name = { ... }` subsection at focus scope (handles duplicate blocks
  * vanilla sometimes stacks, which used to leave orphans after a single-block rewrite).
  */
 function stripAllSubsectionsNamed(blockText, sectionBaseName) {
   if (!blockText) return blockText;
   const lineBreak = blockText.includes("\r\n") ? "\r\n" : "\n";
-  const escaped = sectionBaseName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  // #focus-key-case-variant — "gi", not "g". Without the `i` the strip walked past `AVAILABLE = { … }`
-  // and the caller's freshly built `available = { … }` landed beside it: two blocks, one focus.
-  const sectionRegex = new RegExp(`(^|\\n)([ \\t]*)${escaped}\\s*=\\s*\\{`, "gi");
-  const spans = [];
-  let match;
-  while ((match = sectionRegex.exec(blockText)) !== null) {
-    const openIndex = blockText.indexOf("{", match.index);
-    const closeIndex = findMatchingBrace(blockText, openIndex);
-    if (openIndex === -1 || closeIndex === -1) break;
-    spans.push({ start: match.index, end: closeIndex + 1 });
-    sectionRegex.lastIndex = closeIndex + 1;
-  }
+  // #focus-key-case-variant — case-insensitive (findFocusSections is). Without it the strip walked past
+  // `AVAILABLE = { … }` and the caller's freshly built `available = { … }` landed beside it: two blocks, one focus.
+  // #second-section-on-one-line — the SAME sections the readers find, wherever they sit on their line. Stripping
+  // only the first per line while the readers saw them all is what wrote every second section twice.
+  const spans = findFocusSections(blockText, sectionBaseName);
   if (!spans.length) return blockText;
   let out = blockText;
+  // Last first, so every earlier index is still valid when its turn comes.
   for (let i = spans.length - 1; i >= 0; i -= 1) {
-    const { start, end } = spans[i];
-    const before = out.slice(0, start).replace(/[ \t]*$/, "");
-    const after = out.slice(end).replace(/^\r?\n/, "");
-    out = `${before}${after ? lineBreak : ""}${after}`;
+    const s = spans[i];
+    const lineStart = out.lastIndexOf("\n", s.start - 1) + 1;
+    if (s.atLineStart) {
+      // The section opens its line: the line goes, as it always did.
+      const start = lineStart > 0 ? lineStart - 1 : 0;
+      // [ \t\r] — the \r of the CRLF this cut goes through. `[ \t]` left it behind, writing `\r\r\n` into a CRLF file.
+      const before = out.slice(0, start).replace(/[ \t\r]*$/, "");
+      const after = out.slice(s.close + 1).replace(/^\r?\n/, "");
+      out = `${before}${after ? lineBreak : ""}${after}`;
+    } else {
+      // Something precedes it on its line (another section's `}`): cut this section and the blanks before it.
+      let start = s.start;
+      while (start > lineStart && (out[start - 1] === " " || out[start - 1] === "\t")) start -= 1;
+      out = `${out.slice(0, start)}${out.slice(s.close + 1)}`;
+    }
   }
   return out;
 }
@@ -11300,42 +11583,34 @@ function stripAllSubsectionsNamed(blockText, sectionBaseName) {
  */
 function extractFocusSectionBody(blockText, sectionBaseName) {
   if (!blockText) return "";
-  const escaped = sectionBaseName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   // #focus-key-case-variant — CASE-INSENSITIVE. Old World Blues writes `AVAILABLE = { … }`, Rise of Nations
   // `Available`, Road to 56 `SEARCH_FILTERS` and `Bypass`. Matching exactly reported the section as absent,
   // so the sidebar showed an empty box for a focus that has a condition — and the writer then added a
   // second block beside the first.
-  const re = new RegExp(`(^|\\n)([ \\t]*)${escaped}\\s*=\\s*\\{`, "i");
-  const m = re.exec(blockText);
-  if (!m) return "";
-  const openIndex = blockText.indexOf("{", m.index);
-  if (openIndex === -1) return "";
-  const closeIndex = findMatchingBrace(blockText, openIndex);
-  if (closeIndex === -1) return "";
-  const inner = blockText.slice(openIndex + 1, closeIndex);
+  // #second-section-on-one-line — and the same sections the stripper removes. Line-anchored, this showed an
+  // advisor's `ai_will_do` from inside completion_reward as the focus's own (7 Old World Blues focuses; editing
+  // it then deleted the advisor's), and missed Road to 56's `}\t\tavailable = {`, so an edit wrote a second one.
+  const first = findFocusSections(blockText, sectionBaseName)[0];
+  if (!first) return "";
+  const inner = blockText.slice(first.open + 1, first.close);
   return inner.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).join("\n");
 }
 
 function collectFocusIdsFromSection(blockText, sectionName) {
   const refs = [];
-  const sectionRegex = new RegExp(`(^|\\n)\\s*${sectionName}\\s*=\\s*\\{`, "g");
-  let sectionMatch;
-  while ((sectionMatch = sectionRegex.exec(blockText)) !== null) {
-    const openIndex = blockText.indexOf("{", sectionMatch.index);
-    const sectionEnd = findMatchingBrace(blockText, openIndex);
-    if (sectionEnd === -1) break;
+  // #second-section-on-one-line — every section, not only the one that opens its line.
+  for (const section of findFocusSections(blockText, sectionName)) {
     // #focus-refs-read-through-a-comment — MASK FIRST. findMatchingBrace above already knows a `}` inside
     // a comment does not close the section; this scan did not know a `focus = X` inside one is not a link.
     // 55 phantom mutually_exclusive and 150 phantom prerequisite references across the real corpus, and
     // rewriteFocusBlockMutuallyExclusive — which then wrote them back live for every focus the user re-links
     // (it ran on every focus on every save until #mutex-rebuild-eats-a-commented-out-focus gated it).
-    const sectionText = maskPdxComments(blockText.slice(openIndex, sectionEnd + 1));
+    const sectionText = maskPdxComments(blockText.slice(section.open, section.close + 1));
     const focusRefRegex = /\bfocus\s*=\s*(\{?\s*([A-Za-z0-9_\.:-]+)\s*\}?)/g;
     let focusRefMatch;
     while ((focusRefMatch = focusRefRegex.exec(sectionText)) !== null) {
       refs.push(focusRefMatch[2]);
     }
-    sectionRegex.lastIndex = sectionEnd + 1;
   }
   return refs;
 }
@@ -11359,22 +11634,17 @@ function collectFocusIdsFromSection(blockText, sectionName) {
 function collectFocusPrerequisiteGroups(blockText) {
   const groups = [];
   for (const sectionName of ["prerequisite", "prerequisites"]) {
-    const sectionRegex = new RegExp(`(^|\\n)\\s*${sectionName}\\s*=\\s*\\{`, "g");
-    let sectionMatch;
-    while ((sectionMatch = sectionRegex.exec(blockText)) !== null) {
-      const openIndex = blockText.indexOf("{", sectionMatch.index);
-      const sectionEnd = findMatchingBrace(blockText, openIndex);
-      if (sectionEnd === -1) break;
+    // #second-section-on-one-line — the same sections collectFocusIdsFromSection reads.
+    for (const section of findFocusSections(blockText, sectionName)) {
       // #focus-refs-read-through-a-comment — MASK FIRST, the same as collectFocusIdsFromSection above.
       // This one decides which prerequisites are ORed together, so a disabled entry does not merely appear:
       // it widens the group, and the focus unlocks on a condition the file does not contain.
-      const sectionText = maskPdxComments(blockText.slice(openIndex, sectionEnd + 1));
+      const sectionText = maskPdxComments(blockText.slice(section.open, section.close + 1));
       const ids = [];
       const focusRefRegex = /\bfocus\s*=\s*(\{?\s*([A-Za-z0-9_\.:-]+)\s*\}?)/g;
       let m;
       while ((m = focusRefRegex.exec(sectionText)) !== null) ids.push(m[2]);
       if (ids.length) groups.push(ids);
-      sectionRegex.lastIndex = sectionEnd + 1;
     }
   }
   return groups;
@@ -11438,7 +11708,8 @@ function parseFocuses(text) {
         icon = complexIconMatch[1];
       }
     }
-    const costMatch = blockText.match(/(^|\n)\s*cost\s*=\s*(-?\d+)/);
+    // ⛔ #a-fractional-cost-is-read-whole — with its decimals: Millennium Dawn writes cost = 8.6, which was read as 8 (56 days)
+    const costMatch = blockText.match(/(^|\n)\s*cost\s*=\s*(-?\d+(?:\.\d+)?)(?![\d.])/);
     // (yes|no) rather than a loose token, matching cancel_if_invalid and continue_if_invalid exactly.
     // The looser charset was a hazard once this became an editable field: a value the <select> has no
     // option for would be kept in the source snapshot but read back off the control as "", so editing an
@@ -11498,8 +11769,8 @@ function parseFocuses(text) {
       mutuallyExclusive,
       iconKey: icon || null,
       sourceIconKey: icon || null,
-      cost: costMatch ? Number.parseInt(costMatch[2], 10) : 10,
-      sourceCost: costMatch ? Number.parseInt(costMatch[2], 10) : 10,
+      cost: costMatch ? Number.parseFloat(costMatch[2]) : 10,
+      sourceCost: costMatch ? Number.parseFloat(costMatch[2]) : 10,
       available: extractFocusSectionBody(blockText, "available"),
       sourceAvailable: extractFocusSectionBody(blockText, "available"),
       allowBranch: extractFocusSectionBody(blockText, "allow_branch"),
@@ -12441,28 +12712,80 @@ let sharedFocuses = [];
 let sharedFocusesVisible = true;
 let sharedRefs = [];      // currently-linked shared_focus group ids for the loaded tree
 let sharedTreeId = "";    // the loaded focus_tree id (for the connection endpoint)
+// ⛔ C3 — each linked root as /api/focus/shared judged it for the country the tree is seen as ({ rootId, verdict, why, focusCount,
+// joint }), for the 🔗 Shared tree dialog to say what each reaches; [] when nothing was judged.
+let sharedRootsJudged = [];
 
 function removeSharedFocusLayer() {
   if (canvasEl) canvasEl.querySelectorAll(".node--shared").forEach((n) => n.remove());
 }
 
 let sharedManageEnabled = false; // a tree is loaded → the "manage connections" bar is available
+// ⛔ #a-shared-tree-the-game-hides — sharedViewNote: the toolbar's words about what is not drawn ("3 shared trees hidden: their
+// conditions leave Bhutan out", or what the 🌐 generic tree links). sharedLoadGen: the newest load; an older answer is dropped.
+// sharedWaitingForList: a load is waiting for the tree list to say which country the open tree is drawn for.
+let sharedViewNote = "";
+let sharedLoadGen = 0;
+let sharedWaitingForList = false;
+/** The bare `shared_focus = X` links in a tree's text (comments out): what a tree several countries start with links. */
+function sharedRefsInSource(text) {
+  const masked = String(text || "").replace(/#[^\r\n]*/g, "");
+  return [...masked.matchAll(/(^|[\s{])shared_focus\s*=\s*([^\s{}#=]+)/g)].map((m) => m[2]);
+}
 async function loadSharedFocuses() {
+  const gen = ++sharedLoadGen;
   try {
-    sharedFocuses = []; sharedRefs = []; sharedManageEnabled = false;
-    const ctx = treeOwnerContext();
+    sharedFocuses = []; sharedRefs = []; sharedManageEnabled = false; sharedViewNote = ""; sharedRootsJudged = [];
+    let ctx = focusTreeRequestContext();
     if (ctx.error || !ctx.modRoot || !ctx.rel) { removeSharedFocusLayer(); updateSharedFocusToggle(); return; }
+    // Which country the tree is drawn for is the LIST's answer (a file opened by Load, ?file= or at start-up is looked up in it):
+    // wait for it, rather than draw every linked branch for a tree a country has — the server judges nothing without tag=.
+    if (!loadedTreeEntry && !focusTreeListIsFor(workingFocusModPath())) {
+      sharedWaitingForList = true;
+      try { await populateCountryTreeSelect(); } finally { sharedWaitingForList = false; }
+      if (gen !== sharedLoadGen) return;
+      ctx = focusTreeRequestContext();
+      if (ctx.error || !ctx.modRoot || !ctx.rel) { removeSharedFocusLayer(); updateSharedFocusToggle(); return; }
+    }
     sharedManageEnabled = true; // we have a valid tree → allow managing shared connections (even if none yet)
     sharedTreeId = (String(sourceText || "").match(/focus_tree\s*=\s*\{[\s\S]*?\bid\s*=\s*([A-Za-z0-9_]+)/) || [])[1] || "";
-    const r = await fetch(`/api/focus/shared?modPath=${encodeURIComponent(ctx.modRoot)}&relPath=${encodeURIComponent(ctx.rel)}`);
-    const data = await r.json();
+    const entry = loadedTreeEntry;
+    const view = FTP ? FTP.sharedViewOf(entry) : { tag: "", draw: true, scope: "file" };
+    if (!view.draw) {
+      // The 🌐 generic entry (or a tree several countries start with, opened by file) draws NO shared tree — the owner: "what will
+      // it be linked to? … nothing". Each reaches only the countries its conditions allow; the toolbar says how many are linked.
+      sharedRefs = entry && Array.isArray(entry.links) ? entry.links.slice() : sharedRefsInSource(sourceText);
+      sharedViewNote = FTP.sharedToolbarWords(view, null, sharedRefs.length);
+      removeSharedFocusLayer();
+      updateSharedFocusToggle();
+      if (parsed && canvasEl) renderFocusesGeometryOnly();
+      return;
+    }
+    const q = new URLSearchParams({ modPath: ctx.modRoot, relPath: ctx.rel });
+    if (entry && entry.treeId) q.set("treeId", entry.treeId);
+    if (view.tag) q.set("tag", view.tag);   // a tree a country has: only the branches its conditions let it see
+    // the first such question on a big mod takes seconds (Millennium Dawn: about three): the veil, if it comes up, says what it reads
+    const endActivity = view.tag ? focusPageActivity(`Reading which shared trees reach ${view.name || view.tag}…`) : () => {};
+    let r, data;
+    try {
+      r = await fetch(`/api/focus/shared?${q.toString()}`);
+      data = await r.json();
+    } finally { endActivity(); }
+    if (gen !== sharedLoadGen) return;
     if (!data || !data.ok) { removeSharedFocusLayer(); updateSharedFocusToggle(); return; }
     sharedRefs = data.refs || [];
-    if (!Array.isArray(data.focuses) || !data.focuses.length) { sharedFocuses = []; removeSharedFocusLayer(); updateSharedFocusToggle(); return; }
+    sharedRootsJudged = data.judged && Array.isArray(data.roots) ? data.roots.slice() : [];
+    if (view.tag && data.judged && FTP) {
+      const counts = FTP.judgedCounts(data.roots);
+      sharedViewNote = FTP.sharedToolbarWords(view, counts, sharedRefs.length);
+      if (countryView && countryView.tag === view.tag) { countryViewSharedCounts = counts; renderTreeViewBanner(); }
+    }
+    if (!Array.isArray(data.focuses) || !data.focuses.length) { sharedFocuses = []; removeSharedFocusLayer(); updateSharedFocusToggle(); if (parsed && canvasEl) renderFocusesGeometryOnly(); return; }
     // Icon may be a bare name (e.g. "USoE001") or a full GFX key — try the common forms.
     const keys = [];
     data.focuses.forEach((f) => { if (f.icon) keys.push(f.icon, "GFX_focus_" + f.icon, "GFX_goal_" + f.icon); });
     const iconMap = await cfResolveIconUrls(keys);
+    if (gen !== sharedLoadGen) return;
     data.focuses.forEach((f) => {
       f.iconUrl = (f.icon && (iconMap.get(f.icon) || iconMap.get("GFX_focus_" + f.icon) || iconMap.get("GFX_goal_" + f.icon))) || genericFocusIconUrl || "";
     });
@@ -12580,6 +12903,12 @@ function renderSharedFocusLayer() {
     const titleEl = node.querySelector(".node-title");
     if (titleEl) titleEl.textContent = stripLocDisplayCodes(getLocalization(f.id) || f.id);
     node.title = `Inherited shared focus "${f.id}" — click for details (read-only).`;
+    // ⛔ #a-shared-tree-the-game-hides — a branch the country may or may not get (its conditions wait on the game) is drawn faded,
+    // and says what it waits for.
+    if (f.maybe) {
+      node.classList.add("node--shared-maybe");
+      node.title = `Shared focus "${f.id}" — the country may get it: ${f.why || "that depends on the game"}. Click for details (read-only).`;
+    }
     // Read-only: block canvas pan / node drag, but a plain click opens the read-only info card.
     node.addEventListener("pointerdown", (e) => e.stopPropagation());
     node.addEventListener("click", (e) => { e.stopPropagation(); openSharedFocusInfo(f); });
@@ -12615,8 +12944,13 @@ function openSharedFocusInfo(f) {
       `</div>` +
       `<button type="button" id="sfInfoClose" title="Close" style="background:none; border:none; color:#8b949e; font-size:22px; line-height:1; cursor:pointer; flex:0 0 auto;">&times;</button>` +
     `</div>` +
-    `<div style="margin:12px 16px 4px; padding:10px 12px; background:rgba(88,166,255,0.08); border:1px solid rgba(88,166,255,0.4); border-radius:8px; font-size:12px; line-height:1.55; color:#cdd9f0;">` +
-      `🔒 <b>Inherited shared focus</b> from <code style="color:#a9c9ff;">${esc(fileShort)}</code>. It's <b>read-only</b> here so you can't accidentally change the shared branch. To edit it, click <b>Load</b> and open that shared tree on its own.` +
+    // ⛔ #the-info-card-says-what-is-true (C6) — this said "To edit it, click Load and open that shared tree on its own", which cannot
+    // work: a file of shared focuses holds no `focus = {` for the editor to read (parseFocuses), so it opened as an empty tree. It
+    // names the shared tree and the file instead, and says what Nova does with them.
+    `<div data-sf-info-note style="margin:12px 16px 4px; padding:10px 12px; background:rgba(88,166,255,0.08); border:1px solid rgba(88,166,255,0.4); border-radius:8px; font-size:12px; line-height:1.55; color:#cdd9f0;">` +
+      `🔒 ${esc(FTP && typeof FTP.sharedFocusInfoWords === "function"
+        ? FTP.sharedFocusInfoWords(f, f.rootId ? stripLocDisplayCodes(getLocalization(f.rootId)) : "")
+        : `From ${fileShort}. Nova shows shared trees here read-only: it does not edit them.`)}` +
     `</div>` +
     `<div style="padding:8px 16px 18px;">` +
       `<div style="font-size:10.5px; font-weight:700; letter-spacing:0.05em; color:#8b949e; text-transform:uppercase; margin:12px 0 4px;">Prerequisites</div>` +
@@ -12661,7 +12995,7 @@ function setSharedFocusesVisible(v) {
   if (parsed && canvasEl) renderFocusesGeometryOnly();
 }
 
-// The shared-focus controls (👁 toggle + ⚙ Manage) live in the TOOLBAR above the tree — NOT floating over
+// The shared-focus controls (👁 toggle + 🔗 Shared tree) live in the TOOLBAR above the tree — NOT floating over
 // the canvas (a floating bar was hardcoded to one screen spot and drifted over the tree). It mounts into
 // #sharedFocusToolbarGroup; the #sharedFocusBar id + data attributes are unchanged so wiring/tests still work.
 function updateSharedFocusToggle() {
@@ -12681,71 +13015,270 @@ function updateSharedFocusToggle() {
     " border:1px solid rgba(88,166,255,0.5); border-radius:6px; cursor:pointer;";
   bar.innerHTML =
     (count > 0 ? `<button type="button" data-sf-eye style="${chipCss}" title="Show/hide the inherited shared-focus ghosts">${sharedFocusesVisible ? "👁" : "🚫"} Shared focuses (${count})</button>` : "") +
-    `<button type="button" data-sf-manage style="${chipCss}" title="Enable/disable inherited shared-focus groups, or link your own">⚙ Manage${count === 0 && sharedRefs.length === 0 ? " shared focuses" : ""}</button>`;
+    // ⛔ C3 — the owner: "manage button should be renamed to shared tree" (data-sf-manage kept: the page's tests click it by that)
+    `<button type="button" data-sf-manage style="${chipCss}" title="The shared trees this tree links (whole branches of focuses, like the EU or the Gulf Council): see which countries each reaches, link another, or unlink one">🔗 Shared tree</button>` +
+    // ⛔ #a-shared-tree-the-game-hides — what is not drawn, and why (a country's hidden shared trees; what the generic tree links)
+    (sharedViewNote ? `<span class="sf-note" data-sf-note>${escapeHtml(sharedViewNote)}</span>` : "");
   const eye = bar.querySelector("[data-sf-eye]");
   if (eye) eye.addEventListener("click", (e) => { e.stopPropagation(); setSharedFocusesVisible(!sharedFocusesVisible); });
   const manage = bar.querySelector("[data-sf-manage]");
   if (manage) manage.addEventListener("click", (e) => { e.stopPropagation(); openSharedFocusManager().catch(() => {}); });
 }
 
-// Manage which shared-focus groups this country inherits: disable a linked group or link a new one.
+// ⛔ #a-shared-tree-dialog-says-what-it-changes — 🔗 SHARED TREE (C3; it was "⚙ Manage"). The shared trees (roots) the open tree
+// links, each with what it reaches — for the country the tree is seen as (the judge's verdict), or for the countries the 🌐 generic
+// tree (or a tree several countries start with) is used by: "reaches N of them" (GET /api/focus/shared-reach) — and the ones it
+// could link. What Link and Unlink change depends on what the tree IS:
+//   - the 🌐 generic entry: the generic file, so every country that uses it (a country given its own tree before is not changed);
+//   - a country's view of the generic tree or a group tree: first that country's own tree ("Give … its own tree?", with that shared
+//     tree ticked or not, as asked), and only that one — the owner: "if he selected a specific country with a generic tree and added
+//     a link, it only adds the link to this country". Nothing is ever linked to the generic tree from a country's view;
+//   - a tree this page cannot save: nothing (the dialog says why, and offers a copy in your mod).
+// Link asks the server first (dryRun) and, when it has warnings, asks the modder.
+let sfManagerGen = 0;
+/** novaConfirm as a promise: true on its yes button, false on Cancel, Escape or a click beside it. words: { title, message, yes, no }. */
+function askFocusPage(words) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (v) => { if (!settled) { settled = true; resolve(v); } };
+    if (typeof window.novaConfirm !== "function") { done(window.confirm(`${words.title}\n\n${words.message}`)); return; }
+    // the confirm gives the focus back to what had it, and the tree list's box, focused, opens its list: picked from there (a country
+    // with no tree), the list came back over the tree just made. The box lets go of the focus first.
+    const box = document.getElementById("countryTreeSelect");
+    if (box && document.activeElement === box) {
+      try { if (window.NovaCombo && typeof window.NovaCombo.close === "function") window.NovaCombo.close(); } catch (_) {}
+      box.blur();
+    }
+    // novaConfirm escapes the message, not the title or the labels (a country's name is a modder's text)
+    const plain = (s) => String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;");
+    window.novaConfirm(words.message, () => done(true), { title: plain(words.title), yesLabel: plain(words.yes || "Yes"), cancelLabel: plain(words.no || "Cancel"), onCancel: () => done(false) });
+    // Escape and a click beside it close the confirm without onCancel: once it is gone, an answer that never came is a no.
+    const obs = new MutationObserver(() => {
+      if (document.getElementById("novaConfirmModalOverlay")) return;
+      obs.disconnect();
+      setTimeout(() => done(false), 0);
+    });
+    obs.observe(document.body, { childList: true });
+  });
+}
+/** The 🔗 dialog's words for the open tree (focus-tree-picker.js). */
+function sharedTreeWordsForOpenTree() {
+  if (!FTP || typeof FTP.sharedTreeDialogWords !== "function") return null;
+  return FTP.sharedTreeDialogWords(loadedTreeEntry, { list: focusTreeList, countryView: !!countryView, modName: workingFocusModName() });
+}
+// every shared tree (root) the 🔗 dialog has read, by id: what a label says of one named only by its id (its size)
+const sharedRootsKnown = new Map();
+/** A shared tree (root) by its name in the game's words: "Benelux Union (SH_bel, 2 focuses)". */
+function sharedRootLabel(root) {
+  const r = typeof root === "string"
+    ? (sharedRootsKnown.get(root) || (sharedRootsJudged || []).find((x) => x.rootId === root) || { rootId: root })
+    : (root || {});
+  if (!FTP || typeof FTP.rootLabel !== "function") return String(r.rootId || "");
+  return FTP.rootLabel(r, (id) => stripLocDisplayCodes(getLocalization(id)));
+}
+/** How many countries the open tree is used by (the 🌐 generic entry, or a tree several countries start with), for the words. */
+function openTreeUsedBy() {
+  const e = loadedTreeEntry;
+  if (!e) return 0;
+  if (String(e.key || "").startsWith("generic:")) return e.usedBy || 0;
+  return Array.isArray(e.startedBy) ? e.startedBy.length : 0;
+}
 async function openSharedFocusManager() {
-  const ctx = treeOwnerContext();
-  if (ctx.error || !ctx.modRoot) { (window.nbAlert || alert)(ctx.error || "Load a focus tree first."); return; }
+  const gen = ++sfManagerGen;
   const old = document.getElementById("sfManagerOverlay");
   if (old) old.remove();
-  let groups = [];
-  try { const d = await (await fetch(`/api/focus/shared-available?modPath=${encodeURIComponent(ctx.modRoot)}`)).json(); if (d && d.ok) groups = d.groups || []; } catch (_) {}
-  const linked = new Set(sharedRefs || []);
+  const ctx = focusTreeRequestContext();
+  if (ctx.error || !ctx.modRoot || !ctx.rel) { (window.nbAlert || alert)(ctx.error || "Load a focus tree first."); return; }
+  const words = sharedTreeWordsForOpenTree();
+  if (!words) return;
+  // going back to the generic tree waits for Save: a link or unlink is an edit, and cancels that (#back-to-generic-waits-for-save)
+  if (pendingUnassign) {
+    const n = pendingUnassign.name || pendingUnassign.tag;
+    words.intro = `${n} goes back to ${pendingUnassignBackWords(pendingUnassign)} when you Save. Linking or unlinking a shared tree here cancels that, and opens ${n}'s own tree again: nothing is written.`;
+  }
+  const entry = loadedTreeEntry;
+  const countryScope = words.scope === "countryView" || words.scope === "country";
+  const tag = countryScope && entry ? String(entry.tag || "") : "";
+  const nameOfTag = (t) => { const c = focusTreeList && (focusTreeList.countries || []).find((x) => x.tag === t); return c && c.name ? c.name : t; };
+  // a tree this page cannot save (and not a country's view, where an edit gives the country its own tree): nothing to link or unlink
+  const heldWhy = !countryView && !pendingUnassign ? String(loadedTreeReadOnly || "") : "";
+  const canCopy = !!heldWhy && readOnlyTreeCanBeCopied();
+  const linked = (sharedRefs || []).slice();
+  const judged = new Map((sharedRootsJudged || []).map((r) => [r.rootId, r]));
   const overlay = document.createElement("div");
   overlay.id = "sfManagerOverlay";
   overlay.style.cssText = "position:fixed; inset:0; z-index:2147483250; display:flex; align-items:flex-start; justify-content:center; overflow:auto; padding:6vh 0; background:rgba(3,7,14,0.66); backdrop-filter:blur(2px);";
-  const linkedHtml = (sharedRefs && sharedRefs.length)
-    ? sharedRefs.map((id) => `<div style="display:flex; align-items:center; gap:8px; padding:7px 0; border-bottom:1px solid rgba(255,255,255,0.06);"><span style="flex:1; font:12px ui-monospace,Consolas,monospace; color:#a9c9ff;">${id}</span><button type="button" data-sf-disable="${id}" style="padding:5px 10px; font-size:11.5px; background:rgba(248,81,73,0.12); border:1px solid rgba(248,81,73,0.5); color:#ff7b72; border-radius:7px; cursor:pointer;">Disable</button></div>`).join("")
-    : `<div style="color:#8b949e; font-size:12px; padding:8px 0;">No shared groups linked to this country yet.</div>`;
-  const available = groups.filter((g) => !linked.has(g.rootId));
-  const addHtml = available.length
-    ? `<select id="sfAddSelect" style="flex:1; padding:8px 9px; background:#0d1117; border:1px solid #30363d; color:#e6edf3; border-radius:7px; font-size:12px;">` +
-        available.map((g) => `<option value="${g.rootId}">${g.rootId} — ${g.file} (${g.count})</option>`).join("") + `</select>` +
-      `<button type="button" data-sf-add style="padding:8px 14px; background:linear-gradient(135deg,#3072e6,#7a51d8); border:none; color:#fff; border-radius:7px; font-size:12px; font-weight:600; cursor:pointer;">Link</button>`
-    : `<span style="color:#8b949e; font-size:12px;">No other shared groups found in this mod.</span>`;
+  const sectionHead = (t) => `<div class="sf-dialog-heading">${escapeHtml(t)}</div>`;
   overlay.innerHTML =
-    `<div role="dialog" aria-modal="true" style="width:min(560px,94vw); background:linear-gradient(150deg,#141a2e 0%,#0d1117 70%); border:1px solid rgba(88,166,255,0.4); border-radius:14px; box-shadow:0 24px 70px rgba(0,0,0,0.65); padding:20px; color:#e6edf3; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;">` +
-      `<div style="display:flex; align-items:center; gap:10px; margin-bottom:6px;"><span style="font-size:15px;">⚙</span><h2 style="margin:0; font-size:16px; font-weight:600; color:#dbe7ff;">Shared focus connections</h2><span style="flex:1"></span><button type="button" data-sf-x style="background:none; border:none; color:#aab6e0; font-size:22px; line-height:1; cursor:pointer;">&times;</button></div>` +
-      `<p style="margin:0 0 14px; font-size:11.5px; color:#8b949e; line-height:1.5;">Shared focuses are whole branches (EU, Gulf, …) a country inherits. Disabling removes the <code style="color:#a9c9ff;">shared_focus</code> line; linking adds it. Saved straight to the focus-tree file.</p>` +
-      `<div style="font-size:11px; font-weight:700; letter-spacing:0.05em; color:#7289da; text-transform:uppercase; margin-bottom:4px;">Linked to this country</div>` +
-      `<div style="margin-bottom:16px;">${linkedHtml}</div>` +
-      `<div style="font-size:11px; font-weight:700; letter-spacing:0.05em; color:#7289da; text-transform:uppercase; margin-bottom:6px;">Link a shared group</div>` +
-      `<div style="display:flex; gap:8px; align-items:center;">${addHtml}</div>` +
+    `<div role="dialog" aria-modal="true" aria-labelledby="sfManagerTitle" class="sf-dialog">` +
+      `<div class="sf-dialog-top"><h2 id="sfManagerTitle">${escapeHtml(words.title)}</h2><span style="flex:1"></span><button type="button" data-sf-x aria-label="Close">&times;</button></div>` +
+      (words.intro ? `<p class="sf-dialog-intro" data-sf-intro>${escapeHtml(words.intro)}</p>` : "") +
+      (heldWhy ? `<div class="sf-dialog-held" data-sf-held><p>${escapeHtml(heldTreeReadOnlyWords(heldWhy))} Linking and unlinking would change that file.</p>${canCopy ? `<button type="button" data-sf-copy>${escapeHtml("Use your own copy in your mod")}</button>` : ""}</div>` : "") +
+      sectionHead(words.heading) +
+      `<div data-sf-linked class="sf-dialog-list"><p class="sf-dialog-wait">Reading the shared trees…</p></div>` +
+      sectionHead(words.linkHeading) +
+      `<div data-sf-available class="sf-dialog-add"><p class="sf-dialog-wait">Reading the shared trees that load with ${escapeHtml(workingFocusModName())}…</p></div>` +
     `</div>`;
   document.body.appendChild(overlay);
-  const close = () => overlay.remove();
+  const close = () => { overlay.remove(); document.removeEventListener("keydown", onKey, true); };
+  const onKey = (e) => { if (e.key === "Escape" && document.body.contains(overlay) && !document.getElementById("novaConfirmModalOverlay")) { e.preventDefault(); close(); } };
+  document.addEventListener("keydown", onKey, true);
   overlay.addEventListener("pointerdown", (e) => { if (e.target === overlay) close(); });
   overlay.querySelector("[data-sf-x]").addEventListener("click", close);
-  overlay.querySelectorAll("[data-sf-disable]").forEach((b) => b.addEventListener("click", async () => { close(); await cfSaveSharedConnection(b.getAttribute("data-sf-disable"), false); }));
+  const copyBtn = overlay.querySelector("[data-sf-copy]");
+  if (copyBtn) copyBtn.addEventListener("click", () => { close(); copyLoadedTreeIntoMod().catch(() => {}); });
+
+  // What each linked shared tree reaches, and the ones that could be linked: on a big mod the first answer takes seconds.
+  let available = [], reach = null, readError = "";
+  const endActivity = focusPageActivity(words.scope === "generic" ? "Reading which countries each shared tree of the generic tree reaches…" : "Reading the shared trees…");
+  try {
+    const qa = new URLSearchParams({ modPath: workingFocusModPath() || ctx.modRoot });
+    if (tag) qa.set("tag", tag);
+    const asks = [fetch(`/api/focus/shared-available?${qa.toString()}`).then(parseJsonSafe)];
+    if ((words.scope === "generic" || words.scope === "several") && linked.length) {
+      const qr = new URLSearchParams({ modPath: ctx.modRoot, relPath: ctx.rel });
+      if (entry && entry.treeId) qr.set("treeId", entry.treeId);
+      asks.push(fetch(`/api/focus/shared-reach?${qr.toString()}`).then(parseJsonSafe));
+    }
+    const [a, r] = await Promise.all(asks);
+    if (a && a.ok) available = a.roots || a.groups || [];
+    else readError = (a && a.error) || "the server did not answer";
+    if (r && r.ok) reach = new Map((r.roots || []).map((x) => [x.rootId, x]));
+  } catch (err) {
+    readError = (err && err.message) || String(err);
+  } finally { endActivity(); }
+  for (const g of available) if (g && g.rootId) sharedRootsKnown.set(g.rootId, g);
+  if (gen !== sfManagerGen || !document.body.contains(overlay)) return;
+  const byId = new Map(available.map((g) => [g.rootId, g]));
+  const reachOf = (id) => {
+    if (countryScope) {
+      const j = judged.get(id) || (tag && byId.get(id)) || null;
+      if (!j || !j.verdict) return byId.has(id) || judged.has(id) ? "" : "no shared tree with this id loads with this mod";
+      return FTP.verdictWords(j.verdict, j.why, words.name);
+    }
+    if (reach) return FTP.reachOfWords(reach.get(id) || { found: false }, nameOfTag);
+    return byId.has(id) ? "" : "no shared tree with this id loads with this mod";
+  };
+  const linkedEl = overlay.querySelector("[data-sf-linked]");
+  linkedEl.innerHTML = linked.length
+    ? linked.map((id) => {
+        const root = byId.get(id) || judged.get(id) || { rootId: id };
+        const why = reachOf(id);
+        return `<div class="sf-dialog-row" data-sf-root="${escapeHtml(id)}"><div class="sf-dialog-row-text"><div class="sf-dialog-row-name">${escapeHtml(sharedRootLabel(root))}</div>` +
+          (why ? `<div class="sf-dialog-row-reach">${escapeHtml(why)}</div>` : "") + `</div>` +
+          `<button type="button" data-sf-disable="${escapeHtml(id)}"${heldWhy ? ` disabled title="${escapeHtml(heldTreeReadOnlyWords(heldWhy))}"` : ""}>Unlink</button></div>`;
+      }).join("")
+    : `<p class="sf-dialog-none">${escapeHtml(words.noneLinked)}</p>`;
+  const linkedSet = new Set(linked);
+  const rank = (g) => (g.verdict === "yes" ? 0 : g.verdict === "maybe" ? 1 : g.verdict === "no" ? 2 : 0);
+  const offer = available.filter((g) => !linkedSet.has(g.rootId)).map((g, i) => ({ g, i }))
+    .sort((a, b) => (countryScope ? rank(a.g) - rank(b.g) : 0) || a.i - b.i).map((x) => x.g);
+  const addEl = overlay.querySelector("[data-sf-available]");
+  if (readError && !available.length) {
+    addEl.innerHTML = `<p class="sf-dialog-none">Nova could not read the shared trees that load with ${escapeHtml(workingFocusModName())}: ${escapeHtml(readError)}</p>`;
+  } else if (!offer.length) {
+    addEl.innerHTML = `<p class="sf-dialog-none">${escapeHtml(words.noneAvailable)}</p>`;
+  } else {
+    addEl.innerHTML =
+      `<div class="sf-dialog-add-row"><select id="sfAddSelect">${offer.map((g) => `<option value="${escapeHtml(g.rootId)}">${escapeHtml(FTP.availableRootWords(g, words, (id) => stripLocDisplayCodes(getLocalization(id))))}</option>`).join("")}</select>` +
+      `<button type="button" data-sf-add${heldWhy ? ` disabled title="${escapeHtml(heldTreeReadOnlyWords(heldWhy))}"` : ""}>Link</button></div>` +
+      `<p class="sf-dialog-pick-why" data-sf-pick-why></p>`;
+    const sel = addEl.querySelector("#sfAddSelect");
+    const whyEl = addEl.querySelector("[data-sf-pick-why]");
+    const showWhy = () => {
+      const g = byId.get(sel.value);
+      const where = g ? `In ${String(g.relPath || g.file || "").split(/[\\/]/).pop()}` : "";
+      const v = g && countryScope && g.verdict ? FTP.verdictWords(g.verdict, g.why, words.name) : "";
+      whyEl.textContent = [where, v ? `it ${v}` : ""].filter(Boolean).join("; ") + (where || v ? "." : "");
+    };
+    sel.addEventListener("change", showWhy);
+    showWhy();
+  }
+  overlay.querySelectorAll("[data-sf-disable]").forEach((b) => b.addEventListener("click", () => {
+    const id = b.getAttribute("data-sf-disable");
+    close();
+    sharedLinkAsked(id, false, { words, root: byId.get(id) || judged.get(id) || null }).catch(() => {});
+  }));
   const addBtn = overlay.querySelector("[data-sf-add]");
-  if (addBtn) addBtn.addEventListener("click", async () => { const sel = overlay.querySelector("#sfAddSelect"); const id = sel && sel.value; if (!id) return; close(); await cfSaveSharedConnection(id, true); });
+  if (addBtn) addBtn.addEventListener("click", () => {
+    const sel = overlay.querySelector("#sfAddSelect");
+    const id = sel && sel.value;
+    if (!id) return;
+    close();
+    sharedLinkAsked(id, true, { words, root: byId.get(id) || null }).catch(() => {});
+  });
 }
 
-// Enable/disable a shared-focus connection on the loaded tree, then reload the shared layer.
-async function cfSaveSharedConnection(sharedId, enabled) {
+/**
+ * What a Link or Unlink in the 🔗 dialog does, by what the open tree is: while going back to the generic tree waits for Save, it is
+ * an edit, and cancels that; in a country's view it opens "Give … its own tree?" with that shared tree ticked (Link) or not
+ * (Unlink); elsewhere it writes the open tree's file (cfSaveSharedConnection, which holds a tree this page cannot save).
+ */
+async function sharedLinkAsked(sharedId, enabled, opts = {}) {
+  // ⛔ #a-cancelled-wait-names-what-cancelled-it — the status names the Link (or Unlink) that cancelled going back to the generic tree
+  if (pendingUnassign) { cancelPendingUnassign(enabled ? "link" : "unlink", { label: sharedRootLabel(sharedId) }).catch(() => {}); return false; }
+  if (countryView) {
+    const ask = enabled ? { link: sharedId, focusCount: opts.root && opts.root.focusCount } : { unlink: sharedId };
+    openGiveOwnTreeConfirm({ reason: "shared", ask }).catch(() => {});
+    return false;
+  }
+  return cfSaveSharedConnection(sharedId, enabled, { words: opts.words, ask: true });
+}
+
+// Link or unlink a shared tree (root) on the open tree's file, then draw the shared trees again. A link asks the server first
+// (dryRun: nothing written) and, when it has warnings, asks the modder (opts.ask, the 🔗 dialog's Link; false: asked already).
+// opts.statusPrefix: words to say before what was done (after "Give … its own tree", the copy just made). Resolves true when written.
+async function cfSaveSharedConnection(sharedId, enabled, opts = {}) {
+  // #back-to-generic-waits-for-save — an edit cancels going back to the generic tree; nothing is linked (and the status says which)
+  if (pendingUnassign) { cancelPendingUnassign(enabled ? "link" : "unlink", { label: sharedRootLabel(sharedId) }).catch(() => {}); return false; }
+  // ⛔ #country-view-is-read-only — this writes the loaded file at once: never in country view, never into a file this page cannot save
+  if (focusTreeWriteIsHeld("shared")) return false;
   const ctx = treeOwnerContext();
-  if (ctx.error || !ctx.modRoot || !ctx.rel) return;
+  if (ctx.error || !ctx.modRoot || !ctx.rel) return false;
+  const words = opts.words || sharedTreeWordsForOpenTree();
+  const label = sharedRootLabel(sharedId);
+  const treeId = (loadedTreeEntry && loadedTreeEntry.treeId) || sharedTreeId || loadedTreeIdOf(sourceText) || "";
+  const body = { modPath: ctx.modRoot, relPath: ctx.rel, treeId, sharedId, enabled };
+  if (loadedTreeEntry && loadedTreeEntry.tag) body.tag = loadedTreeEntry.tag;
+  let asked = false;
   try {
-    const r = await fetch("/api/focus/shared-connection", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ modPath: ctx.modRoot, relPath: ctx.rel, treeId: sharedTreeId || "", sharedId, enabled }),
-    });
+    if (enabled && opts.ask !== false) {
+      // ⛔ C3 — Link asks the server first: what the modder should know before this link is made (the game hides the branch for this
+      // country, its first focus can never be taken here, it is drawn next to a shared tree this one does not link…); nothing written
+      const dr = await fetch("/api/focus/shared-connection", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...body, modPath: body.modPath, dryRun: true }) });
+      const dd = await parseJsonSafe(dr);
+      if (!dr.ok || !dd || !dd.ok) { (window.nbAlert || alert)((dd && dd.error) || "Could not link the shared tree."); return false; }
+      if (dd.changed === false) { setStatus(`${opts.statusPrefix ? `${opts.statusPrefix} ` : ""}${label} is linked to ${words ? words.target : "this tree"} already: nothing to change.`); return false; }
+      const warnings = Array.isArray(dd.warnings) ? dd.warnings.filter(Boolean) : [];
+      if (warnings.length && FTP && words) {
+        const yes = await askFocusPage(FTP.sharedLinkAskWords(words, label, warnings));
+        if (!yes) { setStatus(`${label} was not linked: nothing was written.`); return false; }
+        asked = true;
+      }
+    }
+    // the modder said yes to these very warnings: the write's reply carries them again, and is not shown again (#notes-shown-once)
+    const headers = { "Content-Type": "application/json" };
+    if (asked) headers["X-Nova-Notes-Shown"] = "1";
+    const r = await fetch("/api/focus/shared-connection", { method: "POST", headers, body: JSON.stringify(body) });
     const data = await r.json();
-    if (!r.ok || !data.ok) { (window.nbAlert || alert)(data.error || "Could not update the shared connection."); return; }
+    if (!r.ok || !data.ok) { (window.nbAlert || alert)(data.error || `Could not ${enabled ? "link" : "unlink"} ${label}.`); return false; }
+    if (data.changed === false) {
+      setStatus(`${opts.statusPrefix ? `${opts.statusPrefix} ` : ""}${label} ${enabled ? "is linked to" : "is not linked to"} ${words ? words.target : "this tree"} already: nothing to change.`);
+      return false;
+    }
     // #source-patch-invalidates-block-offsets — this used to patch sourceText directly, which shifts every
     // parsed focus offset and makes the next Save splice the tree at the wrong places. The server has already
     // written the change; this only has to stop a later focus-tree save undoing it, so stage it and let the
     // save apply it to the rewritten output.
     if (typeof sourceText === "string" && sourceText) {
+      // #a-dotted-shared-id-matched-another — the id is the pattern's TEXT, escaped and ended where a bareword ends, as the server's
+      // setSharedFocusConnection matches it: unescaped, the `.` of `A.B` matched `AxB`'s line, and `\b` never ends an id ending in `-`.
+      const idPattern = String(sharedId).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       pendingTreeHeaderEdits.set("shared_focus:" + sharedId, {
         kind: enabled ? "upsert" : "remove",
-        match: "(^|\\n)[ \\t]*shared_focus[ \\t]*=[ \\t]*" + sharedId + "\\b[^\\n]*",
+        caption: !enabled,   // #a-removed-link-takes-its-caption — an unlinked line takes its caption, as the server did
+        treeId,   // ⛔ #a-header-edit-lands-in-the-open-tree — the tree the server just wrote it into, not the file's first
+        match: "(^|\\n)[ \\t]*shared_focus[ \\t]*=[ \\t]*" + idPattern + "(?=[ \\t\\r\\n}#]|$)[^\\n]*",
         line: "shared_focus = " + sharedId,
         // $1 is the captured newline (or "" at the very start of the file) — without it the line lands on
         // the end of whatever came before. #header-upsert-eats-the-newline
@@ -12756,10 +13289,16 @@ async function cfSaveSharedConnection(sharedId, enabled) {
     // Without adopting the fingerprint it returns, every later save is refused with "changed on disk after
     // you opened it", and the only remedy offered (reload) throws away whatever else was staged.
     if (data.fingerprint) loadedFingerprint = data.fingerprint;
-    setStatus(enabled ? `Linked shared group ${sharedId}.` : `Disabled shared group ${sharedId}.`);
+    // (a warning the modder was not asked about reaches them through the write-note surface, loading-overlay.js: not here as well)
+    const done = words && FTP ? FTP.sharedLinkDoneWords(words, label, enabled, openTreeUsedBy()) : (enabled ? `Linked ${label}.` : `Unlinked ${label}.`);
+    setStatus(`${opts.statusPrefix ? `${opts.statusPrefix} ` : ""}${done}`);
+    // #generic-tree-list — the list's entries carry each tree's links (the 🌐 generic tree's are what its toolbar counts): ask again
+    await populateCountryTreeSelect({ force: true });
     await loadSharedFocuses();
+    return true;
   } catch (e) {
-    (window.nbAlert || alert)("Could not update the shared connection: " + (e && e.message ? e.message : e));
+    (window.nbAlert || alert)(`Could not ${enabled ? "link" : "unlink"} ${label}: ` + (e && e.message ? e.message : e));
+    return false;
   }
 }
 
@@ -12837,6 +13376,18 @@ function parseTreeContinuousPosition(text) {
   return { x, y };
 }
 try { window.__novaParseTreeContinuousPosition = parseTreeContinuousPosition; } catch (_) {} // exposed for tests
+
+/**
+ * ⛔ #a-header-edit-lands-in-the-open-tree — the tree the continuous-focus panel shows and moves: the open tree (`openTreeId`, the
+ * list entry's) when the file has it, else the file's first, as before. → { treeId, pos } (pos: its continuous_focus_position, or
+ * null when it gives none).
+ */
+function continuousPositionOfOpenTree(text, openTreeId) {
+  const src = String(text || "");
+  const block = openTreeId ? focusTreeBlockById(maskPdxComments(src), openTreeId) : null;
+  if (block) return { treeId: String(openTreeId), pos: parseTreeContinuousPosition(src.slice(block.open, block.close + 1)) };
+  return { treeId: (src.match(/focus_tree\s*=\s*\{[\s\S]*?\bid\s*=\s*([A-Za-z0-9_]+)/) || [])[1] || "", pos: parseTreeContinuousPosition(src) };
+}
 
 function cfPanelBaseSize() {
   return { width: CF_BOX_W, height: cfPanelCollapsed ? CF_HEAD_H : CF_BOX_H };
@@ -12970,7 +13521,9 @@ async function cfResolveIconUrls(keys) {
 // Fetch the active mod's continuous-focus palette (or the inherited base one) and render the panel.
 async function loadContinuousFocusPanel() {
   try {
-    const ctx = treeOwnerContext();
+    // #a-lower-layer-file-is-viewed-not-adopted — a tree opened from below the working mod shows the WORKING mod's palette (the one
+    // the game uses with it), and a palette edit lands in the working mod, never in the layer the tree's file sits in.
+    const ctx = focusTreeRequestContext();
     if (ctx.error || !ctx.modRoot) { cfState = null; removeCfPanel(); return; }
     const r = await fetch(`/api/continuous-focus/list?modPath=${encodeURIComponent(ctx.modRoot)}`);
     const data = await r.json();
@@ -12980,8 +13533,9 @@ async function loadContinuousFocusPanel() {
     if (!pal) { cfState = null; removeCfPanel(); return; }
     // Placement: the per-country focus_tree override (continuous_focus_position) wins over the shared
     // palette `position`. This is why ARM's box (x=3000 y=1850) sits clear of its focuses in-game.
-    const treePos = parseTreeContinuousPosition(sourceText);
-    const treeId = (String(sourceText || "").match(/focus_tree\s*=\s*\{[\s\S]*?\bid\s*=\s*([A-Za-z0-9_]+)/) || [])[1] || "";
+    // ⛔ #a-header-edit-lands-in-the-open-tree — the OPEN tree's: in Novum Vexillum's japan.txt the panel showed, and a drag moved,
+    // the position of the file's first tree, not Japan's own (the sixth).
+    const { treeId, pos: treePos } = continuousPositionOfOpenTree(sourceText, loadedTreeEntry && loadedTreeEntry.treeId);
     const palettePos = pal.position || null;
     const iconMap = await cfResolveIconUrls([...pal.focuses.map((f) => f.icon), CF_GOLD_FRAME_KEY]);
     pal.focuses.forEach((f) => { f.iconUrl = iconMap.get(f.icon) || genericFocusIconUrl || ""; });
@@ -13206,6 +13760,7 @@ function cfStageTreePosition(x, y) {
   // splices the file to pieces while reporting success.
   pendingTreeHeaderEdits.set("continuous_focus_position", {
     kind: "upsert",
+    treeId: cfState.treeId || "",   // ⛔ #a-header-edit-lands-in-the-open-tree — the tree the panel shows, not the file's first
     match: "continuous_focus_position\\s*=\\s*\\{[^}]*\\}",
     line: "continuous_focus_position = { x = " + Math.round(x) + " y = " + Math.round(y) + " }",
   });
@@ -13977,7 +14532,8 @@ function rewriteFocusBlockConditions(blockText, focus) {
     // #focus-key-case-variant — the spelling the file used, captured BEFORE the strip removes it. A focus
     // that says `AVAILABLE` gets `AVAILABLE` back; rewriting it to `available` would change a focus the
     // user only visited. Falls back to the canonical name for a section that was not there.
-    const spelt = (new RegExp(`(?:^|\\n)[ \\t]*(${name})\\s*=\\s*\\{`, "i").exec(text) || [, name])[1];
+    const firstSection = findFocusSections(text, name)[0];
+    const spelt = firstSection ? text.slice(firstSection.start, firstSection.start + name.length) : name;
     const stripped = stripAllSubsectionsNamed(text, name);
     const trimmed = String(body || "").trim();
     if (!trimmed) return stripped; // emptied -> remove section
@@ -14520,22 +15076,31 @@ async function fetchRoot() {
         "Idea verify did not find Steam HOI4 workshop content. Set environment variable HOI4_WORKSHOP_ROOT to your steamapps/workshop/content/394360 folder if workshop mods are rejected.";
     }
   }
-  if (filePathEl) filePathEl.value = "";
+  // …not under a tree the modder opened while the page was starting (the country list is often ready first)
+  if (filePathEl && !(loadedPath && parsed)) filePathEl.value = "";
   vanillaUiBgUrl = `/api/vanilla-ui?rel=${encodeURIComponent(VANILLA_UI_BG_REL)}`;
 }
 
-async function loadFile() {
-  if (loadInFlight) return;
-  if (!filePathEl) return;
+// options (#generic-tree-list): keepRoot — open the file without making its mod the working mod (POST /api/load keepRoot: the
+// picker sends it for every file outside the working mod, a country's generic tree in Millennium Dawn under an add-on);
+// entry — the picker's entry the file is opened as (else the list's entry for the file, once the list knows it). Resolves true
+// once the tree is on the canvas.
+async function loadFile(options = {}) {
+  if (loadInFlight) return false;
+  if (!filePathEl) return false;
   if (saveInFlight) {
     setStatus("Please wait for current save to finish.", true);
-    return;
+    return false;
   }
   const value = filePathEl.value.trim();
   if (!value) {
     setStatus("Use Load to choose a focus tree (.txt) from disk.", true);
-    return;
+    return false;
   }
+  const keepRoot = options.keepRoot === true;
+  const openAs = options.entry || null;
+  const modChangeGenAtStart = focusModChangeGen; // #a-mod-switch-leaves-the-tree-editable — see the check after /api/load answers
+  let loadedOk = false;
   loadInFlight = true;
   refreshPrimaryButtons();
   cancelPrereqLinkMode(true);
@@ -14550,7 +15115,7 @@ async function loadFile() {
       response = await fetch("/api/load", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path: value }),
+        body: JSON.stringify(keepRoot ? { path: value, keepRoot: true } : { path: value }),
       });
       payload = await parseJsonSafe(response);
     } catch (netErr) {
@@ -14558,6 +15123,20 @@ async function loadFile() {
       setStatus(`Load failed: ${nm}`, true);
       dbgError("Load request failed (network or server unreachable)", nm);
       return;
+    }
+    // ⛔ #a-mod-switch-leaves-the-tree-editable — "Active mod" changed while this tree was opening: the answer is for the mod the page
+    // has left, and is dropped (the load-generation pattern of the tree list's own requests). Adopted, it lifted the hold on the tree
+    // of that mod (setLoadedTreeState) and opened the tree picked, editable and with no banner, under the new mod's name; judged
+    // against that mod, the writes keyed on "Active mod" (+ New Tree, a names file for its focus names) went into it. The tree on the
+    // screen stays as the change left it, and loadFirstTreeOfActiveMod opens the new mod's tree once this load has ended.
+    if (modChangeGenAtStart !== focusModChangeGen) {
+      if (filePathEl) filePathEl.value = loadedPath || "";   // the box names the tree on the screen, not the one dropped
+      setStatus(`${value.split(/[\\/]/).pop()} was not opened: "Active mod" changed to ${workingFocusModName()} while it was opening.`);
+      // The new mod's tree waits for this load to end, and /api/load answers one request per 120 ms (the server's
+      // FILE_IO_MIN_INTERVAL_MS): ended at once, the next one was refused as too soon ("Please wait a moment before loading again"),
+      // and the new mod's tree did not open. Adopting a tree took longer than that, so it never came up before.
+      await new Promise((r) => setTimeout(r, 150));
+      return false;
     }
     if (!response.ok) {
       let msg = payload.error || "Load failed.";
@@ -14567,7 +15146,14 @@ async function loadFile() {
       return;
     }
 
-    if (payload.snapshotAvailable) {
+    // ⛔ #a-lower-layer-file-is-viewed-not-adopted — keepRoot (every load the tree picker makes) leaves the working mod the page's
+    // mod, whatever the file is. A file under the working mod's folder is that mod's own; one outside it was opened from a layer
+    // below (the base game, a mod yours builds on), and requests about it name the working mod.
+    const workingMod = workingFocusModPath();
+    const fromBelow = keepRoot && !(workingMod && isPathUnderDir(String(payload.path || value), workingMod));
+    // A session snapshot is offered only for a file this page can save: never in country view, nor for a file opened from below.
+    const offerSnapshot = !fromBelow && !(FTP && FTP.isCountryView(openAs)) && !(openAs && openAs.readOnly);
+    if (payload.snapshotAvailable && offerSnapshot) {
       const msg = "An unsaved session snapshot was found that is newer than this file. Would you like to restore your unsaved changes?";
       const confirmRestore = window.focusEditor && window.focusEditor.showConfirmDialog
         ? await window.focusEditor.showConfirmDialog(msg)
@@ -14631,9 +15217,18 @@ async function loadFile() {
     sourceText = nextSource;
     loadedFingerprint = novaFileFingerprint(nextSource);
     loadedPath = nextPath;
+    let adoptedAnotherMod = false;
     try {
-      localStorage.setItem("lastLoadedFocusFilePath", loadedPath);
+      // A file opened from below the working mod is not the mod's: the other makers read this to guess the mod, so it is not set.
+      if (!fromBelow) localStorage.setItem("lastLoadedFocusFilePath", loadedPath);
       sessionStorage.setItem("sessionLoadedFocusFilePath", loadedPath);
+      // ⛔ #a-lower-layer-file-is-viewed-not-adopted — a file opened with keepRoot adopts nothing: the page goes on editing the mod in
+      // "Active mod", as the server does. And editorActiveRootPath (below) is that mod: the call sites that send it as the mod to
+      // write into wrote into the mod a tree was last ADOPTED from — after "Active mod" changed, the previous one.
+      if (keepRoot) {
+        if (workingMod) editorActiveRootPath = workingMod;
+      } else {
+      const modBefore = workingFocusModPath();
       // Adopt the loaded country's mod as the active workspace so the maker pages and the
       // Home selector follow it. inferModRootFromFocusPath returns "" for vanilla / non-mod
       // paths, so we never overwrite the active mod with a bogus value.
@@ -14656,7 +15251,16 @@ async function loadFile() {
       // construction. A vanilla tree yields "" and leaves the value alone — matching the server, which
       // also keeps its current root in that case (#vanilla-focus-load-clears-active-mod).
       if (loadedModRoot) editorActiveRootPath = loadedModRoot;
+      // #focus-mod-selector-goes-stale — a tree opened from another mod (Load) makes that mod the working one: "Active mod"
+      // said the old one, so + New Tree and the country list went on naming it.
+      adoptedAnotherMod = !!loadedModRoot && !pathEquals(loadedModRoot, modBefore);
+      }
     } catch (_e) {}
+    // What the open tree is: the entry it was picked as (or the list's entry for this file), a country view, or read-only here.
+    setLoadedTreeState({ fromBelow, entry: openAs, path: nextPath, source: nextSource });
+    // The list follows without a call here: the tree has no entry in the old mod's list, so loadSharedFocuses (below) waits for the
+    // new mod's list before it draws anything (a forced fetch here was measured redundant: removing it changed nothing).
+    if (adoptedAnotherMod) syncFocusModSelectorToActive();
     try {
       await syncLocalizationTargetFromStatus({ allowAutoPick: true });
     } catch (syncErr) {
@@ -14683,6 +15287,11 @@ async function loadFile() {
     if (savedSelectedFocusId && parsed.focuses.some(f => f.id === savedSelectedFocusId)) {
       selectedIds.add(savedSelectedFocusId);
       openSidebarForSelection();
+    } else {
+      // #sidebar-outlives-its-focus — the focus the sidebar showed is not in this tree (another tree, or a country's own copy, whose
+      // ids carry its tag): it stayed open beside a tree it is not in, showing that focus and whatever was typed into it — after
+      // "Give Bhutan its own tree", the very edit the copy did not take. An edit made in it reaches nothing.
+      closeSidebar();
     }
     hideMarquee();
     marqueeState = null;
@@ -14690,6 +15299,7 @@ async function loadFile() {
     renderFocuses();
     clearHistory();
     markDirty(false);
+    captureHeldTreeBaseline(); // #country-view-is-read-only — what a held edit is rolled back to
     if (localizationLoadMessage) {
       setStatus(`Loaded ${parsed.focuses.length} focuses.${localizationLoadMessage}`, true);
     } else {
@@ -14698,6 +15308,7 @@ async function loadFile() {
     checkEmptyFocusTreeOverlay();
     loadContinuousFocusPanel(); // fetch + render the Continuous Focuses panel for this tree (non-blocking)
     loadSharedFocuses(); // fetch + render the inherited shared-focus branches (read-only, non-blocking)
+    loadedOk = true;
   } catch (err) {
     endDrag();
     cancelPendingDrag(false);
@@ -14721,12 +15332,14 @@ async function loadFile() {
     const msg = err && err.message ? err.message : String(err || "Unknown error");
     setStatus(`Load could not finish: ${msg}`, true);
     dbgError("Parse / render after load failed", msg);
+    setLoadedTreeState({}); // no tree is open: no country view, nothing held
     checkEmptyFocusTreeOverlay();
   } finally {
     loadInFlight = false;
     refreshPrimaryButtons();
     if (typeof syncCountryTreeSelectToLoaded === "function") syncCountryTreeSelectToLoaded(); // dropdown shows the open country
   }
+  return loadedOk;
 }
 
 async function saveFile() {
@@ -14749,6 +15362,19 @@ async function saveFileWithOptions(options = {}) {
   }
   if (loadInFlight) {
     if (!fromAuto) setStatus("Cannot save while loading a file. Please wait.", true);
+    return;
+  }
+  // ⛔ #back-to-generic-waits-for-save (C4) — + New Tree > 🌐 Generic tree: Save gives the country's own tree back (its country block
+  // names nobody), asked BEFORE the dirty check (nothing is unsaved: the tree on the screen is another file) and before the country
+  // view's hold. Never /api/save, never a snapshot, never from autosave.
+  if (pendingUnassign) {
+    if (!fromAuto) await applyPendingUnassign();
+    return;
+  }
+  // ⛔ #country-view-is-read-only — the loaded file is never written in country view (Save IS "Give <country> its own tree?"), nor
+  // when this page cannot save it (the base game, a mod yours depends on). Autosave just stops here.
+  if (parsed && (countryView || loadedTreeReadOnly)) {
+    if (!fromAuto) focusTreeWriteIsHeld("save");
     return;
   }
   if (!parsed || !dirty) return;
@@ -14774,7 +15400,8 @@ async function saveFileWithOptions(options = {}) {
     if (!fromAuto) {
       const target = await ensureLocalizationTargetInteractive();
       if (!target) {
-        setStatus("Could not resolve a localization file path for pending text edits.", true);
+        // #only-copied-names-is-no-names-file — in plain words, after the offer of a names file was declined (or could not be made)
+        setStatus(`Nothing was saved: the new focus names have no names file of ${workingFocusModName()}'s to go into. Save again to have Nova create one.`, true);
         return;
       }
     } else {
@@ -14965,23 +15592,33 @@ async function saveFileWithOptions(options = {}) {
       pendingLocalizationEdits.forEach((value, focusId) => {
         entries[focusId] = { name: value.name || "", desc: value.desc || "" };
       });
-      const locPath = await ensureLocalizationTargetInteractive();
+      const locPath = await ensureLocalizationTargetInteractive({ noOffer: fromAuto });
+      // ⛔ #a-save-says-why-its-names-were-not-written — markDirty(true) writes "Loaded N focuses (unsaved)" over the status line, so on
+      // each way the names can fail it goes FIRST: after the reason, it wiped the reason in the same moment, and a Save whose names
+      // were refused said only that the tree was unsaved, on every Save after it too.
       if (!locPath) {
-        if (!fromAuto) setStatus("Focus tree saved. Pick/create a localization file, then Save again to write name/description.", true);
         markDirty(true);
+        if (!fromAuto) setStatus("Focus tree saved. Pick/create a localization file, then Save again to write name/description.", true);
         return;
       }
       let locRes;
       let locPayload;
       try {
+        // ⛔ #a-name-goes-to-the-mod-being-edited — the mod this page edits, the one the names file was picked for
+        // (syncLocalizationTargetFromStatus asks /api/localization/status about editorRequestModRoot()), as the continuous focus's name
+        // and the strip after a delete already say. Named by nobody, the server judged the file by ITS active mod, which no tree this
+        // page opens with keepRoot moves: after "Active mod" was changed on this page (or another mod chosen on Home), every Save
+        // refused the names typed into a tree of the mod being edited ("Localization file must be inside mod/localisation/english…"),
+        // and they were written nowhere.
         locRes = await fetch("/api/localization/upsert", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ path: locPath, entries }),
+          body: JSON.stringify({ path: locPath, modPath: editorRequestModRoot(), entries }),
         });
         locPayload = await parseJsonSafe(locRes);
       } catch (locNetErr) {
         const nm = locNetErr && locNetErr.message ? locNetErr.message : String(locNetErr);
+        markDirty(true);
         if (!fromAuto) {
           setStatus(
             `Focus tree was saved, but the localization request failed (${nm}). Check the connection and Save again to write names/descriptions.`,
@@ -14989,13 +15626,19 @@ async function saveFileWithOptions(options = {}) {
           );
         }
         dbgError("Localization upsert request failed", nm);
-        markDirty(true);
         return;
       }
       if (!locRes.ok) {
-        if (!fromAuto) setStatus(`Focus tree saved, but localization failed: ${locPayload.error || "unknown error"}`, true);
         markDirty(true);
+        if (!fromAuto) setStatus(`Focus tree saved, but localization failed: ${(locPayload && locPayload.error) || "unknown error"}`, true);
         return;
+      }
+      // ⛔ #a-focus-save-restates-inherited-text — the text the sidebar compares with (sidebarShownLoc) is, for the focus it shows, the
+      // text this Save just wrote. It stayed the text from before the Save, which the sidebar does not refill, so a name or description
+      // typed back to it afterwards matched, was never queued, and the next Save said "Saved" and left the new text in the names file.
+      if (sidebarShownLoc && Object.prototype.hasOwnProperty.call(entries, sidebarShownLoc.id)) {
+        const written = entries[sidebarShownLoc.id];
+        sidebarShownLoc = { id: sidebarShownLoc.id, name: written.name, desc: written.desc };
       }
       try {
         await fetchLocalizationMap(true); // localization was just upserted — force a fresh pull
@@ -15021,9 +15664,11 @@ async function saveFileWithOptions(options = {}) {
     // #focus-id-unique-per-file-only — this tree's ids just changed on disk, and the cross-tree lookup is
     // cached per mod. Drop it so opening another tree sees the ids this save added.
     invalidateFocusIdsAcrossMod();
-    const saveMode = "absolute mode";
-    if (fromAuto) setStatus(`Autosaved (${saveMode})`);
-    else { setStatus(`Saved (${saveMode}) to ${savePath}`); autoRestoreFocusIcons(); }
+    // ⛔ #a-save-says-what-it-wrote — "Saved common/national_focus/BHU_focus.txt in VGT MD Addon.": the file by its place in the mod, the
+    // mod by its name. It said "Saved (absolute mode) to C:\Users\…\BHU_focus.txt", a mode no modder chose and a path to read past.
+    const savedWords = focusSavedFileWords(savePath);
+    if (fromAuto) setStatus(`Autosaved ${savedWords}.`);
+    else { setStatus(`Saved ${savedWords}.`); autoRestoreFocusIcons(); }
   } catch (err) {
     const msg = err && err.message ? err.message : String(err);
     setStatus(fromAuto ? `Autosave failed: ${msg}` : `Save failed: ${msg}`, true);
@@ -15036,6 +15681,8 @@ async function saveFileWithOptions(options = {}) {
 
 async function runAutosaveTick() {
   if (!autosaveEnabled || !parsed || !dirty || !loadedPath || saveInFlight || loadInFlight || hasOpenDialog()) return;
+  if (countryView || loadedTreeReadOnly) return; // #country-view-is-read-only — autosave is off for a tree no edit may reach
+  if (pendingUnassign) return;                   // #back-to-generic-waits-for-save — only Save gives a tree back
   
   // Requirement 4.1: Session Snapshot - ensure we have a backup before serious auto-edits
   await saveFileWithOptions({ fromAuto: true, snapshot: true });
@@ -15083,17 +15730,27 @@ async function populateTreeOwnerCountryList(modRoot) {
     const q = key ? `?modPath=${encodeURIComponent(key)}` : "";
     const raw = await (await fetch(`/api/countries/catalog${q}`)).json();
     const arr = Array.isArray(raw) ? raw : (raw && raw.items) || [];
+    // ⛔ C6 — never a dynamic tag (D01…, a civil war's slot): the game makes those during play, and no tree's owner is one. The
+    // focus page's list is the catalogue without them (the server's countryTagSectionsThatLoad): only its countries are offered.
+    let known = null;
+    try {
+      const list = focusTreeListIsFor(key) ? focusTreeList : (key && pathEquals(key, workingFocusModPath()) ? await populateCountryTreeSelect() : null);
+      if (list && Array.isArray(list.countries) && list.countries.length) known = new Set(list.countries.map((c) => String(c.tag || "").toUpperCase()));
+    } catch (_) { known = null; }
     if (dl) dl.innerHTML = "";
     treeOwnerCountryNames.clear();
     arr.forEach((it) => {
       const tag = String((it && (it.tag || it.id)) || "").toUpperCase();
+      if (known && !known.has(tag)) return;
       // 🈯 These three helpers in this dialog — the datalist, the name label and the owner lookup — were the
       // last holders of `[A-Z]{2,3}`, wrong in BOTH directions at once: they dropped every digit-bearing tag
       // (79 of 1,186 in the corpora, and every Z00-style tag the Map's ✨ New country path suggests by
       // default, so a country made the recommended way never appeared in the owner list), while admitting a
       // 2-character tag the save gate below them refuses. Same shape as applyTreeOwner. #country-tag-shape
       if (!/^[A-Z][A-Z0-9]{2}$/.test(tag)) return;
-      const nm = (it && (it.name || it.label)) || "";
+      // #a-new-tree-names-its-country — the catalog names a country `displayName` (country-setup.js and map.js read that): `name` and
+      // `label` are never there, so this dialog named no country at all, "NEP's tree at weight 100" and an empty name by the tag.
+      const nm = (it && (it.displayName || it.name || it.label)) || "";
       if (nm) treeOwnerCountryNames.set(tag, nm);
       if (dl) {
         const opt = document.createElement("option");
@@ -15121,7 +15778,7 @@ function renderTreeOwnerCurrent(tree) {
   if (!el) return;
   el.className = "tree-owner-current";
   const tags = (tree && tree.tags && tree.tags.length ? tree.tags : (tree && tree.tag ? [tree.tag] : []));
-  const alsoDefault = tree && tree.isDefault === true ? " · also flagged as the default tree" : "";
+  const alsoDefault = tree && tree.isDefault === true ? " · also marked default = yes" : "";
   if (tags.length) {
     el.classList.add("tree-owner-current--assigned");
     const w = tree.weight != null ? tree.weight : 100;
@@ -15132,10 +15789,10 @@ function renderTreeOwnerCurrent(tree) {
         : "");
   } else if (tree && tree.hasCountryBlock && tree.weight != null && tree.weight > 0) {
     el.classList.add("tree-owner-current--default");
-    el.innerHTML = `Currently a <strong>shared tree</strong> — used by every country that doesn't have its own (weight ${tree.weight})${alsoDefault}.`;
+    el.innerHTML = `Currently a <strong>generic tree</strong> — used by every country that doesn't have its own (weight ${tree.weight})${alsoDefault}.`;
   } else if (tree && tree.isDefault === true) {
     el.classList.add("tree-owner-current--default");
-    el.innerHTML = "Currently the <strong>default / fallback tree</strong> — used by any country without its own.";
+    el.innerHTML = "Currently the <strong>generic tree</strong> (default = yes) — used by any country without its own.";
   } else {
     el.classList.add("tree-owner-current--none");
     el.textContent = "Not assigned to any country yet.";
@@ -15230,8 +15887,8 @@ function onTreeOwnerModeChange() {
     // Its own element, not treeOwnerCompete: syncTreeOwnerCompete() below re-hides that one every call.
     if (otherDefault) {
       const who = treeOwnerEsc(String(otherDefault.treeId || otherDefault.fileName || "another tree"));
-      takenEl.innerHTML = `⚠ <strong>${who}</strong> is already this mod's default / fallback tree, and HOI4 ` +
-        `uses one. This tree stays shared without that flag — it doesn't need it: a shared tree is picked by ` +
+      takenEl.innerHTML = `⚠ <strong>${who}</strong> is already this mod's default = yes tree, and HOI4 ` +
+        `uses one. This tree is still a generic tree without that flag — it doesn't need it: a generic tree is picked by ` +
         `every country that has no tree of its own.`;
     }
   }
@@ -15263,6 +15920,8 @@ function treeOwnerContext() {
 }
 async function openTreeOwnerDialog() {
   if (!treeOwnerDialog) return;
+  // ⛔ #country-view-is-read-only — the owner dialog writes the loaded file's header: in country view it is the confirm instead.
+  if (focusTreeWriteIsHeld("owner")) return;
   if (dirty) { setStatus("Save your focus changes first, then set the tree owner.", true); return; }
   const ctx = treeOwnerContext();
   if (ctx.error) { setStatus(ctx.error, true); return; }
@@ -15291,7 +15950,11 @@ async function openTreeOwnerDialog() {
     const w = (tree.weight != null ? Number(tree.weight) : 100);
     if (weightEl) weightEl.value = Number.isFinite(w) ? w : 100;
     const wcb = document.getElementById("treeOwnerWeightCustom");
-    if (wcb) wcb.checked = Number.isFinite(w) && w !== 100; // only "custom" if it isn't the default 100
+    // #a-new-tree-names-its-country — + New Tree (and the empty mod's copy of the generic tree) writes `country = { factor = 0 }`, a
+    // tree no country picks until one is named, then opens this dialog to name it. That 0 was ticked as a custom weight inside the
+    // collapsed Advanced, so naming the country, the one thing asked, ended on "Selection weight must be at least 1". A weight Save
+    // refuses is no choice to keep: below 1 the field offers the default.
+    if (wcb) wcb.checked = Number.isFinite(w) && w >= 1 && w !== 100; // only "custom" if it isn't the default 100
     if (defEl) defEl.checked = tree.isDefault === true;
   } catch (_) {
     if (tagEl) tagEl.value = "";
@@ -15325,6 +15988,7 @@ async function openTreeOwnerDialog() {
 }
 async function applyTreeOwner() {
   if (!treeOwnerDialog) return;
+  if (countryView || loadedTreeReadOnly) { if (treeOwnerDialog.close) treeOwnerDialog.close(); focusTreeWriteIsHeld("owner"); return; }
   const statusEl = document.getElementById("treeOwnerStatus");
   const tagEl = document.getElementById("treeOwnerTag");
   const weightEl = document.getElementById("treeOwnerWeight");
@@ -15372,11 +16036,16 @@ async function applyTreeOwner() {
     const data = await resp.json();
     if (!resp.ok || data.error) throw new Error(data.error || "Save failed.");
     if (treeOwnerDialog.close) treeOwnerDialog.close();
+    // the owner's words: a tree every country without its own falls back to is "the generic tree" ("shared" is a 🔗 branch)
     const who = shared
-      ? `the shared tree for every country without its own (weight ${weight})`
+      ? `the generic tree for every country without its own (weight ${weight})`
       : `${treeOwnerCountryLabel(tag)}'s tree at weight ${weight}`;
-    setStatus(`This tree is now ${who}${isDefault ? ", also flagged default" : ""}. Reloading…`);
-    await loadFile(); // resync in-memory source with the new header so a later focus Save keeps it
+    const saved = `This tree is now ${who}${isDefault ? ", also marked default = yes" : ""}.`;
+    setStatus(`${saved} Reloading…`);
+    // #a-new-tree-names-its-country — the reload's own "Loaded N focuses." took this line's place at once, so what Save did was never
+    // on the screen long enough to read: it is said again once the tree is back.
+    if ((await loadFile()) === true) setStatus(saved); // resync in-memory source with the new header so a later focus Save keeps it
+    populateCountryTreeSelect({ force: true }); // #generic-tree-list — which country starts with which tree just changed
   } catch (err) {
     if (statusEl) statusEl.textContent = (err && err.message) || "Save failed.";
   }
@@ -15423,65 +16092,869 @@ async function autoRestoreFocusIcons() {
   } catch (_) { /* best-effort; must never block or fail a save */ }
 }
 
-// Country quick-open: a dropdown of every country that already has a focus tree (mod + vanilla),
-// so switching to another country's tree is one click instead of hunting through the file picker.
-async function populateCountryTreeSelect() {
-  const sel = document.getElementById("countryTreeSelect");
+// ── 🌐 THE TREE PICKER: EVERY COUNTRY OF THE WORKING MOD, THE GENERIC TREE(S), THE TREES NO COUNTRY STARTS WITH #generic-tree-list ──
+//
+// The owner: "most people will search for their country name, to edit the country tree". The box (#countryTreeSelect, a
+// NovaCombo search box) lists what GET /api/focus/tree-list answers for the mod chosen in "Active mod" — the WORKING mod: the 🌐
+// generic tree(s), the trees no country starts with, then every country A-Z with the tree the game gives it. What is picked is
+// an ENTRY, tracked by its key, never by its file: 266 of Millennium Dawn's countries start with one file. The words come from
+// focus-tree-picker.js (FTP). A country on the generic tree or a group tree opens in COUNTRY VIEW (#country-view, below).
+//
+// This replaced a select of the mod's own trees only (the base mod's and the game's when the mod had none), keyed by file, which
+// was never rebuilt after + New Tree, Copy Generic Tree or an owner change.
+
+/**
+ * #the-veil-says-what-is-read — the app's "Loading…" veil (loading-overlay.js) covers the page when a request is slow, and with it the
+ * words this page gives a wait (beside the list, in the banner): while `text` is set the veil says it instead of "Working through your
+ * mod data". Returns the function that ends it.
+ */
+function focusPageActivity(text) {
+  try { if (window.NovaLoading && typeof window.NovaLoading.activity === "function") return window.NovaLoading.activity(text); } catch (_) {}
+  return () => {};
+}
+/** The mod chosen in "Active mod": the WORKING mod. Nothing in the picker or the country view changes it. */
+function workingFocusModPath() {
+  try { return String(localStorage.getItem("activeModPath") || "").trim(); } catch (_) { return ""; }
+}
+/**
+ * The working mod's name, as "Active mod" shows it. ⛔ #the-wait-names-the-mod — never its folder: the page asks for the tree list
+ * before "Active mod" has its names, and the words beside the box said "Reading the countries of vgt_md_addon…". Until the names
+ * come it is "your mod", and populateFocusModSelector puts the name in the words that wait.
+ */
+function workingFocusModName() {
+  return modNameOfRoot(workingFocusModPath()) || "your mod";
+}
+/** A mod's name as "Active mod" lists it (its descriptor's name), or "" while that list has no row for it. */
+function modNameOfRoot(root) {
+  const sel = document.getElementById("focusModSelector");
+  const opt = sel && root ? Array.prototype.find.call(sel.options, (o) => o.value && pathEquals(o.value, root)) : null;
+  return opt && String(opt.textContent || "").trim() ? String(opt.textContent).trim() : "";
+}
+/**
+ * A saved focus file in a modder's words (#a-save-says-what-it-wrote): "common/national_focus/BHU_focus.txt in VGT MD Addon" — its
+ * place in its mod and the mod by its name ("your mod" while "Active mod" has no names yet), "… in the base game" for a file of
+ * the game's own (⚙ Allow editing vanilla game files), or its file name alone outside both.
+ */
+function focusSavedFileWords(filePath) {
+  const fp = String(filePath || "").trim();
+  const fileName = fp.split(/[\\/]/).pop() || fp;
+  const at = fp.search(/[\\/]common[\\/]national_focus[\\/]/i);
+  if (at !== -1 && isLoadedFocusUnderVanillaGameInstall(fp)) return `${fp.slice(at + 1).replace(/\\/g, "/")} in the base game`;
+  const root = inferModRootFromFocusPath(fp);
+  if (!root || fp.length <= root.length) return fileName;
+  const rel = fp.slice(root.length).replace(/^[\\/]+/, "").replace(/\\/g, "/");
+  const name = modNameOfRoot(root) || (pathEquals(root, workingFocusModPath()) ? "your mod" : `the mod folder ${root.replace(/[\\/]+$/, "").split(/[\\/]/).pop()}`);
+  return `${rel} in ${name}`;
+}
+/** #focus-mod-selector-goes-stale — "Active mod" shows the working mod again (a tree opened from another mod by Load adopts it). */
+function syncFocusModSelectorToActive() {
+  const sel = document.getElementById("focusModSelector");
   if (!sel) return;
-  try {
-    const activeModPath = localStorage.getItem("activeModPath") || "";
-    const q = activeModPath ? `?modPath=${encodeURIComponent(activeModPath)}` : "";
-    const data = await (await fetch(`/api/focus/country-trees${q}`)).json();
-    let trees = (data && data.trees) || [];
-    // Show ONLY the active mod's own trees — never mix in vanilla/base-game trees. (If this mod has
-    // none of its own, fall through to whatever the endpoint returned so the dropdown isn't empty.)
-    //
-    // #inherited-tree-unlabelled — that fall-through is how a brand-new add-on, which owns no tree yet,
-    // ends up being offered its BASE MOD's trees and vanilla's. Opening one and saving edits that file
-    // where it lives, which is what the Load/Save file picker has always done — but the list said nothing
-    // about it, so the only signal was the absence of a star. Each entry now names the mod it comes from.
-    const modTrees = trees.filter((t) => t.inMod);
-    if (modTrees.length) trees = modTrees;
-    // Your mod's trees first (★); the GENERIC/shared tree(s) at the top of each group (so they're easy to
-    // find + edit); then countries alphabetically by display name.
-    const sortKey = (t) => (t.generic ? "0" : "1") + (t.generic ? (t.treeId || "") : String(t.name || t.tag));
-    trees.sort((a, b) => (b.inMod ? 1 : 0) - (a.inMod ? 1 : 0) || sortKey(a).localeCompare(sortKey(b)));
-    sel.innerHTML = '<option value="">Open a country’s tree…</option>';
-    trees.forEach((t) => {
-      const opt = document.createElement("option");
-      opt.value = t.file;
-      // Generic/shared trees have no country tag — label them "Generic" (every country uses them unless it
-      // has its own); a country's tree shows its name + tag, with "(default)" if it's also the fallback.
-      const label = t.generic
-        ? `🌐 Generic${t.treeId ? ` — ${t.treeId}` : ""}${t.fileName ? ` (${t.fileName})` : ""}${t.isDefault ? " · default" : ""}`
-        : (t.name ? `${t.name} (${t.tag})` : t.tag) + (t.isDefault ? " (default)" : "");
-      // A tree that is not this mod's says whose it is, so "editing it edits their file" is visible
-      // BEFORE the click rather than discoverable afterwards. #inherited-tree-unlabelled
-      const from = !t.inMod && t.sourceName ? ` — from ${t.sourceName}` : "";
-      opt.textContent = `${t.inMod ? "★ " : ""}${label}${from}`;
-      if (!t.inMod) {
-        opt.title = t.sourceName
-          ? `This tree belongs to ${t.sourceName}. Opening it edits that file, not your mod's.`
-          : "This tree is not in your mod. Opening it edits the file where it lives.";
-      }
-      sel.appendChild(opt);
-    });
-    syncCountryTreeSelectToLoaded(); // show the country whose tree is currently open (not the placeholder)
-  } catch (_e) { /* non-fatal: keep the placeholder */ }
+  const want = workingFocusModPath();
+  const hit = want ? Array.prototype.find.call(sel.options, (o) => o.value && pathEquals(o.value, want)) : null;
+  if (hit) sel.value = hit.value;
+  else if (typeof populateFocusModSelector === "function") populateFocusModSelector().catch(() => {});
+}
+const focusTreeListIsFor = (mod) => !!focusTreeList && pathEquals(focusTreeListFor, mod);
+/** The open tree's first focus_tree id. */
+function loadedTreeIdOf(source) {
+  return (String(source || "").match(/focus_tree\s*=\s*\{[\s\S]*?\bid\s*=\s*([A-Za-z0-9_.\-]+)/) || [])[1] || "";
+}
+/** The list's entry with this key (a country, a 🌐 generic tree, a tree no country starts with), or null. */
+function findFocusTreeEntry(key) {
+  const L = focusTreeList;
+  if (!L || !key) return null;
+  return [...(L.countries || []), ...(L.generic || []), ...(L.others || [])].find((e) => e && e.key === key) || null;
 }
 
-// Make the country dropdown display the country whose focus tree is currently loaded, so picking
-// "Luxembourg (LUX)" shows it (instead of snapping back to "Open a country's tree…"). Matches the
-// open file (filePathEl.value) to an option by normalized absolute path; falls back to the
-// placeholder when nothing matches (no tree loaded yet, or a tree not in this mod's list).
-function syncCountryTreeSelectToLoaded() {
-  const sel = document.getElementById("countryTreeSelect");
-  if (!sel || !filePathEl) return;
-  const norm = (s) => String(s || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
-  const cur = norm(filePathEl.value);
-  if (!cur) { sel.selectedIndex = 0; return; }
-  const match = Array.prototype.find.call(sel.options, (o) => o.value && norm(o.value) === cur);
-  sel.value = match ? match.value : "";
+/**
+ * Fill the picker from GET /api/focus/tree-list for the working mod; resolves the list (null when it could not be read).
+ * options.force asks again: after a write (a new tree, an owner change, a country given its own tree). A request on its way for
+ * the same mod is shared, never sent twice; one for a mod no longer chosen is dropped when it lands. The first list of a big mod
+ * takes seconds (Millennium Dawn about two, cold), so the box says what it is reading and the page stays usable meanwhile.
+ */
+async function populateCountryTreeSelect(options = {}) {
+  const mod = workingFocusModPath();
+  const pending = focusTreeListFetch;
+  if (pending && pathEquals(pending.mod, mod) && (!options.force || pending.forced)) return pending.promise;
+  if (!options.force && focusTreeListIsFor(mod)) { syncCountryTreeSelectToLoaded(); return focusTreeList; }
+  const gen = ++focusTreeListGen;
+  const waitEl = document.getElementById("countryTreeSelectWait");
+  // the words that wait, beside the box and on the veil; renameTreeListWait puts the mod's name in them once "Active mod" has it
+  const wait = { text: `Reading the countries of ${workingFocusModName()}…`, end: () => {} };
+  if (waitEl) waitEl.textContent = wait.text;
+  const promise = (async () => {
+    wait.end = focusPageActivity(wait.text);
+    try {
+      const r = await fetch(`/api/focus/tree-list${mod ? `?modPath=${encodeURIComponent(mod)}` : ""}`);
+      const data = await parseJsonSafe(r);
+      // Another mod was chosen (or the list asked again) meanwhile: that request owns the box; wait for its answer instead.
+      if (gen !== focusTreeListGen) return focusTreeListFetch ? focusTreeListFetch.promise : focusTreeList;
+      if (!r.ok || !data || !data.ok) throw new Error((data && data.error) || `the server answered ${r.status}`);
+      focusTreeList = data;
+      focusTreeListFor = mod;
+      focusTreeListRows = FTP ? FTP.rowsOf(data) : [];
+      if (waitEl) waitEl.textContent = "";
+      if (window.NovaCombo && typeof window.NovaCombo.refresh === "function") window.NovaCombo.refresh(document.getElementById("countryTreeSelect"));
+      applyTreeListToLoaded();
+      return data;
+    } catch (err) {
+      if (gen === focusTreeListGen && waitEl) waitEl.textContent = `Couldn't read the countries: ${(err && err.message) || err}`;
+      return null;
+    } finally {
+      wait.end();
+      if (focusTreeListFetch && focusTreeListFetch.gen === gen) focusTreeListFetch = null;
+    }
+  })();
+  focusTreeListFetch = { mod, gen, forced: !!options.force, promise, wait };
+  return promise;
+}
+/**
+ * ⛔ #the-wait-names-the-mod — the words waiting for the tree list ("Reading the countries of your mod…", beside the box and on the
+ * veil) name the mod once "Active mod" has its names: the list is asked for before that list arrives, and they said the mod's folder.
+ */
+function renameTreeListWait() {
+  const f = focusTreeListFetch;
+  if (!f || !f.wait || !pathEquals(f.mod, workingFocusModPath())) return;
+  const text = `Reading the countries of ${workingFocusModName()}…`;
+  if (text === f.wait.text) return;
+  const waitEl = document.getElementById("countryTreeSelectWait");
+  if (waitEl && waitEl.textContent === f.wait.text) waitEl.textContent = text;
+  const end = focusPageActivity(text);   // the veil's line: the new words first, then the old ones end, so it never has none
+  f.wait.end();
+  f.wait.text = text;
+  f.wait.end = end;
+}
+
+/**
+ * The list arrived (or changed): what the open tree is, by the list. An entry that was PICKED keeps its key (refreshed when the
+ * new list still has it for the same file); a file opened another way is looked up (FTP.entryForFile — never a country view).
+ */
+function applyTreeListToLoaded() {
+  if (!focusTreeList || !FTP || !focusTreeListIsFor(workingFocusModPath())) return;
+  if (loadedPath && parsed) {
+    const before = loadedTreeEntry;
+    let next = before;
+    if (loadedTreeOpenedAs === "picked" && before && before.key) {
+      const fresh = findFocusTreeEntry(before.key);
+      if (fresh && fresh.file && pathEquals(fresh.file, loadedPath) && FTP.isCountryView(fresh) === FTP.isCountryView(before)) next = fresh;
+    } else {
+      next = FTP.entryForFile(focusTreeList, loadedPath, loadedTreeIdOf(sourceText)) || null;
+    }
+    if (next !== before) {
+      loadedTreeEntry = next;
+      if (countryView && next && FTP.isCountryView(next)) countryView = next;
+      // a tree held when "Active mod" changed stays held: the new mod's list says nothing about what was on the screen for the old one
+      if (!countryView && !loadedTreeHeldForModChange) loadedTreeReadOnly = String((next && next.readOnly) || "");
+      // a read-only verdict that arrived after the load holds every edit from now on
+      if (!countryView && loadedTreeReadOnly && !heldTreeBaseline && !dirty) captureHeldTreeBaseline();
+      renderTreeViewBanner();
+      if (!sharedWaitingForList && (before && before.key) !== (next && next.key)) loadSharedFocuses();
+    }
+  }
+  syncCountryTreeSelectToLoaded();
+}
+
+/**
+ * The box shows the open tree's entry (its label), or the file's name for a file the list has no row for. options.force: also
+ * while the box has focus (a pick that did not open must not leave the picked label over another tree); otherwise a box the
+ * modder is typing in is left alone.
+ */
+function syncCountryTreeSelectToLoaded(options = {}) {
+  const box = document.getElementById("countryTreeSelect");
+  if (!box) return;
+  if (!options.force && document.activeElement === box) return;
+  const shown = loadedPath && parsed
+    ? (loadedTreeEntry && FTP ? FTP.labelOf(loadedTreeEntry, focusTreeListRows) : String(loadedPath).split(/[\\/]/).pop())
+    : "";
+  box.value = shown;
+}
+
+/**
+ * Open a picker entry: a country (the tree the game gives it — in COUNTRY VIEW when that is the generic tree or a group tree), a
+ * 🌐 generic entry, a tree no country starts with. Always with keepRoot: whatever layer the file is in, POST /api/load leaves the
+ * working mod alone, and nothing here changes "Active mod". Resolves true once the tree is on the canvas.
+ */
+async function openFocusTreeEntry(entry, options = {}) {
+  const box = document.getElementById("countryTreeSelect");
+  if (!entry) return false;
+  if (saveInFlight || loadInFlight) {
+    setStatus("Please wait for the current operation to finish.", true);
+    syncCountryTreeSelectToLoaded({ force: true }); // revert the label to the tree that's actually open
+    return false;
+  }
+  if (!entry.file) {
+    syncCountryTreeSelectToLoaded({ force: true });
+    // ⛔ C6 — a country no tree reaches gets [+ New Tree]: an empty tree of its own
+    if (entry.tag && entry.kind === "none" && options.offerNew !== false) return offerEmptyTreeForCountry(entry).catch(() => false);
+    setStatus(`${FTP ? FTP.who(entry.name, entry.tag) : entry.tag} starts with no focus tree: no tree's rule picks it, and there is no generic tree to fall back to.`, true);
+    return false;
+  }
+  // #country-tree-switch-discards-unsaved-work — this was the one exit that did not ask. Switching mods and + New Tree both do,
+  // and this is the ordinary way to open another country's tree. The label goes back FIRST, before the question: cancelling has to
+  // leave the box showing the tree that is actually open, not the one that was declined.
+  if (options.ask !== false && focusEditorHasUnsavedWork()) {
+    syncCountryTreeSelectToLoaded({ force: true });
+    if (!confirm("You have unsaved changes in the current tree. Open a different country's tree and discard them?")) return false;
+    if (box && FTP) box.value = FTP.labelOf(entry, focusTreeListRows); // they said yes — put their pick back
+  }
+  let ok = false;
+  const wasEntryKey = loadedTreeEntry && loadedTreeEntry.key;
+  const wasFile = loadedPath;
+  try {
+    if (filePathEl) filePathEl.value = entry.file;
+    const opening = FTP && FTP.isCountryView(entry) ? `Opening ${entry.treeId} as ${FTP.who(entry.name, entry.tag)} sees it…`
+      : `Opening ${entry.tag ? `${entry.name || entry.tag}'s tree` : entry.treeId || "the tree"} (${entry.fileName || "its file"})…`;
+    setStatus(opening);
+    const endActivity = focusPageActivity(opening);
+    try { ok = (await loadFile({ keepRoot: true, entry })) === true; } finally { endActivity(); }
+    // #a-picked-tree-opens-at-its-start — the canvas kept the scroll of the tree picked before, so a tree of another size (or the same
+    // tree with other shared branches) opened over empty grid: Qatar after Belgium's Benelux branch, the 🌐 generic tree after Qatar
+    // showed nothing at all. Another entry (or the same country's tree in the mod "Active mod" now names) opens where a first open
+    // does, at its start.
+    if (ok && canvasScrollEl && (wasEntryKey !== entry.key || !pathEquals(wasFile || "", entry.file))) { canvasScrollEl.scrollLeft = 0; canvasScrollEl.scrollTop = 0; }
+    if (ok && countryView) setStatus(`Showing ${countryView.treeId} as ${FTP.who(countryView.name, countryView.tag)} sees it: ${parsed ? parsed.focuses.length : 0} focuses. An edit here gives ${countryView.name || countryView.tag} its own tree.`);
+  } catch (err) {
+    setStatus(err.message || "Load error", true);
+    dbgError("Country tree load threw", err.message || String(err));
+  }
+  syncCountryTreeSelectToLoaded({ force: true }); // keep the box showing the loaded entry
+  return ok;
+}
+/** Open the list's entry with this key (?tag=, the entry remembered for this session); waits for the list. */
+async function openFocusTreeEntryByKey(key, options = {}) {
+  const list = await populateCountryTreeSelect();
+  const entry = list ? findFocusTreeEntry(key) : null;
+  if (!entry) {
+    const tag = String(key || "").startsWith("country:") ? String(key).slice(8) : "";
+    setStatus(!list ? "Couldn't read the countries of your mod, so Nova could not open that country's tree."
+      : tag ? `${tag} is not a country that loads with ${workingFocusModName()}.` : "That tree is no longer in your mod's list.", true);
+    return false;
+  }
+  return openFocusTreeEntry(entry, options);
+}
+/** What the session reopens: the entry picked last (its key, for the working mod), so a country view comes back as one. */
+function rememberOpenFocusTreeEntry(entry, file) {
+  try {
+    if (entry && entry.key) sessionStorage.setItem("focusTreeOpenEntry", JSON.stringify({ mod: workingFocusModPath(), key: entry.key, file }));
+    else sessionStorage.removeItem("focusTreeOpenEntry");
+  } catch (_) {}
+}
+
+// ── #country-view — WHAT THE OPEN TREE IS, AND THE CHOKE POINTS NO EDIT OF A TREE IT MAY NOT REACH GETS PAST ────────────────────
+// What the open tree is: the entry it was picked as, else (once the list is known, applyTreeListToLoaded) the list's entry for its
+// file; a country view; why its file cannot be saved here; whether it was opened from a layer below the working mod.
+function setLoadedTreeState({ fromBelow = false, entry = null, path: file = "", source = "" } = {}) {
+  const fromList = !entry && FTP && file && focusTreeListIsFor(workingFocusModPath()) ? FTP.entryForFile(focusTreeList, file, loadedTreeIdOf(source)) : null;
+  const known = entry || fromList || null;
+  loadedTreeEntry = known;
+  loadedTreeOpenedAs = entry ? "picked" : "file";
+  countryView = entry && FTP && FTP.isCountryView(entry) ? entry : null;
+  loadedTreeReadOnly = countryView ? "" : String((known && known.readOnly) || "");
+  loadedTreeViewedFromBelow = !!fromBelow;
+  loadedTreeHeldForModChange = false;
+  loadedTreeHeldFrom = "";
+  loadedTreeHeldOwnReason = "";
+  countryViewSharedCounts = null;
+  heldTreeBaseline = null;
+  heldEditSinceBaseline = false;
+  // #back-to-generic-waits-for-save — another tree opened: going back to the generic tree was not saved, and is dropped (nothing was
+  // written). The pending view itself sets it again once its tree is open.
+  pendingUnassign = null;
+  if (file) rememberOpenFocusTreeEntry(entry, file);
+  renderTreeViewBanner();
+  refreshPrimaryButtons();
+}
+/** The editor state as the tree was opened, for a tree no edit may reach: what a held edit is rolled back to. */
+function captureHeldTreeBaseline() {
+  heldEditSinceBaseline = false;
+  if (!parsed || (!countryView && !loadedTreeReadOnly)) { heldTreeBaseline = null; return; }
+  // The two names maps hold the whole mod (100k+ keys on Millennium Dawn): copied shallowly here, not by snapshotEditorState's JSON
+  // round trip on every open. Restoring (rare: a cancel) clones them as any undo does.
+  const names = localizationMap, descs = localizationDescMap;
+  localizationMap = {}; localizationDescMap = {};
+  try { heldTreeBaseline = snapshotEditorState(); } finally { localizationMap = names; localizationDescMap = descs; }
+  heldTreeBaseline.localizationMap = Object.assign({}, names);
+  heldTreeBaseline.localizationDescMap = Object.assign({}, descs);
+}
+/** Put the tree back as it was opened: the held edit, its undo history and a moved continuous-focus panel go. */
+async function rollBackHeldEdit() {
+  heldRollbackRunning = true;
+  try {
+    // An edit that lands while the restore waits (it fetches icons) would be applied to the restored tree with nothing to hold
+    // it — restoring is not an edit — so the restore runs again until none did.
+    for (let pass = 0; pass < 4; pass++) {
+      heldEditDuringRollback = false;
+      heldEditSinceBaseline = false;
+      if (!heldTreeBaseline) break;
+      // the focus the modder had selected stays selected, its sidebar refilled from the tree as it was opened
+      const ids = new Set(((heldTreeBaseline.parsed && heldTreeBaseline.parsed.focuses) || []).map((f) => f.id));
+      await restoreEditorState(Object.assign({}, heldTreeBaseline, { selectedIds: [...selectedIds].filter((id) => ids.has(id)) }));
+      if (!heldEditDuringRollback) break;
+    }
+  } finally {
+    heldRollbackRunning = false;
+  }
+  clearHistory();
+  markDirty(false);
+  try { loadContinuousFocusPanel(); } catch (_) {}
+}
+/** "This tree can't be changed here: <why>." — focus-tree-picker.js words it (the reason keeps its own capitals). */
+function heldTreeReadOnlyWords(reason) {
+  if (FTP && typeof FTP.readOnlyWords === "function") return FTP.readOnlyWords(reason);
+  return `This tree can't be changed here: ${String(reason || "").trim().replace(/[.\s]+$/, "")}.`;
+}
+// ⛔ #country-view-is-read-only — markDirty(true) asks this first: THE CHOKE POINT EVERY EDIT PASSES. In country view an edit opens
+// "Give <country> its own tree?" and is rolled back if that is cancelled; on a tree whose file this page cannot save (the base
+// game, a mod yours depends on) it is rolled back at once and the page says why. Never while a load
+// replaces the tree or an undo restores one.
+function focusTreeEditIsHeld() {
+  if (heldRollbackRunning) { heldEditDuringRollback = true; return true; }
+  if (loadInFlight || isApplyingHistory || !parsed) return false;
+  // ⛔ #back-to-generic-waits-for-save — the tree on the screen is the one the country WILL start with: an edit cancels going back to
+  // the generic tree (nothing was written), and the country's own tree opens again, as it was.
+  if (pendingUnassign) {
+    heldEditSinceBaseline = true;
+    setTimeout(() => { cancelPendingUnassign("edit").catch(() => {}); }, 0);
+    return true;
+  }
+  if (!countryView && !loadedTreeReadOnly) return false;
+  heldEditSinceBaseline = true;
+  if (countryView) {
+    if (!giveOwnTreeState && !giveOwnTreeOpening) {
+      giveOwnTreeOpening = true;
+      // after the edit's own code has run: it is rolled back as a whole if the confirm is cancelled
+      setTimeout(() => { giveOwnTreeOpening = false; openGiveOwnTreeConfirm({ reason: "edit" }).catch(() => {}); }, 0);
+    }
+    return true;
+  }
+  if (!heldRollbackTimer) {
+    heldRollbackTimer = setTimeout(() => {
+      heldRollbackTimer = 0;
+      const why = loadedTreeReadOnly;
+      rollBackHeldEdit().then(() => setStatus(`${heldTreeReadOnlyWords(why)} Your edit was undone.`, true)).catch(() => {});
+    }, 0);
+  }
+  return true;
+}
+/**
+ * A write that is not an edit of the canvas (Save, the owner dialog, a 🔗 link) asks this: true when it must not go ahead — in
+ * country view it opens the confirm instead, on a read-only tree it says why.
+ */
+function focusTreeWriteIsHeld(reason) {
+  // #back-to-generic-waits-for-save — Save is the unassign (saveFileWithOptions asks first); any other write is an edit, and cancels it
+  if (pendingUnassign) { cancelPendingUnassign("edit").catch(() => {}); return true; }
+  if (countryView) { openGiveOwnTreeConfirm({ reason }).catch(() => {}); return true; }
+  if (loadedTreeReadOnly) { setStatus(`${heldTreeReadOnlyWords(loadedTreeReadOnly)} Nothing was written.`, true); return true; }
+  return false;
+}
+/**
+ * ⛔ #country-view-outlives-its-mod — "Active mod" is about to change. A country's view, or a tree opened from a layer below the
+ * working mod, is what it is FOR that mod: under another one it is another tree (Nepal's tree in Millennium Dawn is not its tree on
+ * the base game), and "Give Nepal its own tree" asked the NEW mod for its preview and copied the new mod's tree over what was on the
+ * screen. So it is held read-only at once — the choke points above then hold every edit — until loadFirstTreeOfActiveMod opens the
+ * same entry for the new mod. Called before the working mod changes, with the mod chosen (nextMod); returns the entry's key ("" when
+ * there is none to open again).
+ *
+ * ⛔ #a-mod-switch-leaves-the-tree-editable — ANY OTHER OPEN TREE TOO, UNLESS IT IS A TREE OF THE MOD CHOSEN. A mod's own tree stayed
+ * open and editable under the next mod's name when that mod has no tree to replace it (loadFirstTreeOfActiveMod has nothing to open):
+ * Save wrote the old mod's file, and the writes the page keys on "Active mod" (a spirit's "Import into my mod", a focus's DDS import,
+ * + New Tree) went into the new mod, beside a tree of another. It is held the same way, read-only, with the banner; nothing reopens it.
+ */
+function holdTreeOfPreviousMod(nextMod) {
+  // #back-to-generic-waits-for-save — going back to the generic tree was for the mod chosen before: it is dropped, not saved there
+  if (pendingUnassign) {
+    const p = pendingUnassign;
+    pendingUnassign = null;
+    refreshPrimaryButtons();
+    setStatus(`${p.name || p.tag} keeps its own tree in ${workingFocusModName()}: going back to ${pendingUnassignBackWords(p)} was not saved before "Active mod" changed. Nothing was written.`);
+  }
+  if (!parsed || !loadedPath) return "";
+  // a tree held already (a second change of "Active mod") is still the tree of the mod it was held for
+  const was = (loadedTreeHeldForModChange && loadedTreeHeldFrom) || workingFocusModName();
+  // …and keeps the reason its own mod could not save it either, taken before the first hold replaced it
+  if (!loadedTreeHeldForModChange) loadedTreeHeldOwnReason = countryView ? "" : String(loadedTreeReadOnly || "");
+  if (loadedTreeEntry && (countryView || loadedTreeViewedFromBelow)) {
+    countryView = null;
+    countryViewSharedCounts = null;
+    loadedTreeReadOnly = `it is the tree as ${was} has it, and "Active mod" has changed. Pick it in the list again to see it in the mod you chose`;
+    loadedTreeHeldForModChange = true;
+    loadedTreeHeldFrom = was;
+    captureHeldTreeBaseline();
+    renderTreeViewBanner();
+    return String(loadedTreeEntry.key || "");
+  }
+  const next = String(nextMod || "").trim();
+  if (next && isPathUnderDir(loadedPath, next)) return "";   // a tree of the mod chosen: the mod's own, as it was
+  const now = modNameOfRoot(next) || "the mod you chose";
+  countryView = null;
+  countryViewSharedCounts = null;
+  // A tree its own mod cannot save either keeps that reason, and is not promised an edit: choosing the base game (vanilla editing
+  // off) again shows it read-only, as it was. It said "Choose Millennium Dawn … again to edit it".
+  const own = String(loadedTreeHeldOwnReason || "").trim().replace(/[.\s]+$/, "");
+  loadedTreeReadOnly = own
+    ? `${own}. It is a tree of ${was}, and "Active mod" is now ${now}: pick a country or a tree of ${now} in the list`
+    : `it is a tree of ${was}, and "Active mod" is now ${now}. Choose ${was} in "Active mod" again to edit it, or pick a country or a tree of ${now} in the list`;
+  loadedTreeHeldForModChange = true;
+  loadedTreeHeldFrom = was;
+  captureHeldTreeBaseline();
+  renderTreeViewBanner();
+  return "";
+}
+/** What /api/focus/shared and the continuous-focus panel are asked with: a tree opened from below is asked about under the working mod. */
+function focusTreeRequestContext() {
+  const working = workingFocusModPath();
+  const e = loadedTreeEntry;
+  if (working && e && e.relPath && loadedPath && (loadedTreeViewedFromBelow || isLoadedFocusUnderVanillaGameInstall(loadedPath))) {
+    return { abs: loadedPath, modRoot: working, rel: e.relPath, fromBelow: true };
+  }
+  return treeOwnerContext();
+}
+
+/**
+ * The banner under the toolbar, for what the open tree is: going back to the generic tree, waiting for Save (C4); a country's view
+ * (C2): whose view this is, how many shared trees reach the country, and the button that gives it its own; a tree this page cannot
+ * save (C5): why, and the button that copies it into the working mod.
+ */
+function renderTreeViewBanner() {
+  const el = document.getElementById("treeViewBanner");
+  if (!el) return;
+  el.classList.remove("tree-view-banner--held", "tree-view-banner--pending");
+  // (not `parsed`: setLoadedTreeState runs before the new tree's parse is adopted, and on a first load that is still null)
+  if (!FTP || !loadedPath) { el.hidden = true; el.innerHTML = ""; return; }
+  if (pendingUnassign) {
+    const w = FTP.pendingUnassignWords(pendingUnassign, focusTreeList, countryViewSharedCounts);
+    el.innerHTML = `<span class="tvb-text"><strong>${escapeHtml(w.lead)}</strong> ${escapeHtml(w.detail)} ${escapeHtml(w.seen)} ${escapeHtml(w.after)}</span>`
+      + `<button type="button" class="tvb-give" data-unassign-save>${escapeHtml(w.save)}</button>`
+      + `<button type="button" class="tvb-keep" data-unassign-keep>${escapeHtml(w.keep)}</button>`;
+    el.classList.add("tree-view-banner--pending");
+    el.hidden = false;
+    el.querySelector("[data-unassign-save]").addEventListener("click", () => { saveFile().catch(() => {}); });
+    el.querySelector("[data-unassign-keep]").addEventListener("click", () => { cancelPendingUnassign("keep").catch(() => {}); });
+    return;
+  }
+  if (countryView) {
+    const b = FTP.countryViewBanner(countryView, focusTreeList, countryViewSharedCounts);
+    el.innerHTML = `<span class="tvb-text"><strong>${escapeHtml(b.lead)}</strong> ${escapeHtml(b.detail)} ${escapeHtml(b.seen)}</span>`
+      + `<button type="button" class="tvb-give" data-give-own-tree>${escapeHtml(b.button)}</button>`
+      + `<span class="tvb-after">${escapeHtml(b.after)}</span>`;
+    el.hidden = false;
+    const btn = el.querySelector("[data-give-own-tree]");
+    if (btn) btn.addEventListener("click", () => { openGiveOwnTreeConfirm({ reason: "button" }).catch(() => {}); });
+    return;
+  }
+  // ⛔ #a-tree-from-below-offers-a-copy (C5) — a tree this page cannot save (the base game, a mod yours
+  // depends on): it said so only when an edit was undone. The banner says why from the start and, for a file a layer below the
+  // working mod ships, offers the copy that makes it editable (POST /api/focus/copy-into-mod, the same relative path in your mod).
+  // (a tree held when "Active mod" changed has no entry in the new mod's list: its banner stays — #a-mod-switch-leaves-the-tree-editable)
+  if (loadedTreeReadOnly && (loadedTreeEntry || loadedTreeHeldForModChange) && typeof FTP.readOnlyBannerWords === "function") {
+    const w = FTP.readOnlyBannerWords(loadedTreeEntry, loadedTreeReadOnly, { canCopy: readOnlyTreeCanBeCopied(), modName: workingFocusModName() });
+    el.innerHTML = `<span class="tvb-text"><strong>${escapeHtml(w.lead)}</strong>${w.after ? ` ${escapeHtml(w.after)}` : ""}</span>`
+      + (w.button ? `<button type="button" class="tvb-give" data-copy-into-mod>${escapeHtml(w.button)}</button>` : "");
+    el.classList.add("tree-view-banner--held");
+    el.hidden = false;
+    const btn = el.querySelector("[data-copy-into-mod]");
+    if (btn) btn.addEventListener("click", () => { copyLoadedTreeIntoMod().catch(() => {}); });
+    return;
+  }
+  el.hidden = true;
+  el.innerHTML = "";
+}
+
+// ── 🔒 USE YOUR OWN COPY IN YOUR MOD (C5) ─────────────────────────────────────────────────────────────────────────────────────
+/** The open tree is a file a layer below the working mod ships, and the working mod (a mod, not the base game) can take a copy. */
+function readOnlyTreeCanBeCopied() {
+  const e = loadedTreeEntry;
+  const mod = workingFocusModPath();
+  if (!e || !e.relPath || !loadedTreeReadOnly || loadedTreeHeldForModChange || countryView) return false;
+  if (!e.layer || e.layer === "mod" || !mod || isTheBaseGameFolder(mod)) return false;
+  return /^common\/national_focus\/.+\.txt$/i.test(String(e.relPath));
+}
+let copyIntoModInFlight = false;
+/**
+ * Copy the open tree's file into the working mod at the same relative path (HOI4 then loads the mod's file instead, wholesale; its
+ * ids unchanged, so every reference keeps working), then open the mod's copy and ask for the list again. This is how the 🌐 generic
+ * tree of an add-on over Millennium Dawn becomes editable.
+ */
+async function copyLoadedTreeIntoMod() {
+  const e = loadedTreeEntry;
+  if (!e || !e.relPath || copyIntoModInFlight || !FTP) return false;
+  if (!readOnlyTreeCanBeCopied()) { setStatus(`${heldTreeReadOnlyWords(loadedTreeReadOnly)} Nova cannot copy it into ${workingFocusModName()}.`, true); return false; }
+  const w = FTP.readOnlyBannerWords(e, loadedTreeReadOnly, { canCopy: true, modName: workingFocusModName() });
+  copyIntoModInFlight = true;
+  const endActivity = focusPageActivity(`Copying ${e.fileName || e.relPath} into ${workingFocusModName()}…`);
+  let data = null, err = "";
+  try {
+    const r = await fetch("/api/focus/copy-into-mod", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ modPath: workingFocusModPath(), relPath: e.relPath }) });
+    data = await parseJsonSafe(r);
+    if (!r.ok || !data || !data.ok) err = (data && data.error) || `the server answered ${r.status}`;
+  } catch (x) { err = (x && x.message) || String(x); }
+  finally { endActivity(); copyIntoModInFlight = false; }
+  if (err) { setStatus(`Nova could not copy ${e.fileName || e.relPath} into ${workingFocusModName()}: ${err}`, true); return false; }
+  invalidateFocusIdsAcrossMod();
+  _locMapModKey = null;
+  await populateCountryTreeSelect({ force: true });
+  // the same entry (its key names the tree and its relative path), now in the working mod
+  const fresh = findFocusTreeEntry(e.key);
+  let opened = false;
+  if (fresh && fresh.file && data.file && pathEquals(fresh.file, data.file)) opened = await openFocusTreeEntry(fresh, { ask: false });
+  else if (data.file && filePathEl) { filePathEl.value = data.file; opened = (await loadFile({ keepRoot: true })) === true; }
+  setStatus(opened ? w.done : `${e.fileName || e.relPath} is in ${workingFocusModName()} now (${data.relPath}), but Nova could not open it: pick it in the list.`, !opened);
+  return opened;
+}
+
+// ── ⏪ BACK TO GENERIC (C4) ──────────────────────────────────────────────────────────────────────────────────────────────────
+/** A country's own tree is open from the working mod (+ New Tree then offers the generic tree back): its entry, else null. */
+function countryOwnTreeOpenInWorkingMod() {
+  const e = loadedTreeEntry;
+  const mod = workingFocusModPath();
+  if (!e || !e.tag || countryView || pendingUnassign || !parsed || !loadedPath || !mod) return null;
+  if (e.kind !== "own" && e.kind !== "group" && e.kind !== "loaded") return null;
+  return isPathUnderDir(loadedPath, mod) ? e : null;
+}
+/**
+ * + New Tree's chooser for a country's own tree (C4): "🌐 Generic tree" (Save gives the own tree back) or "New tree" (today's flow).
+ * It asks the server what giving it back would do (GET …/unassign-preview: what the country starts with then, what in the mod still
+ * names the tree) and shows a refusal as it comes. Resolves { choice: "generic", preview } | { choice: "new" } | null (cancelled).
+ */
+function chooseNewTreeOrGeneric(entry) {
+  const dlg = document.getElementById("newTreeChooserDialog");
+  const bodyEl = document.getElementById("newTreeChooserBody");
+  const titleEl = document.getElementById("newTreeChooserTitle");
+  if (!dlg || !bodyEl || !FTP) return Promise.resolve({ choice: "new" });
+  return new Promise((resolve) => {
+    let preview = null, refused = "", settled = false;
+    const finish = (v) => { if (settled) return; settled = true; try { if (dlg.open) dlg.close(); } catch (_) {} resolve(v); };
+    const render = () => {
+      const w = FTP.backToGenericChooserWords(entry, preview, refused);
+      if (titleEl) titleEl.textContent = w.title;
+      bodyEl.innerHTML =
+        `<button type="button" class="new-tree-choice" data-ntc-generic${w.generic.disabled ? " disabled" : ""}><strong>${escapeHtml(w.generic.label)}</strong><span>${escapeHtml(w.generic.text)}</span></button>`
+        + (w.generic.why ? `<p class="${refused ? "gotd-refused" : "gotd-wait"}" data-ntc-why>${escapeHtml(w.generic.why)}</p>` : "")
+        + (w.refsHeading ? `<p data-ntc-refs-heading>${escapeHtml(w.refsHeading)}</p><ul data-ntc-refs>${w.refs.map((x) => `<li>${escapeHtml(x)}</li>`).join("")}</ul>` : "")
+        + `<button type="button" class="new-tree-choice" data-ntc-new><strong>${escapeHtml(w.newTree.label)}</strong><span>${escapeHtml(w.newTree.text)}</span></button>`;
+      const g = bodyEl.querySelector("[data-ntc-generic]");
+      if (g) g.addEventListener("click", () => { if (preview && !refused) finish({ choice: "generic", preview }); });
+      bodyEl.querySelector("[data-ntc-new]").addEventListener("click", () => finish({ choice: "new" }));
+      if (g && !g.disabled) { try { g.focus(); } catch (_) {} }
+    };
+    const cancel = () => finish(null);
+    dlg._ntcCancel = cancel;
+    render();
+    try { if (!dlg.open) dlg.showModal(); } catch (_) {}
+    const q = new URLSearchParams({ modPath: workingFocusModPath(), tag: entry.tag, relPath: entry.relPath || "" });
+    const endActivity = focusPageActivity(`Reading what ${entry.name || entry.tag} starts with without its own tree…`);
+    fetch(`/api/focus/country-own-tree/unassign-preview?${q.toString()}`).then(async (r) => {
+      const d = await parseJsonSafe(r);
+      if (!r.ok || !d || !d.ok) refused = (d && d.error) || `the server answered ${r.status}`;
+      else if (d.readOnly) refused = d.readOnly;
+      else preview = d;
+    }).catch((x) => { refused = (x && x.message) || String(x); }).finally(() => { endActivity(); if (!settled) render(); });
+  });
+}
+{
+  const dlg = document.getElementById("newTreeChooserDialog");
+  const cancel = () => { if (dlg && typeof dlg._ntcCancel === "function") dlg._ntcCancel(); };
+  const cancelBtn = document.getElementById("newTreeChooserCancelBtn");
+  const closeBtn = document.getElementById("newTreeChooserCloseBtn");
+  if (cancelBtn) cancelBtn.addEventListener("click", cancel);
+  if (closeBtn) closeBtn.addEventListener("click", cancel);
+  if (dlg) dlg.addEventListener("cancel", (e) => { e.preventDefault(); cancel(); });
+}
+/**
+ * ⛔ #going-back-names-the-tree-it-goes-back-to — the tree Save gives a country while going back waits, in the banner lead's words
+ * (FTP.pendingUnassignWords' `back`): "the generic tree", or the id of its group's tree or of another tree that names it. The Save
+ * button, the 🔗 dialog, the activity line and the status after "Active mod" changed said "the generic tree" whatever the lead named.
+ */
+function pendingUnassignBackWords(p) {
+  const a = (p && p.afterEntry) || {};
+  return !a.kind || a.kind === "generic" ? "the generic tree" : a.treeId;
+}
+/**
+ * "🌐 Generic tree" was chosen: show the tree the country WILL start with (the preview's `after`), as it will see it, with the banner
+ * that says Save gives its own tree back. Nothing is written here.
+ */
+async function beginPendingUnassign(entry, preview) {
+  const a = preview && preview.after;
+  if (!a || !a.file) { setStatus(`Nova could not tell which tree ${entry.name || entry.tag} would start with: nothing was changed.`, true); return false; }
+  const afterEntry = {
+    key: entry.key, tag: entry.tag, name: entry.name, kind: a.kind, treeId: a.treeId, relPath: a.relPath, file: a.file, fileName: a.fileName,
+    layer: a.layer, sourceName: a.sourceName, readOnly: a.readOnly || "", sameTreeAs: a.sameTreeAs || [],
+  };
+  const ok = await openFocusTreeEntry(afterEntry, { ask: false });
+  if (!ok) return false;
+  pendingUnassign = { tag: entry.tag, name: entry.name || entry.tag, relPath: preview.relPath, treeId: preview.treeId, ownKey: entry.key, afterEntry, references: preview.references || [],
+    // ⛔ #going-back-replaces-a-hand-written-rule — whether Nova made the tree, and the has_dlc its rule checks: the banner, the Save
+    // button and the status say what Save does to a hand-written tree's rule, and promise ✂ Give only for Nova's own copies
+    novaCopy: !!entry.novaCopy, ruleDlc: Array.isArray(preview.ruleDlc) ? preview.ruleDlc.map(String) : [] };
+  renderTreeViewBanner();
+  refreshPrimaryButtons();
+  setStatus(`${FTP.who(entry.name, entry.tag)} goes back to ${a.kind === "generic" ? "the generic tree" : a.treeId} when you Save. Nothing is written until then.`);
+  return true;
+}
+/** Save, while going back waits: POST …/unassign; the tree's country block names nobody, the file stays in the mod. */
+async function applyPendingUnassign() {
+  const p = pendingUnassign;
+  if (!p || saveInFlight || !FTP) return false;
+  const w = FTP.pendingUnassignWords(p, focusTreeList, null);
+  saveInFlight = true;
+  refreshPrimaryButtons();
+  const endActivity = focusPageActivity(`Giving ${p.name} ${pendingUnassignBackWords(p)} back…`);
+  let data = null, err = "";
+  try {
+    const r = await fetch("/api/focus/country-own-tree/unassign", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ modPath: workingFocusModPath(), tag: p.tag, relPath: p.relPath }) });
+    data = await parseJsonSafe(r);
+    if (!r.ok || !data || !data.ok) err = (data && data.error) || `the server answered ${r.status}`;
+  } catch (x) { err = (x && x.message) || String(x); }
+  finally { endActivity(); saveInFlight = false; refreshPrimaryButtons(); }
+  if (err) {
+    // as it comes: the server's own words; the country still has its own tree, and that is what opens again
+    pendingUnassign = null;
+    await openFocusTreeEntryByKey(p.ownKey, { ask: false });
+    setStatus(`${p.name} keeps its own tree: ${err}`, true);
+    return false;
+  }
+  pendingUnassign = null;
+  invalidateFocusIdsAcrossMod();
+  await populateCountryTreeSelect({ force: true });
+  // the list now gives the country the tree on the screen: it becomes the country's view as it is (applyTreeListToLoaded), else opens
+  const fresh = findFocusTreeEntry(p.ownKey);
+  if (fresh && fresh.file && !(loadedTreeEntry && loadedTreeEntry.key === fresh.key && pathEquals(loadedPath, fresh.file))) await openFocusTreeEntry(fresh, { ask: false });
+  renderTreeViewBanner();
+  refreshPrimaryButtons();
+  setStatus(w.done);
+  return true;
+}
+/** Going back to the generic tree is dropped (nothing was written): the country's own tree opens again. why: "keep" | "edit". */
+// why: "keep" (Keep its own tree), "edit", or "link" / "unlink" with opts.label, the shared tree's (#a-cancelled-wait-names-what-cancelled-it)
+async function cancelPendingUnassign(why, opts = {}) {
+  const p = pendingUnassign;
+  if (!p) return;
+  pendingUnassign = null;
+  renderTreeViewBanner();
+  refreshPrimaryButtons();
+  const w = FTP ? FTP.pendingUnassignWords(p, focusTreeList, null) : null;
+  await openFocusTreeEntryByKey(p.ownKey, { ask: false });
+  if (!w) return;
+  if ((why === "link" || why === "unlink") && typeof w.cancelledByLink === "function") setStatus(w.cancelledByLink(opts.label || "", why === "link"));
+  else setStatus(why === "edit" ? w.cancelledByEdit : w.kept);
+}
+
+// ── ➕ A COUNTRY NO TREE REACHES (C6) ────────────────────────────────────────────────────────────────────────────────────────────
+/** `<TAG>_focus` (+ `_2`, …): a tree id and a file name no tree in the list has. */
+function emptyTreeNameFor(tag) {
+  const L = focusTreeList || {};
+  const all = [...(L.generic || []), ...(L.countries || []), ...(L.others || [])];
+  const ids = new Set(all.map((e) => String(e.treeId || "").toLowerCase()).filter(Boolean));
+  const rels = new Set(all.map((e) => String(e.relPath || "").toLowerCase()).filter(Boolean));
+  const T = String(tag || "").toUpperCase();
+  let name = `${T}_focus`;
+  for (let n = 2; n < 100 && (ids.has(name.toLowerCase()) || rels.has(`common/national_focus/${name}.txt`.toLowerCase())); n++) name = `${T}_focus_${n}`;
+  return name;
+}
+/**
+ * A country no tree reaches (kind none): + New Tree makes an EMPTY tree for it (/api/mod/add-focus-tree) and gives it to that
+ * country (/api/focus/tree-properties), then opens it.
+ */
+async function offerEmptyTreeForCountry(entry) {
+  if (!FTP) return false;
+  const mod = workingFocusModPath();
+  const who = FTP.who(entry.name, entry.tag);
+  if (!mod || isTheBaseGameFolder(mod)) { setStatus(`${who} starts with no focus tree. Pick or create a mod in "Active mod" to make one for it.`, true); return false; }
+  const name = emptyTreeNameFor(entry.tag);
+  const w = FTP.noTreeWords(entry, workingFocusModName(), `${name}.txt`);
+  if (!(await askFocusPage({ title: w.title, message: w.message, yes: w.yes }))) { setStatus(`Nothing was written: ${who} still starts with no focus tree.`); return false; }
+  if (focusEditorHasUnsavedWork() && !confirm("You have unsaved changes in the current tree. Make the new tree and discard them?")) return false;
+  const endActivity = focusPageActivity(`Adding an empty tree for ${entry.name || entry.tag} to ${workingFocusModName()}…`);
+  let made = null, err = "";
+  try {
+    const r = await fetch("/api/mod/add-focus-tree", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ modPath: mod, fileName: name }) });
+    made = await parseJsonSafe(r);
+    if (!r.ok || !made || !made.ok) err = (made && made.error) || `the server answered ${r.status}`;
+    if (!err) {
+      const r2 = await fetch("/api/focus/tree-properties", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ modPath: mod, relPath: `common/national_focus/${name}.txt`, treeId: name, tag: entry.tag, weight: 100, isDefault: false }) });
+      const d2 = await parseJsonSafe(r2);
+      if (!r2.ok || !d2 || !d2.ok) err = `Nova added ${name}.txt to ${workingFocusModName()} but could not give it to ${who}: ${(d2 && d2.error) || `the server answered ${r2.status}`}. Use “Which Country Uses This…” on it.`;
+    }
+  } catch (x) { err = (x && x.message) || String(x); }
+  finally { endActivity(); }
+  if (err && !(made && made.ok)) { setStatus(`Nothing was written: ${err}`, true); return false; }
+  invalidateFocusIdsAcrossMod();
+  await populateCountryTreeSelect({ force: true });
+  const fresh = findFocusTreeEntry(entry.key);
+  let opened = false;
+  if (fresh && fresh.file && made.focusTreePath && pathEquals(fresh.file, made.focusTreePath)) opened = await openFocusTreeEntry(fresh, { ask: false });
+  else if (made.focusTreePath && filePathEl) { filePathEl.value = made.focusTreePath; opened = (await loadFile({ keepRoot: true })) === true; }
+  if (err) setStatus(err, true);
+  else setStatus(`${who} has its own tree now: ${name}.txt in ${workingFocusModName()}, empty. Add its first focus with Add Focus.`);
+  return opened;
+}
+
+// ── ✂ "Give <country> its own tree?" (#country-view) ───────────────────────────────────────────────────────────────────────
+// Built from GET /api/focus/country-own-tree/preview (S5): one sentence and ONE focused primary button; the shared trees that
+// reach the country as choices (unticked — the owner: "nothing" — ticked when the tree has no focuses of its own); the ones the
+// copy keeps whatever is ticked (forcedRoots, with their note); the notes. Cancel puts the view back as it was opened. The POST
+// writes the copy into the WORKING mod; the page then opens it, and the list says the country has its own tree.
+async function openGiveOwnTreeConfirm(options = {}) {
+  const view = countryView;
+  const dlg = document.getElementById("giveOwnTreeDialog");
+  const bodyEl = document.getElementById("giveOwnTreeBody");
+  const statusEl = document.getElementById("giveOwnTreeStatus");
+  const applyEl = document.getElementById("giveOwnTreeApplyBtn");
+  const titleEl = document.getElementById("giveOwnTreeTitle");
+  if (!view || !dlg || !bodyEl || !applyEl || !FTP) return false;
+  if (giveOwnTreeState) return giveOwnTreeState.promise;   // one confirm, one preview request
+  // ask (C3): the 🔗 Shared tree dialog's Link ({ link: rootId }) or Unlink ({ unlink: rootId }) that opened it
+  const state = { tag: view.tag, view, mod: workingFocusModPath(), reason: options.reason || "button", ask: options.ask || null, preview: null, words: null, posting: false };
+  state.promise = new Promise((resolve) => { state.resolve = resolve; });
+  giveOwnTreeState = state;
+  const name = view.name || view.tag;
+  if (titleEl) titleEl.textContent = `Give ${FTP.who(view.name, view.tag)} its own tree?`;
+  bodyEl.innerHTML = `<p class="gotd-wait">Reading what ${escapeHtml(name)}'s own tree takes from ${escapeHtml(view.treeId)} and the shared trees it links… On a big mod this takes a few seconds.</p>`;
+  if (statusEl) statusEl.textContent = "";
+  applyEl.disabled = true;
+  applyEl.textContent = `Give ${name} its own tree`;
+  try { if (!dlg.open) dlg.showModal(); } catch (_) {}
+  try {
+    const r = await fetch(`/api/focus/country-own-tree/preview?modPath=${encodeURIComponent(state.mod)}&tag=${encodeURIComponent(view.tag)}`);
+    const data = await parseJsonSafe(r);
+    if (giveOwnTreeState !== state) return state.promise;
+    if (!r.ok || !data || !data.ok) throw new Error((data && data.error) || `the server answered ${r.status}`);
+    state.preview = data;
+    state.words = FTP.giveOwnTreeWords(data, workingFocusModName(), (id) => stripLocDisplayCodes(getLocalization(id)), state.ask);
+    renderGiveOwnTreeBody(state);
+  } catch (err) {
+    if (giveOwnTreeState !== state) return state.promise;
+    bodyEl.innerHTML = `<p class="gotd-refused">Nova cannot give ${escapeHtml(name)} its own tree here: ${escapeHtml((err && err.message) || err)}</p>`;
+    applyEl.disabled = true;
+  }
+  return state.promise;
+}
+function renderGiveOwnTreeBody(state) {
+  const w = state.words;
+  const bodyEl = document.getElementById("giveOwnTreeBody");
+  const applyEl = document.getElementById("giveOwnTreeApplyBtn");
+  if (!w || !bodyEl || !applyEl) return;
+  const li = (xs) => `<ul>${xs.map((x) => `<li>${escapeHtml(x)}</li>`).join("")}</ul>`;
+  const parts = [`<p data-gotd-sentence>${escapeHtml(w.reuse ? w.reuse.sentence : w.sentence)}</p>`];
+  // C3 — what the 🔗 Link or Unlink that opened this confirm asked for, where the modder looks first
+  if (w.asked && w.asked.text) parts.push(`<p class="gotd-asked" data-gotd-asked="${escapeHtml(w.asked.rootId)}">🔗 ${escapeHtml(w.asked.text)}</p>`);
+  if (w.reuse) parts.push(`<label class="give-own-tree-choice"><input type="checkbox" data-gotd-reuse checked /><span>${escapeHtml(w.reuse.label)}</span></label>`);
+  parts.push(`<div data-gotd-copy-only${w.reuse ? " hidden" : ""}>`);
+  if (w.choicesHeading) parts.push(`<h3>${escapeHtml(w.choicesHeading)}</h3>`);
+  if (w.choices.length) {
+    parts.push(`<p>${escapeHtml(w.choicesHint)}</p>`);
+    for (const c of w.choices) {
+      parts.push(`<label class="give-own-tree-choice"><input type="checkbox" data-keep-root="${escapeHtml(c.rootId)}"${c.checked ? " checked" : ""} /><span>${escapeHtml(c.label)}<small>${escapeHtml(c.reach)}</small></span></label>`);
+    }
+  } else if (w.none) parts.push(`<p>${escapeHtml(w.none)}</p>`);
+  if (w.kept.length) parts.push(`<h3>${escapeHtml(w.keptHeading)}</h3>`, li(w.kept));
+  parts.push("</div>");
+  if (w.notes.length) parts.push(`<h3>${escapeHtml(w.notesHeading)}</h3>`, li(w.notes));
+  parts.push(w.readOnly ? `<p class="gotd-refused">${escapeHtml(w.readOnly)}</p>` : `<p>${escapeHtml(w.after)}</p>`);
+  bodyEl.innerHTML = parts.join("");
+  const reuseEl = bodyEl.querySelector("[data-gotd-reuse]");
+  if (reuseEl) {
+    reuseEl.addEventListener("change", () => {
+      const s = bodyEl.querySelector("[data-gotd-sentence]");
+      if (s) s.textContent = reuseEl.checked ? w.reuse.sentence : w.sentence;
+      const copyOnly = bodyEl.querySelector("[data-gotd-copy-only]");
+      if (copyOnly) copyOnly.hidden = reuseEl.checked;
+    });
+  }
+  applyEl.textContent = w.primary;
+  applyEl.disabled = !!w.readOnly;
+  if (!w.readOnly) { try { applyEl.focus(); } catch (_) {} }
+}
+/** Close the confirm. rollBack: it was cancelled — the edit that opened it (if one did) is put back as the tree was opened. */
+function closeGiveOwnTreeDialog(state, { rollBack }) {
+  const dlg = document.getElementById("giveOwnTreeDialog");
+  if (giveOwnTreeState === state) giveOwnTreeState = null;
+  try { if (dlg && dlg.open) dlg.close(); } catch (_) {}
+  if (!rollBack) return;
+  const view = state && state.view;
+  const nothing = view ? `Nothing was written: ${view.name || view.tag} still has ${view.kind === "group" ? `the same tree as the others (${view.treeId})` : "the generic tree"}.` : "Nothing was written.";
+  if (heldEditSinceBaseline) rollBackHeldEdit().then(() => setStatus(`${nothing} Your edit was undone.`)).catch(() => {});
+  else setStatus(nothing);
+  if (state && state.resolve) state.resolve(false);
+}
+async function applyGiveOwnTree() {
+  const state = giveOwnTreeState;
+  if (!state || !state.preview || !state.words || state.posting) return;   // never sent twice
+  const bodyEl = document.getElementById("giveOwnTreeBody");
+  const statusEl = document.getElementById("giveOwnTreeStatus");
+  const applyEl = document.getElementById("giveOwnTreeApplyBtn");
+  const name = state.view.name || state.tag;
+  const reuseEl = bodyEl ? bodyEl.querySelector("[data-gotd-reuse]") : null;
+  const reuse = !!(reuseEl && reuseEl.checked);
+  const keep = reuse || !bodyEl ? [] : [...bodyEl.querySelectorAll("input[data-keep-root]")].filter((i) => i.checked).map((i) => i.getAttribute("data-keep-root"));
+  // C3 — a 🔗 Link of a shared tree the tree links that does not reach the country (no box for it): kept, as asked
+  const asked = state.words.asked || null;
+  if (!reuse && asked && asked.keep && !keep.includes(asked.rootId)) keep.push(asked.rootId);
+  state.posting = true;
+  if (applyEl) applyEl.disabled = true;
+  if (statusEl) statusEl.textContent = `Writing ${name}'s own tree into ${workingFocusModName()}…`;
+  let data = null;
+  try {
+    const r = await fetch("/api/focus/country-own-tree", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ modPath: state.mod, tag: state.tag, keep, reuse }),
+    });
+    data = await parseJsonSafe(r);
+    if (!r.ok || !data || !data.ok) throw new Error((data && data.error) || `the server answered ${r.status}`);
+  } catch (err) {
+    state.posting = false;
+    if (applyEl) applyEl.disabled = false;
+    if (statusEl) statusEl.textContent = (err && err.message) || String(err);
+    return;
+  }
+  // Written. The confirm goes; the country's own tree opens (it is in the working mod) and the list says it has its own tree.
+  closeGiveOwnTreeDialog(state, { rollBack: false });
+  const file = String(data.file || "");
+  invalidateFocusIdsAcrossMod();
+  await populateCountryTreeSelect({ force: true });
+  _locMapModKey = null;   // the copy's names are new: the load below asks for the names again (fetchLocalizationMap(true))
+  const entry = findFocusTreeEntry(`country:${state.tag}`);
+  // the focus the modder was changing, by the name the copy gives it (the response's prefix): the load below opens the copy on it,
+  // so "make your change again here" is where they were (loadFile selects the remembered focus when the tree it opens has it)
+  const wasSelected = selectedIds.size === 1 ? [...selectedIds][0] : "";
+  if (wasSelected && data.prefix && !data.reused) { try { localStorage.setItem("lastSelectedFocusId", `${data.prefix}${wasSelected}`); } catch (_) {} }
+  let opened = false;
+  if (file && filePathEl) {
+    filePathEl.value = file;
+    opened = (await loadFile({ keepRoot: true, entry: entry && entry.file && pathEquals(entry.file, file) ? entry : null })) === true;
+  }
+  const done = state.words.done(data.relPath || file);
+  if (opened) setStatus(done);
+  else {
+    await rollBackHeldEdit();
+    setStatus(`${done.replace(/ Make your change again here\.$/, "")} Nova could not open it: pick ${name} in the list.`, true);
+  }
+  // ⛔ C3 — the 🔗 Link or Unlink that opened the confirm, on the country's NEW tree (never the generic one): a shared tree the source
+  // tree does not link at all is linked now; a tree given back (reuse) keeps the links it had, so the one asked about is set now.
+  // Asked of the server first, as any Link is (its warnings, and the modder's yes when it has any).
+  // (A copy's boxes are the last word: a box the modder ticked or unticked after all is what the copy links.)
+  if (opened && state.ask && asked) {
+    const madeOwn = done.replace(/ Make your change again here\.$/, "");
+    const givenBack = reuse || !!data.reused;
+    if (state.ask.link && (asked.after || givenBack)) await cfSaveSharedConnection(state.ask.link, true, { ask: true, statusPrefix: madeOwn });
+    else if (state.ask.unlink && givenBack) await cfSaveSharedConnection(state.ask.unlink, false, { statusPrefix: madeOwn });
+  }
+  if (state.resolve) state.resolve(true);
+}
+{
+  const dlg = document.getElementById("giveOwnTreeDialog");
+  const cancel = () => { if (giveOwnTreeState && !giveOwnTreeState.posting) closeGiveOwnTreeDialog(giveOwnTreeState, { rollBack: true }); };
+  const cancelBtn = document.getElementById("giveOwnTreeCancelBtn");
+  const closeBtn = document.getElementById("giveOwnTreeCloseBtn");
+  const applyBtn = document.getElementById("giveOwnTreeApplyBtn");
+  if (cancelBtn) cancelBtn.addEventListener("click", cancel);
+  if (closeBtn) closeBtn.addEventListener("click", cancel);
+  if (applyBtn) applyBtn.addEventListener("click", () => { applyGiveOwnTree().catch(() => {}); });
+  // Escape closes a modal dialog by itself: it is a Cancel here (rolled back), and nothing while the write is on its way.
+  if (dlg) dlg.addEventListener("cancel", (e) => { e.preventDefault(); cancel(); });
 }
 
 // On mod switch: immediately open the new mod's first focus tree — or, if it has none of its own,
@@ -15494,13 +16967,31 @@ function syncCountryTreeSelectToLoaded() {
 // hates). Each call grabs a generation; after every await we bail unless we're still the latest pick,
 // and we wait for any in-flight load to clear so the latest switch always wins.
 let focusModSwitchGen = 0;
-async function loadFirstTreeOfActiveMod() {
+// options.reopenKey (#country-view-outlives-its-mod): the entry that was on the screen for the mod chosen before (a country's view, a
+// tree from a layer below it): it opens again as THIS mod has it — the same country, or this mod's 🌐 generic tree — before the
+// mod's first tree is considered.
+async function loadFirstTreeOfActiveMod(options = {}) {
   const myGen = ++focusModSwitchGen;
   const modPath = localStorage.getItem("activeModPath") || "";
   if (!modPath) return;
-  if (focusEditorHasUnsavedWork() &&
+  // (the "Active mod" change asks first, before anything changes: options.unsavedAsked — #a-mod-switch-leaves-the-tree-editable)
+  if (!options.unsavedAsked && focusEditorHasUnsavedWork() &&
       !confirm("You have unsaved changes in the current tree. Switch mods and discard them?")) return;
   try {
+    if (options.reopenKey) {
+      const list = await populateCountryTreeSelect();
+      if (myGen !== focusModSwitchGen) return;
+      let entry = list ? findFocusTreeEntry(options.reopenKey) : null;
+      if (!entry && list && String(options.reopenKey).startsWith("generic:")) entry = (list.generic || [])[0] || null;
+      if (entry && entry.file) {
+        for (let i = 0; i < 200 && loadInFlight && myGen === focusModSwitchGen; i++) {
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        if (myGen !== focusModSwitchGen) return;
+        if (await openFocusTreeEntry(entry, { ask: false })) return;
+      }
+      if (myGen !== focusModSwitchGen) return;
+    }
     // #the-focus-page-judged-the-base-game-a-mod — the base game's first .txt is 00_titlebar_styles.txt, which holds no focus: open
     // the tree it gives every country instead.
     let targetPath = "";
@@ -15530,35 +17021,42 @@ async function loadFirstTreeOfActiveMod() {
 }
 const countryTreeSelectEl = document.getElementById("countryTreeSelect");
 if (countryTreeSelectEl) {
-  countryTreeSelectEl.addEventListener("change", async () => {
-    const p = countryTreeSelectEl.value;
-    // Re-selecting the "Open a country's tree…" placeholder brings up the purple
-    // start screen (Copy Generic / Wizard / Load) so the user can begin a new tree.
-    if (!p) { checkEmptyFocusTreeOverlay(true); return; }
-    if (saveInFlight || loadInFlight) {
-      setStatus("Please wait for the current operation to finish.", true);
-      syncCountryTreeSelectToLoaded(); // revert the label to the tree that's actually open
+  // C1 — a search box over every row (no cap: 393 countries on Millennium Dawn), its own empty-state words, the box's text
+  // selected on focus so typing replaces it, Enter with nothing highlighted taking the first match.
+  if (window.NovaCombo && typeof window.NovaCombo.attach === "function") {
+    // `s`: the other names the game can show for a country, which the box finds it by (#a-country-named-by-another-countrys-name)
+    window.NovaCombo.attach(countryTreeSelectEl, () => focusTreeListRows.map((r) => ({ v: r.label, t: r.hint, s: r.search || "", row: r })), {
+      cap: 2000,
+      selectAllOnFocus: true,
+      enterPicksFirst: true,
+      panelClass: "nova-combo--trees",
+      // #a-wide-panel-moves-left — wide enough for a row's whole hint (the tree, its file, its mod, read-only), which wraps when longer
+      panelMinWidth: 760,
+      emptyText: () => (focusTreeList ? "No country or tree matches." : `Reading the countries of ${workingFocusModName()}…`),
+      rank: (q, o) => (FTP && o && o.row ? FTP.rankRow(q, o.row) : 0),
+    });
+  }
+  // What the box holds picks an entry: its exact label, else the one row it matches, else the one country whose tag it is.
+  // Anything else — nothing typed, several matches, none — puts the open tree's label back and does nothing.
+  countryTreeSelectEl.addEventListener("change", () => {
+    const typed = String(countryTreeSelectEl.value || "").trim();
+    const hit = FTP && focusTreeList ? FTP.resolveTyped(typed, focusTreeListRows) : { none: true, count: 0 };
+    if (!hit.row) {
+      syncCountryTreeSelectToLoaded({ force: true });
+      if (typed && !focusTreeList) setStatus("The countries of your mod are still being read: try again in a moment.", true);
+      else if (typed && hit.count) setStatus(`${hit.count} countries or trees match “${typed}”: pick one from the list.`, true);
+      else if (typed) setStatus(`No country or tree matches “${typed}”.`, true);
       return;
     }
-    // #country-tree-switch-discards-unsaved-work — this was the one exit that did not ask. Switching mods
-    // and + New Tree both do, and this is the ordinary way to open another country's tree.
-    //
-    // The label goes back FIRST, before the question: cancelling has to leave the dropdown showing the tree
-    // that is actually open, not the one that was declined.
-    if (focusEditorHasUnsavedWork()) {
-      syncCountryTreeSelectToLoaded();
-      if (!confirm("You have unsaved changes in the current tree. Open a different country's tree and discard them?")) return;
-      countryTreeSelectEl.value = p; // they said yes — put their pick back
+    // Already open (a pick and the box's own change event both land here): nothing to do.
+    if (loadedTreeEntry && hit.row.key === loadedTreeEntry.key && loadedPath && pathEquals(hit.row.entry.file, loadedPath)) {
+      syncCountryTreeSelectToLoaded({ force: true });
+      return;
     }
-    try {
-      if (filePathEl) filePathEl.value = p;
-      setStatus("Loading country focus tree…");
-      await loadFile();
-    } catch (err) {
-      setStatus(err.message || "Load error", true);
-      dbgError("Country tree load threw", err.message || String(err));
-    }
-    syncCountryTreeSelectToLoaded(); // keep the dropdown showing the loaded country
+    openFocusTreeEntry(hit.row.entry).catch((err) => {
+      setStatus((err && err.message) || "Load error", true);
+      dbgError("Country tree load threw", (err && err.message) || String(err));
+    });
   });
   populateCountryTreeSelect();
 }
@@ -15572,7 +17070,22 @@ if (countryTreeSelectEl) {
 async function startNewFocusTreeFlow() {
   const modPath = localStorage.getItem("activeModPath") || "";
   if (!modPath) { setStatus("Pick or create a mod first — a new focus tree is created inside your active mod.", true); return; }
-  if (focusEditorHasUnsavedWork() &&
+  // ⛔ #a-mod-switch-leaves-the-tree-editable — the tree on the screen is the one the mod chosen before has, held since "Active mod"
+  // changed: a new tree went into the mod chosen now, beside it. A tree of that mod is opened first (the list), and nothing is written.
+  if (loadedTreeHeldForModChange && parsed) {
+    const now = workingFocusModName();
+    setStatus(`+ New Tree makes a tree in ${now}, and the tree on the screen is still the one ${loadedTreeHeldFrom || "the mod chosen before"} has: pick a country or a tree of ${now} in the list first. Nothing was written.`, true);
+    return;
+  }
+  // ⛔ #back-to-generic-waits-for-save (C4) — the owner: "if he wants to turn back to generic, he has to click on new tree, and click
+  // generic tree, and saving it". A country's own tree open from the working mod: the generic tree again, or a new tree.
+  const own = countryOwnTreeOpenInWorkingMod();
+  if (own) {
+    if (focusEditorHasUnsavedWork() && !confirm("You have unsaved changes in this tree. Choose what comes next and discard them?")) return;
+    const picked = await chooseNewTreeOrGeneric(own);
+    if (!picked) return;
+    if (picked.choice === "generic") { await beginPendingUnassign(own, picked.preview); return; }
+  } else if (focusEditorHasUnsavedWork() &&
       !confirm("You have unsaved changes. Create a new focus tree anyway? Unsaved edits will be lost.")) return;
   // Let the user name the file. Cancel = abort; blank = auto-name (<mod>_focus_tree.txt).
   // Must use novaPrompt, not native prompt() — the latter returns null in Electron, which made this
@@ -15594,7 +17107,12 @@ async function startNewFocusTreeFlow() {
     if (data.error) throw new Error(data.error);
     if (filePathEl && data.focusTreePath) {
       filePathEl.value = data.focusTreePath;
+      // #a-new-tree-names-its-country — the copy's focuses carry new ids, and the copy writes their names: the page's names were asked
+      // for before the copy existed, so the load below asks again (as "Give … its own tree" does), or each focus shows its raw id.
+      _locMapModKey = null;
+      invalidateFocusIdsAcrossMod();
       await loadFile();
+      populateCountryTreeSelect({ force: true }); // #generic-tree-list — the new tree is in the list (no country starts with it yet)
       setStatus(`New focus tree created (from ${data.copiedFrom}). Now pick which country uses it.`, false);
       // #focus-tree-id-leading-digit — the server repairs a name the game's lexer would refuse. It used to
       // do that silently, so a tree named "1936" came back looking exactly like one that had not been touched.
@@ -15635,16 +17153,33 @@ async function populateFocusModSelector() {
     });
     // If nothing matched (e.g. first run), adopt the first option as active.
     if (!active && mods[0]) localStorage.setItem("activeModPath", mods[0].path);
+    renameTreeListWait();   // #the-wait-names-the-mod — the words still waiting for the tree list name the mod, its name now known
   } catch (_e) { /* leave the placeholder */ }
 }
 const focusModSelectorEl = document.getElementById("focusModSelector");
 if (focusModSelectorEl) {
   focusModSelectorEl.addEventListener("change", () => {
+    // ⛔ #a-mod-switch-leaves-the-tree-editable — unsaved work is asked about BEFORE anything changes, and Cancel keeps the mod and the
+    // tree as they were. Asked later (loadFirstTreeOfActiveMod), Cancel left the new mod in "Active mod" and its list beside the old
+    // tree; and the tree, held now (below), would keep the unsaved edits where no Save reaches them.
+    if (dirty && !saveInFlight && !confirm("You have unsaved changes in the current tree. Switch mods and discard them?")) {
+      const was = workingFocusModPath();
+      const back = Array.prototype.find.call(focusModSelectorEl.options, (o) => o.value && pathEquals(o.value, was));
+      if (back) focusModSelectorEl.value = back.value;
+      return;
+    }
+    // a tree still opening was picked for the mod chosen before: it is dropped when it lands (loadFile), never opened under this one
+    focusModChangeGen++;
+    // #country-view-outlives-its-mod — held BEFORE the working mod changes (it names the mod it was opened for)
+    const reopenKey = holdTreeOfPreviousMod(focusModSelectorEl.value || "");
     localStorage.setItem("activeModPath", focusModSelectorEl.value || "");
-    populateCountryTreeSelect(); // refresh the country list for the new mod (this mod's trees only)
+    // #editor-active-root-frozen-at-page-init — the mod this page edits from now on, before any tree of it opens: a tree the new mod
+    // opens from a layer below (keepRoot) adopts nothing, and the base game's trees never did
+    if (focusModSelectorEl.value) editorActiveRootPath = focusModSelectorEl.value;
+    populateCountryTreeSelect(); // the tree list for the new mod: every country, and the trees of the layers below it
     loadGenesisScriptedEffects(); // pick up the new mod's scripted_effects for Genesis
     loadGenesisScriptedTriggers(); // …and its scripted_triggers for condition previews
-    loadFirstTreeOfActiveMod(); // smooth: immediately open the new mod's first tree (or create overlay)
+    loadFirstTreeOfActiveMod({ reopenKey, unsavedAsked: true }); // smooth: the same country for the new mod, else its first tree (or create overlay)
   });
   populateFocusModSelector();
 }
@@ -17249,6 +18784,12 @@ function wireEffectsUi() {
           if (effectListWizardImportStemInputEl) effectListWizardImportStemInputEl.focus();
           return;
         }
+        // ⛔ #a-mod-switch-leaves-the-tree-editable — the import WRITES (three flag files, into the mod "Active mod" names) before the
+        // set_cosmetic_tag edit that markDirty holds: held first, as the spirit import and the DDS import are. The wizard closes.
+        if (focusTreeWriteIsHeld("flag")) {
+          closeEffectListWizard();
+          return;
+        }
         if (effectListWizardApplyBtn) effectListWizardApplyBtn.disabled = true;
         if (effectListWizardAddBtn) effectListWizardAddBtn.disabled = true;
         try {
@@ -17467,6 +19008,13 @@ function wireEffectsUi() {
       return;
     }
     const doImport = Boolean(ideaPickerImportToggleEl && ideaPickerImportToggleEl.checked);
+    // ⛔ #a-mod-switch-leaves-the-tree-editable — the import WRITES (the spirit, into the mod "Active mod" names) before the add_ideas
+    // edit that markDirty holds: held first, as the DDS import and the icon upload are (a tree held since "Active mod" changed, a
+    // country's view, a tree this page cannot save). The picker closes, so the words are seen.
+    if (doImport && focusTreeWriteIsHeld("spirit")) {
+      closeIdeaPicker();
+      return;
+    }
     if (doImport) {
       try {
         const response = await fetch("/api/ideas/import", {
@@ -18093,6 +19641,9 @@ async function importFocusDdsForDetails() {
     setStatus("That focus no longer exists. Close the details dialog and try again.", true);
     return;
   }
+  // ⛔ #country-view-is-read-only — the import WRITES (the DDS and its sprite, into the working mod) before the icon edit that
+  // markDirty holds: in country view and on a read-only tree nothing is written until the tree is one this page may change.
+  if (focusTreeWriteIsHeld("icon")) return;
   if (!window.focusEditor || typeof window.focusEditor.pickGfxDdsFile !== "function") {
     setStatus("DDS import requires desktop (Electron) mode.", true);
     return;
@@ -18136,7 +19687,10 @@ async function applyDetailsDialog() {
   const appliedNextIconKey = nextIconKey || prevIconKey;
   const nextName = String(detailsNameInputEl?.value || "").trim();
   const nextDesc = String(detailsDescInputEl?.value || "").trim();
-  if (prevIconKey === appliedNextIconKey && prevName === nextName && prevDesc === nextDesc) {
+  // ⛔ #a-focus-save-restates-inherited-text — as the sidebar: the name and description are queued when their text changed (compared
+  // trimmed, as the boxes are read), not on an icon change alone, and a description that only opens with a line break is unchanged
+  const locTextChanged = prevName.trim() !== nextName || prevDesc.trim() !== nextDesc;
+  if (prevIconKey === appliedNextIconKey && !locTextChanged) {
     closeDetailsDialog();
     setStatus(`No details changed for ${focus.id}.`);
     return;
@@ -18149,15 +19703,17 @@ async function applyDetailsDialog() {
       pendingNewFocuses.set(focus.id, { ...draft, iconKey: nextIconKey });
     }
   }
-  if (nextName) {
-    localizationMap[focus.id] = nextName;
-    focus.displayName = nextName;
-  } else {
-    delete localizationMap[focus.id];
-    focus.displayName = focus.id;
+  if (locTextChanged || pendingLocalizationEdits.has(focus.id)) {
+    if (nextName) {
+      localizationMap[focus.id] = nextName;
+      focus.displayName = nextName;
+    } else {
+      delete localizationMap[focus.id];
+      focus.displayName = focus.id;
+    }
+    localizationDescMap[`${focus.id}_desc`] = nextDesc;
+    pendingLocalizationEdits.set(focus.id, { name: nextName, desc: nextDesc });
   }
-  localizationDescMap[`${focus.id}_desc`] = nextDesc;
-  pendingLocalizationEdits.set(focus.id, { name: nextName, desc: nextDesc });
   await resolveIcons(parsed);
   renderFocuses();
   markDirty(true);
@@ -18556,6 +20112,11 @@ async function applySelectedFocusIdEdit() {
     if (Array.isArray(focus.prerequisites)) {
       focus.prerequisites = focus.prerequisites.map((id) => (id === oldId ? nextId : id));
     }
+    // #rename-turns-an-or-into-an-and — the groups the writer and the simulator derive from are not re-read until
+    // the next save, so a renamed alternative must follow here or it falls out of its OR and comes back as an AND.
+    if (Array.isArray(focus.prerequisiteGroups)) {
+      focus.prerequisiteGroups = focus.prerequisiteGroups.map((g) => (Array.isArray(g) ? g.map((id) => (id === oldId ? nextId : id)) : g));
+    }
     if (Array.isArray(focus.mutuallyExclusive)) {
       focus.mutuallyExclusive = focus.mutuallyExclusive.map((id) => (id === oldId ? nextId : id));
     }
@@ -18755,7 +20316,9 @@ function checkEmptyFocusTreeOverlay(force) {
   const activeModPath = localStorage.getItem("activeModPath") || "";
   const isVanilla = !activeModPath || isTheBaseGameFolder(activeModPath); // #the-focus-page-judged-the-base-game-a-mod
 
-  const hasTree = !!(loadedPath && parsed && parsed.focuses.length > 0);
+  // A tree file that is open IS a tree, focuses or not: the empty tree + New Tree makes for a country no tree reaches (C6) opened
+  // under this card, which offered to start a tree all over again.
+  const hasTree = !!(loadedPath && parsed && (parsed.focuses.length > 0 || /(^|[\s{])focus_tree\s*=\s*\{/.test(String(sourceText || "").replace(/#[^\r\n]*/g, ""))));
   const hasNoFocusTree = !isVanilla && !hasTree;
   // ⛔ #nova-does-not-find-the-game — with no game folder found there is no base game's generic tree to copy: the button was offered
   // and failed with "Set your HOI4 game path" (review P-P4). Say why and how to fix it instead, as the research page does.
@@ -18770,10 +20333,10 @@ function checkEmptyFocusTreeOverlay(force) {
     overlay.innerHTML = `
       <div class="empty-tree-card">
         <div class="empty-tree-icon">🎯</div>
-        <h2>${hasTree ? "Open or start a focus tree" : "Empty Focus Tree"}</h2>
-        <p>${hasTree
-          ? "Pick a country from the dropdown above to open its tree — or start a fresh one here:"
-          : "This mod does not have a custom focus tree defined yet. Choose how you want to start:"}</p>
+        <h2>${hasTree ? "Open or start a focus tree" : "Your mod has no focus tree of its own yet"}</h2>
+        <p data-empty-tree-words>${hasTree
+          ? "Search for your country in the box above to open its tree — or start a fresh one here:"
+          : "Search for your country in the box above — Nova gives it its own tree when you edit it. Or start another way:"}</p>
         <div class="empty-tree-actions" style="display: flex; flex-direction: column; gap: 10px; margin-top: 15px;">
           ${hasTree ? `<button class="btn" id="emptyFocusCancelBtn" style="background: #21262d; border-color: #30363d; color: #c9d1d9; padding: 12px 18px; font-size: 13px; font-weight: 600; border-radius: 6px; border: none; cursor: pointer; transition: all 0.2s ease; width: 100%;">↩ Keep the current tree open</button>` : ""}
           ${noGame
@@ -18801,7 +20364,10 @@ function checkEmptyFocusTreeOverlay(force) {
 
         if (filePathEl) {
           filePathEl.value = data.focusTreePath;
+          _locMapModKey = null;            // #a-new-tree-names-its-country — the copy's new ids and their names: the load asks again
+          invalidateFocusIdsAcrossMod();
           await loadFile();
+          populateCountryTreeSelect({ force: true }); // #generic-tree-list — the copy is in the list (no country starts with it yet)
           // #starter-tree-notes-dropped — THE OTHER BUTTON THAT COPIES A TREE SHOWS THESE; THIS ONE DIDN'T.
           //
           // The endpoint answers with two things the author needs to know, and app.js:14761/14765 — the
@@ -19926,12 +21492,13 @@ setInterval(() => {
 // suite-nav guard below — while two more callers asked the narrower `dirty` on its own and a third asked
 // nothing at all. Everything that can discard the tree now asks the same function.
 // #country-tree-switch-discards-unsaved-work
-function focusEditorHasUnsavedWork() { return Boolean(dirty && !saveInFlight); }
+// #back-to-generic-waits-for-save — a country going back to the generic tree is unsaved work too: it is what Save will do
+function focusEditorHasUnsavedWork() { return Boolean((dirty || pendingUnassign) && !saveInFlight); }
 window.__focusEditorHasUnsavedChanges = focusEditorHasUnsavedWork;
 window.__focusEditorSaveBeforeExit = async () => {
-  if (!dirty) return true;
+  if (!dirty && !pendingUnassign) return true;
   await saveFileWithOptions({ fromAuto: false });
-  return !dirty;
+  return !dirty && !pendingUnassign;
 };
 
 // #suite-nav-discards-unsaved-work — the Electron gate is right (Electron shows no "Leave site?" prompt; the
@@ -20049,8 +21616,17 @@ Promise.all([
     // #country-card — the map's country card opens the tree the game gives a country: ?file=<that tree's path>. It wins
     // over the remembered file, and goes through the same Load as picking it in the sidebar (the server's gates apply).
     const wantFile = String(sp.get("file") || "").trim();
-    
+    // #generic-tree-list — ?tag=<TAG> opens that country's entry, as picking it in the list does: its own tree, or its tree as it
+    // sees it (country view) when that is the generic tree or a group tree.
+    const wantTag = String(sp.get("tag") || "").trim().toUpperCase();
+
     const activeModPath = localStorage.getItem("activeModPath") || "";
+    // The entry picked last in this session, for this working mod, when the remembered file is that entry's: a country view comes
+    // back as one (the file alone would reopen a country's generic tree as the generic tree itself, or not at all from below).
+    let rememberedEntry = null;
+    try { rememberedEntry = JSON.parse(sessionStorage.getItem("focusTreeOpenEntry") || "null"); } catch (_) { rememberedEntry = null; }
+    if (!rememberedEntry || !rememberedEntry.key || !activeModPath || !pathEquals(rememberedEntry.mod, activeModPath)
+      || !sessionFocusPath || !pathEquals(rememberedEntry.file, sessionFocusPath)) rememberedEntry = null;
     // #the-focus-page-judged-the-base-game-a-mod — the base game's folder, wherever it is installed and however its path is spelled
     const isBaseGame = isTheBaseGameFolder(activeModPath);
     const isVanilla = !activeModPath || isBaseGame;
@@ -20085,6 +21661,22 @@ Promise.all([
       await loadFile();
       // Spent: a reload after the user has moved on must not reopen the card's tree over their choice.
       try { const u = new URL(window.location.href); u.searchParams.delete("file"); history.replaceState(history.state, "", u.pathname + u.search + u.hash); } catch (_e) {}
+    } else if (wantTag) {
+      const opened = await openFocusTreeEntryByKey(`country:${wantTag}`, { ask: false });
+      // Spent, like ?file=.
+      try { const u = new URL(window.location.href); u.searchParams.delete("tag"); history.replaceState(history.state, "", u.pathname + u.search + u.hash); } catch (_e) {}
+      if (!opened && !parsed) checkEmptyFocusTreeOverlay();
+    } else if (parsed && loadedPath) {
+      // #generic-tree-list — the modder opened a tree from the list while the page was starting: that choice stands.
+    } else if (rememberedEntry) {
+      const opened = await openFocusTreeEntryByKey(rememberedEntry.key, { ask: false });
+      // ⛔ #a-mod-switch-leaves-the-tree-editable — not when "Active mod" changed while it opened (loadFile dropped it): the remembered
+      // file is the mod left's, and opening it adopted that mod over the one chosen. The mod chosen opens its own tree.
+      const stillThisMod = pathEquals(workingFocusModPath(), activeModPath);
+      if (!opened && !parsed && stillThisMod && isPathUnderDir(sessionFocusPath, activeModPath)) {
+        if (filePathEl) filePathEl.value = sessionFocusPath;
+        await loadFile();
+      } else if (!opened && !parsed && stillThisMod) checkEmptyFocusTreeOverlay();
     } else if (sessionFocusPath && (!activeModPath || isPathUnderDir(sessionFocusPath, activeModPath))) {
       // #the-focus-page-judged-the-base-game-a-mod — any remembered tree only when no mod is chosen. The base game is a choice like a
       // mod: another mod's tree opened here makes loadFile switch the active mod to that mod, over the modder's pick.
@@ -20130,7 +21722,7 @@ Promise.all([
         filePathEl.value = startTree;
         await loadFile();
       } else {
-        setStatus("These are the base game's own files (read-only): open one of its trees from “Open a country’s tree…” above.");
+        setStatus("These are the base game's own files (read-only): search for a country or tree in the box above to open one.");
       }
     } else {
       openStartupChoiceDialog();
@@ -22422,10 +24014,14 @@ function wireFocusIconPicker() {
   const focusIconUploadStatus = document.getElementById("sb-focus-icon-upload-status");
   const setUploadStatus = (msg, color) => { if (focusIconUploadStatus) { focusIconUploadStatus.style.display = msg ? "" : "none"; focusIconUploadStatus.style.color = color || "#8b949e"; focusIconUploadStatus.textContent = msg || ""; } };
   if (uploadFocusIconBtn && focusIconUploadInput) {
-    uploadFocusIconBtn.addEventListener("click", () => focusIconUploadInput.click());
+    // ⛔ #country-view-is-read-only — an upload WRITES (the image and its sprite, into the mod of the open tree's file) before the icon
+    // edit that markDirty holds: in country view that was the mod the generic tree comes from (a base mod's own folder, Workshop or
+    // local), and for a read-only tree the same. Held before the file chooser opens, and again if it opened anyway.
+    uploadFocusIconBtn.addEventListener("click", () => { if (!focusTreeWriteIsHeld("icon")) focusIconUploadInput.click(); });
     focusIconUploadInput.addEventListener("change", async (e) => {
       const file = e.target.files && e.target.files[0];
       if (!file) return;
+      if (focusTreeWriteIsHeld("icon")) { focusIconUploadInput.value = ""; return; }
       const modRoot = inferModRootFromFocusPath(loadedPath) || String(editorActiveRootPath || "").trim();
       if (!modRoot) { setUploadStatus("Load a focus tree from your mod first, then upload an icon.", "#f85149"); focusIconUploadInput.value = ""; return; }
       const selId = [...selectedIds][0] || "";

@@ -294,7 +294,7 @@ try {
 
   console.log("\n8. ⭐⭐⭐ DERIVED FROM SOURCE — a NEW writer cannot slip past this");
   {
-    const { maskJsComments } = require("./testlib-strip-comments.js");
+    const { maskJsComments, maskJsLiterals, jsBodyAt } = require("./testlib-strip-comments.js");
     // The file list is package.json's build.files — the release WHITELIST, the same list scripts/release.js
     // derives its packaged-asar check from. A module that is not in it does not ship at all; one that is
     // arrives here the day somebody adds it, with nothing to keep in step by hand.
@@ -322,13 +322,32 @@ try {
     // template literal — so the check is for the STRING in CODE, anywhere, rather than for one call shape.
     // Comments are masked: prose about the old behaviour is not a writer, and this project's source explains
     // itself at length. Length-preserving, so the line numbers it prints are the real ones.
-    const hits = (rel, raw) => {
+    // ⛔ #a-backup-copy-left-in-the-mod — ONE BODY MAY SPELL THE ENDING, AND ONLY WHILE IT WRITES NOTHING. Mod Health names the copies
+    // an older Nova left inside a mod, so one read-only lister has to recognise them by name: map-data.js findLeftoverBackupsInMod.
+    // It is excused inside its own body alone, found by its braces in code (jsBodyAt over maskJsLiterals, never by counting in
+    // comment-masked text), and only while that body calls nothing that writes, copies, moves or deletes. A lister that starts doing
+    // any of those is a writer like any other, and is heard again; one taken out leaves nothing excused (checked below).
+    const LISTER_FILE = "map-data.js", LISTER_SIG = "function findLeftoverBackupsInMod(";
+    const WRITES = /\b(?:fs\s*\.\s*(?:promises\s*\.\s*)?(?:write\w*|append\w*|copy\w*|cp\w*|rename\w*|unlink\w*|rm\w*|link\w*|symlink\w*|truncate\w*|ftruncate\w*|createWriteStream|open\w*|mkdir\w*|utimes\w*|chmod\w*)|safeModWrite|\w*[Mm]ove\w*|\w*[Mm]igrate\w*|\w*[Ww]rite\w*)\s*\(/;
+    /** Where the lister's body is in `raw` (1-based lines of its braces) when `rel` is its file and the body is there, and whether it writes. */
+    const listerAt = (rel, raw) => {
+      if (rel !== LISTER_FILE) return null;
+      const code = maskJsLiterals(raw);
+      const at = code.indexOf(LISTER_SIG);
+      const body = at < 0 ? null : jsBodyAt(code, at);
+      if (!body) return null;
+      const lineOf = (i) => code.slice(0, i).split("\n").length;
+      return { from: lineOf(body[0]), to: lineOf(body[1]), writes: WRITES.test(code.slice(body[0], body[1] + 1)) };
+    };
+    const hits = (rel, raw, { excuse = true } = {}) => {
       // Only a .js file gets its comments masked. In markup there is no such distinction worth drawing: a
       // .bak named in a tooltip, an attribute or an HTML comment is a promise to the modder either way.
       const masked = /\.js$/i.test(rel) ? maskJsComments(raw) : raw;
       if (masked.length !== raw.length) return [rel + ": the comment mask desynced — this file cannot be judged"];
+      const lister = excuse && /\.js$/i.test(rel) ? listerAt(rel, raw) : null;
+      const excused = (n) => !!lister && !lister.writes && n >= lister.from && n <= lister.to;
       const rawLines = raw.split("\n"), out = [];
-      masked.split("\n").forEach((l, i) => { if (l.includes(".bak")) out.push(rel + ":" + (i + 1) + "  " + rawLines[i].trim().slice(0, 100)); });
+      masked.split("\n").forEach((l, i) => { if (l.includes(".bak") && !excused(i + 1)) out.push(rel + ":" + (i + 1) + "  " + rawLines[i].trim().slice(0, 100)); });
       return out;
     };
     // ⭐ POSITIVE CONTROLS. A guard that cannot see the thing it forbids passes for the wrong reason, which is
@@ -339,6 +358,22 @@ try {
     rec("CONTROL: …and a promise of one in a message to the modder", hits("c.js", 'alert("a .bak is kept");').length === 1);
     rec("CONTROL: …and one in a tooltip on the page", hits("c.html", '<button title="a .bak is kept">go</button>').length === 1);
     rec("CONTROL: …and it does NOT fire on a comment about one", hits("c.js", "// the old writer kept a .bak here\nconst a = 1;").length === 0);
+    // #a-backup-copy-left-in-the-mod — the one excused body, and everything the excuse must NOT reach
+    const READER = 'function findLeftoverBackupsInMod(modRoot) {\n  const COPY = /\\.bak$/i;\n  return [];\n}\n';
+    rec("CONTROL: the read-only lister may spell the ending inside its own body", hits(LISTER_FILE, READER).length === 0, hits(LISTER_FILE, READER));
+    rec("CONTROL: …but not once its body copies a file to one", hits(LISTER_FILE, 'function findLeftoverBackupsInMod(modRoot) {\n  const COPY = /\\.bak$/i;\n  fs.copyFileSync(p, p + ".bak");\n}\n')
+      .some((h) => /copyFileSync/.test(h)));
+    rec("CONTROL: …nor once it writes one through the safe writer", hits(LISTER_FILE, 'function findLeftoverBackupsInMod(modRoot) {\n  const COPY = /\\.bak$/i;\n  safeModWrite(f + ".bak", t);\n}\n')
+      .some((h) => /safeModWrite/.test(h)));
+    rec("CONTROL: …and the excuse ends at its closing brace", hits(LISTER_FILE, READER + 'fs.copyFileSync(p, p + ".bak");\n').length === 1);
+    rec("CONTROL: …and holds in its own file alone", hits("server.js", READER).length === 1);
+
+    const mdRaw = fs.readFileSync(path.join(__dirname, LISTER_FILE), "utf8");
+    const lister = listerAt(LISTER_FILE, mdRaw);
+    rec("⛔ the one body excused is still there (map-data.js findLeftoverBackupsInMod)", !!lister, lister);
+    rec("…it calls nothing that writes, copies, moves or deletes, so the excuse holds", !!lister && !lister.writes, lister);
+    const inLister = !lister ? [] : hits(LISTER_FILE, mdRaw, { excuse: false }).filter((h) => { const n = +h.split(":")[1].split(" ")[0]; return n >= lister.from && n <= lister.to; });
+    rec("…and it still spells the ending there: an excuse nothing needs is a stale one", inLister.length >= 1, inLister);
 
     const offenders = shipped.flatMap((rel) => hits(rel, fs.readFileSync(path.join(__dirname, rel), "utf8")));
     rec("⭐⭐⭐ no shipped file writes — or promises — a .bak inside the mod", offenders.length === 0,

@@ -87,7 +87,7 @@ function tryBlocks(src) {
       }
       if (cClose !== -1) catchBody = src.slice(cOpen + 1, cClose);
     }
-    out.push({ open, close, catchBody });
+    out.push({ open, close, catchBody, binding: cm ? cm[1].trim() : "" });
   }
   return out;
 }
@@ -110,6 +110,30 @@ function reportsSomething(body) {
     || /\b(csvWarning|oobNote)\s*=/.test(body);
 }
 
+// A catch that hands the caught error to a helper of the same file and returns what that helper answers: a report when the
+// helper's own body answers `ok: false` with an `error`, built from the error's words. deleteCountry's stoppedPartWay(e)
+// (#a-removal-is-refused-before-it-writes) answers that, naming the file the removal stopped at and what it had already written.
+// Read off the helper's body, so a helper that answers no error, or a catch that does not pass the error on, is still caught.
+function returnsAHelpersRefusal(block, src) {
+  const b = String((block && block.binding) || "");
+  if (!/^[A-Za-z$][\w$]*$/.test(b) || block.catchBody == null) return false;
+  const call = new RegExp("^\\s*return\\s+([A-Za-z_$][\\w$]*)\\s*\\(\\s*" + b.replace(/\$/g, "\\$") + "\\s*\\)\\s*;?\\s*$").exec(block.catchBody);
+  if (!call) return false;
+  const name = call[1].replace(/\$/g, "\\$");
+  const def = new RegExp("\\bfunction\\s+" + name + "\\s*\\(|\\b(?:const|let)\\s+" + name + "\\s*=\\s*(?:\\([^)]*\\)|[A-Za-z_$][\\w$]*)\\s*=>").exec(src);
+  if (!def) return false;
+  const open = src.indexOf("{", def.index + def[0].length);
+  if (open === -1) return false;
+  let d = 0, close = -1;
+  for (let i = open; i < src.length; i++) {
+    if (src[i] === "{") d++;
+    else if (src[i] === "}") { d--; if (!d) { close = i; break; } }
+  }
+  if (close === -1) return false;
+  const helper = src.slice(open, close + 1);
+  return /\bok\s*:\s*false\b/.test(helper) && /\berror\s*:/.test(helper) && /\.message\b/.test(helper);
+}
+
 console.log("\n[⭐ every write that can fail says so]");
 let totalCalls = 0;
 const offenders = [];
@@ -125,7 +149,7 @@ for (const f of FILES) {
     let inner = null;
     for (const b of blocks) if (b.open < m.index && m.index < b.close && (!inner || b.open > inner.open)) inner = b;
     if (!inner || inner.catchBody == null) continue;       // not caught here — it propagates, which is fine
-    if (reportsSomething(inner.catchBody)) continue;
+    if (reportsSomething(inner.catchBody) || returnsAHelpersRefusal(inner, src)) continue;
     const line = lineOf(m.index);
     const context = src.slice(Math.max(0, m.index - 400), m.index + 200);
     const exempt = EXEMPT.find((e) => e.file === f && context.includes(e.marker));
@@ -199,6 +223,24 @@ console.log("\n[⭐ CONTROL: the detector actually bites]");
   const unsaid = ['  } catch (e) { return { placed: [], failed: [] }; }\n', '  } catch (_) { return { placed: [], failed: done }; }\n']
     .map((c) => innermost('function f() {\n  try {\n    safeModWrite(p, out, "x");\n' + c + '}\n'));
   rec("…but one whose `failed` carries no error is still detected", unsaid.every((b) => !!b && b.catchBody != null && !reportsSomething(b.catchBody)));
+  // the helper shape (deleteCountry's stoppedPartWay): a report only when the helper answers an error with the caught error's words
+  const helperSite = (helper, c) => {
+    const t = helper + "\nfunction f() {\n  try {\n    safeModWrite(p, out, \"x\");\n" + c + "}\n";
+    return { b: innermost(t), t };
+  };
+  const refuse = "const refuse = (e) => {\n  const said = String((e && e.message) || e);\n  return { ok: false, error: `Nova stopped: ${said}` };\n};";
+  const told = helperSite(refuse, "  } catch (e) {\n    return refuse(e);\n  }\n");
+  rec("…a catch that returns a helper's refusal built from the caught error is a report (and only the helper clause says so)",
+    !!told.b && !reportsSomething(told.b.catchBody) && returnsAHelpersRefusal(told.b, told.t));
+  const quiet = [
+    helperSite("const refuse = (e) => { return null; };", "  } catch (e) {\n    return refuse(e);\n  }\n"),
+    helperSite("const refuse = (e) => { return { ok: false, error: 'it failed' }; };", "  } catch (e) {\n    return refuse(e);\n  }\n"),
+    helperSite(refuse, "  } catch (e) {\n    return refuse(other);\n  }\n"),
+    helperSite(refuse, "  } catch (_) {\n    return refuse(_);\n  }\n"),
+    helperSite("", "  } catch (e) {\n    return refuse(e);\n  }\n"),
+  ];
+  rec("…but a helper that answers no error, or none in the error's words, a catch that passes it no error, or a helper not defined here, is still detected",
+    quiet.every((x) => !!x.b && x.b.catchBody != null && !reportsSomething(x.b.catchBody) && !returnsAHelpersRefusal(x.b, x.t)));
 }
 
 console.log(`\n=== a write that failed says so: ${checks} checks, ${fails.length} failed ===`);

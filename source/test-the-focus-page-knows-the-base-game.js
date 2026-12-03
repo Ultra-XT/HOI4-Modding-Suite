@@ -165,7 +165,7 @@ try {
   const thenEnd = thenAt === -1 ? -1 : LINES.findIndex((l, i) => i > thenAt && l === "  })");
   rec("the startup handler was found", thenAt !== -1 && thenEnd !== -1, { thenAt, thenEnd });
   const startupBody = LINES.slice(thenAt + 1, thenEnd).join("\n");
-  const HELPERS = ["isPathUnderDir", "isTheBaseGameFolder", "baseGameDefaultTreePath"].map((n) => {
+  const HELPERS = ["isPathUnderDir", "isTheBaseGameFolder", "baseGameDefaultTreePath", "pathEquals"].map((n) => {
     const s = lift(n);
     rec(`${n} is in app.js`, !!s, "not found");
     return s || "";
@@ -192,7 +192,7 @@ try {
     };
   }
   async function startup({ active, gameRoot = GAME, last = null, session = null, search = "", modFiles, trees, firstFocusFile }) {
-    const calls = [], loads = [], status = [];
+    const calls = [], loads = [], status = [], entries = [];
     let wentHome = 0, overlay = 0, chooser = 0;
     const store = { activeModPath: active, lastLoadedFocusFilePath: last };
     const filePathEl = { value: "" };
@@ -217,6 +217,11 @@ try {
       showHelpOnStartup: () => {},
       openStartupChoiceDialog: () => { wentHome++; },
       setStatus: (m) => { status.push(String(m)); },
+      // #generic-tree-list — the startup opens an entry of the tree list (?tag=, the entry picked last in the session) through the
+      // list, and leaves alone a tree the modder opened from the list while it was starting: no tree is open here
+      parsed: null,
+      loadedPath: "",
+      openFocusTreeEntryByKey: async (key) => { entries.push(key); return false; },
     };
     const names = Object.keys(stubs);
     // eslint-disable-next-line no-new-func
@@ -225,7 +230,7 @@ try {
       const run = new Function(...names, `${HELPERS}\nreturn (async () => {\n${startupBody}\n})();`);
       await run(...names.map((n) => stubs[n]));
     } catch (e) { error = String(e && e.message || e); }
-    return { calls, loads, status, wentHome, overlay, chooser, activeAfter: store.activeModPath, error };
+    return { calls, loads, status, entries, wentHome, overlay, chooser, activeAfter: store.activeModPath, error };
   }
   const askedTargetFiles = (r) => r.calls.some((u) => /target-files/.test(u));
 
@@ -304,6 +309,11 @@ try {
   {
     const r = await startup({ active: "" });
     rec("control: no mod chosen and nothing remembered still goes to Home", r.wentHome === 1 && r.loads.length === 0, r);
+  }
+  {
+    // #generic-tree-list — the map's country card links index.html?tag=<TAG>: the country's entry of the list, over anything remembered
+    const r = await startup({ active: MOD, search: "?tag=bhu", last: path.win32.join(MOD, "common", "national_focus", "mine.txt"), modFiles: ["common/national_focus/mine.txt"] });
+    rec("?tag=bhu opens Bhutan's entry of the tree list (country:BHU), not a file, over the tree remembered", r.entries.join() === "country:BHU" && r.loads.length === 0 && !r.error, r);
   }
 
   // ── 5. the focus page's own mod switch ───────────────────────────────────────────────────────────────────────────────────

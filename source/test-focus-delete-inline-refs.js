@@ -49,8 +49,10 @@ function liftConst(name) {
 }
 
 console.log("\n[the real function] lifted out of app.js");
-const parts = ["findMatchingBrace", "cleanupReferencesInBlock"].map(lift);
-rec("both helpers were found", parts.every(Boolean), parts.map((p) => !!p));
+// cleanupReferencesInBlock finds its sections with findFocusSections (#second-section-on-one-line), which masks
+// comments first.
+const parts = ["findMatchingBrace", "maskPdxComments", "findFocusSections", "cleanupReferencesInBlock"].map(lift);
+rec("every helper was found", parts.every(Boolean), parts.map((p) => !!p));
 let cleanup = null;
 if (parts.every(Boolean)) {
   try {

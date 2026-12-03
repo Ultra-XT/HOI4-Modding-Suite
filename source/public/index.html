@@ -7,9 +7,9 @@
     <!-- Branded "Loading…" veil for slow server scans (mod switch / cold loads). See loading-overlay.js. -->
     <script src="./nova-i18n.js?v=1"></script>
     <script src="./nova-bug-report.js?v=2"></script>
-    <script src="./loading-overlay.js?v=oobnote6"></script>
-    <script src="./nova-combo.js?v=5"></script>
-    <link rel="stylesheet" href="./styles.css?v=focustheme5" />
+    <script src="./loading-overlay.js?v=notesonce1"></script>
+    <script src="./nova-combo.js?v=9"></script>
+    <link rel="stylesheet" href="./styles.css?v=gentree108d" />
     <style>
       .empty-tree-overlay {
         position: absolute;
@@ -123,10 +123,11 @@
           </div>
           <div class="toolbar-group">
             <button id="loadBtn">Load</button>
-            <select id="countryTreeSelect" title="Jump straight to a country that already has a focus tree in your active mod" style="max-width: 210px; padding: 4px 6px; background: #0d1117; border: 1px solid #30363d; color: #c9d1d9; border-radius: 6px; font-size: 12px;">
-              <option value="">Open a country's tree…</option>
-            </select>
-            <button id="newFocusTreeBtn" type="button" title="Create a brand-new focus tree in your active mod (starts from the generic tree), then pick which country uses it. For countries that don't have their own tree yet.">+ New Tree</button>
+            <!-- #generic-tree-list — a search box over every country of the active mod (with the tree the game gives it), the
+                 🌐 generic tree(s) and the trees no country starts with. app.js upgrades it with NovaCombo. -->
+            <input id="countryTreeSelect" type="text" class="tree-picker-input" placeholder="Search a country or tree…" spellcheck="false" autocomplete="off" title="Type a country's name or tag, a tree id or a file name. Every country of your mod is listed, with the tree the game gives it." />
+            <span id="countryTreeSelectWait" class="tree-picker-wait" aria-live="polite"></span>
+            <button id="newFocusTreeBtn" type="button" title="Create a brand-new focus tree in your active mod (starts from the generic tree), then pick which country uses it. With a country's own tree open, it also offers to give that country the generic tree again.">+ New Tree</button>
           </div>
           <div class="tb-divider" aria-hidden="true"></div>
           <div class="toolbar-group">
@@ -138,7 +139,7 @@
           <div class="toolbar-group">
             <button id="treeOwnerBtn" type="button" title="A focus-tree file isn't automatically tied to any country. This writes the in-game `country` selector so YOUR country actually loads this tree — and, with a high enough weight, uses it instead of the base mod's tree (e.g. Millennium Dawn's). You normally set this once per tree; it opens automatically after Copy Generic Tree." disabled>Which Country Uses This…</button>
           </div>
-          <!-- Shared-focus controls (👁 toggle + ⚙ Manage) are injected here by updateSharedFocusToggle when a
+          <!-- Shared-focus controls (👁 toggle + 🔗 Shared tree) are injected here by updateSharedFocusToggle when a
                tree with inherited branches is loaded — in the toolbar, NOT floating over the tree. -->
           <div class="toolbar-group" id="sharedFocusToolbarGroup"></div>
           <div class="tb-divider" aria-hidden="true"></div>
@@ -155,6 +156,9 @@
             </label>
           </div>
         </div>
+        <!-- #country-view — what the open tree is for a country that starts with the generic tree or a group tree (filled by
+             renderTreeViewBanner). -->
+        <div id="treeViewBanner" class="tree-view-banner" hidden></div>
         <div class="status-row">
           <span id="statusText" class="status-text" role="status" aria-live="polite" aria-atomic="true">Idle</span>
         </div>
@@ -1009,17 +1013,17 @@
             </label>
             <label class="tree-owner-mode">
               <input type="radio" name="treeOwnerMode" value="fallback" />
-              <span class="tree-owner-mode-text"><strong>Shared / fallback tree</strong><small>Used by any country that doesn't have its own tree.</small></span>
+              <span class="tree-owner-mode-text"><strong>Generic tree</strong><small>Used by any country that doesn't have its own tree.</small></span>
             </label>
           </div>
 
           <details class="tree-owner-advanced">
             <summary>Advanced</summary>
             <div class="tree-owner-advanced-body">
-              <label class="tree-owner-check"><input id="treeOwnerWeightCustom" type="checkbox" /> <span>Set a custom selection weight <span class="path-row-hint">(off = 100 for a country tree, 2 for a shared one — both safe)</span></span></label>
+              <label class="tree-owner-check"><input id="treeOwnerWeightCustom" type="checkbox" /> <span>Set a custom selection weight <span class="path-row-hint">(off = 100 for a country tree, 2 for a generic one — both safe)</span></span></label>
               <label class="tree-owner-label" for="treeOwnerWeight">Selection weight <span class="path-row-hint">(highest weight wins; vanilla's own country trees use 10)</span></label>
               <input id="treeOwnerWeight" type="number" min="1" step="1" value="100" disabled />
-              <label class="tree-owner-check"><input id="treeOwnerDefault" type="checkbox" /> <span>Also mark as the default / fallback tree (for countries without their own)</span></label>
+              <label class="tree-owner-check"><input id="treeOwnerDefault" type="checkbox" /> <span>Also mark it default = yes: the generic tree the game falls back to when no tree wants a country</span></label>
             </div>
           </details>
 
@@ -1027,6 +1031,42 @@
           <div class="effect-amount-actions">
             <button type="button" id="treeOwnerCancelBtn">Cancel</button>
             <button type="button" id="treeOwnerApplyBtn">Save</button>
+          </div>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- #country-view — "Give <country> its own tree?": the first edit in country view (and its banner's button) opens this,
+         built from /api/focus/country-own-tree/preview (openGiveOwnTreeConfirm). -->
+    <dialog id="giveOwnTreeDialog" class="effect-amount-dialog tree-owner-dialog give-own-tree-dialog" aria-labelledby="giveOwnTreeTitle">
+      <div class="tree-owner-inner">
+        <div class="dialog-header tree-owner-header">
+          <h2 id="giveOwnTreeTitle">Give this country its own tree?</h2>
+          <button type="button" id="giveOwnTreeCloseBtn" class="settings-close-btn-boxed" aria-label="Cancel">&times;</button>
+        </div>
+        <div class="tree-owner-body">
+          <div id="giveOwnTreeBody" class="give-own-tree-body"></div>
+          <p id="giveOwnTreeStatus" class="effect-amount-focus tree-owner-status" role="status"></p>
+          <div class="effect-amount-actions">
+            <button type="button" id="giveOwnTreeCancelBtn">Cancel</button>
+            <button type="button" id="giveOwnTreeApplyBtn" class="give-own-tree-primary" disabled>Give it its own tree</button>
+          </div>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- #back-to-generic-waits-for-save (C4) — "+ New Tree" while a country's own tree is open: the generic tree again (Save gives
+         the own tree back; it stays in the mod, unused) or a new tree (chooseNewTreeOrGeneric fills the body). -->
+    <dialog id="newTreeChooserDialog" class="effect-amount-dialog tree-owner-dialog give-own-tree-dialog" aria-labelledby="newTreeChooserTitle">
+      <div class="tree-owner-inner">
+        <div class="dialog-header tree-owner-header">
+          <h2 id="newTreeChooserTitle">New tree</h2>
+          <button type="button" id="newTreeChooserCloseBtn" class="settings-close-btn-boxed" aria-label="Cancel">&times;</button>
+        </div>
+        <div class="tree-owner-body">
+          <div id="newTreeChooserBody" class="give-own-tree-body"></div>
+          <div class="effect-amount-actions">
+            <button type="button" id="newTreeChooserCancelBtn">Cancel</button>
           </div>
         </div>
       </div>
@@ -1348,7 +1388,8 @@
     </div>
 
     <script src="./genesis-engine.js?v=23"></script>
-    <script src="./app.js?v=basegame46"></script>
+    <script src="./focus-tree-picker.js?v=6"></script>
+    <script src="./app.js?v=gentree54"></script>
     <script src="./ai-field-assist.js"></script>
   <script src="./version-banner.js"></script>
   </body>

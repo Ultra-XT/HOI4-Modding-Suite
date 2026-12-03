@@ -29,6 +29,9 @@
   // told which block to remove — without it the old one stays behind and you get two characters
   // (#character-rename). Null for a brand-new character, which has nothing to replace.
   let loadedToken = null;
+  // Whether the character LOADED with a name of its own, read the way the Name box is filled (a name that is just the
+  // token counts as none). The base game ships nameless ones on purpose — #nameless-character-cannot-be-saved.
+  let loadedWithName = false;
   // Portrait categories the editor does not model but must not destroy (#character-navy-portrait).
   let carriedNavyPortraits = { large: "", small: "" };
   // #character-instance-editor — a DLC-gated character is a set of `instance = { … }` bodies, one per DLC
@@ -40,6 +43,7 @@
   let loadedInstanceIndex = 0;
   let allVanillaSprites = null; // cached sprites map/list
   let recruitRefresh = null; // set by initRecruitBridge: re-detect which country the loaded character is in
+  let recruitRepopulate = null; // set by initRecruitBridge: re-list the countries for the mod now selected, then re-detect
   let _traitPool = null; // { leader:[...], unit:[{name,type}] } — cached per mod for the trait picker
   let _traitPickerTarget = null; // textarea id the trait picker is currently appending to
 
@@ -86,6 +90,9 @@
     const isVanilla = !!(sel.options[sel.selectedIndex] && sel.options[sel.selectedIndex].dataset.vanilla === "1");
     banner.style.display = isVanilla ? "" : "none";
     setWriteControlsLocked(isVanilla && !vanillaEditsAllowed);
+    // ⛔ #a-label-never-says-read-only-while-save-writes — with "Allow editing vanilla game files" on, Save is not locked above and
+    // writes into the game's own files: the banner says so instead of "read-only" (loading-overlay.js, novaVanillaBanner).
+    if (typeof window.novaVanillaBanner === "function") window.novaVanillaBanner(banner, { editsAllowed: isVanilla && vanillaEditsAllowed });
   }
 
   const expandedFolders = new Set();
@@ -138,8 +145,10 @@
       if (!modPath() && data.mods && data.mods.length) {
         // …and the same when choosing a default: by the flag, so a mod merely NAMED "…Vanilla…" is a
         // perfectly good first choice rather than being skipped over.
-        const nonVanilla = data.mods.find((m) => !m.isVanilla);
-        const v = nonVanilla || data.mods[0];
+        // ⛔ #first-run-lands-on-a-workshop-download — and never a Steam Workshop download when there is a better row: the list puts
+        // the Workshop first, and a download is someone else's mod. The user's own mod, else the base game's files, as Home.
+        const own = data.mods.find((m) => !m.isVanilla && !m.isWorkshop);
+        const v = own || data.mods.find((m) => m.isVanilla) || data.mods[0];
         localStorage.setItem("activeModPath", v.path); sel.value = v.path;
       }
       updateVanillaBanner();
@@ -159,6 +168,9 @@
         allVanillaSprites = null; // Clear portrait cache for picker
         _traitPool = null; // re-fetch traits for the newly-selected mod
         updateVanillaBanner();
+        // ⛔ #a-mod-switch-carries-the-open-item-into-the-next-mod — and the character that was open, which this
+        // handler never touched: Save then wrote it into the mod now selected, into the file it had come from.
+        clearCharacterEditorForModSwitch();
         // …and the advisor slots, which are per-mod for the same reason the traits are: a mod's own
         // common/idea_tags REPLACES vanilla's. Without this the dropdown keeps the previous mod's slots and
         // #advisor-slot-hardcoded comes straight back — vanilla → Millennium Dawn would still offer
@@ -197,12 +209,17 @@
   // preview as the 150 PP default, and a 0 attack/defense stat as 1. Keep 0, fall back only on NaN.
   function numOr(v, d) { const n = parseInt(v, 10); return Number.isFinite(n) ? n : d; }
 
+  // The newest call wins: a list still loading for the mod just left must not land over the new mod's, where a
+  // click on one of its cards would open that mod's character for saving here. #a-mod-switch-carries-the-open-item-into-the-next-mod
+  let listSeq = 0;
   async function loadList() {
+    const seq = ++listSeq;
     const box = $("charList");
     box.innerHTML = '<div style="color:#8b949e;font-size:12px;padding:8px;">Loading…</div>';
     const filterText = ($("charsListSearch")?.value || "").toLowerCase().trim();
     try {
       const data = await fetch("/api/characters/list?modPath=" + encodeURIComponent(modPath()) + "&includeBaseMod=1").then((r) => r.json());
+      if (seq !== listSeq) return;
       allFiles = data.files || [];
       const baseModFiles = data.baseModFiles || [];
       if (!allFiles.length && !baseModFiles.length) { box.innerHTML = '<div style="color:#8b949e;font-size:12px;padding:8px;">No characters yet. Click “+ New Character”.</div>'; return; }
@@ -275,7 +292,7 @@
         e.innerHTML = `No characters match "<span style="color:#c9d1d9;">${esc(filterText)}</span>". Try a different search or clear the box.`;
         box.appendChild(e);
       }
-    } catch (e) { box.innerHTML = '<div style="color:#f85149;font-size:12px;padding:8px;">' + esc(e.message) + "</div>"; }
+    } catch (e) { if (seq === listSeq) box.innerHTML = '<div style="color:#f85149;font-size:12px;padding:8px;">' + esc(e.message) + "</div>"; }
   }
 
   // #111: a read-only "base-mod characters (reference)" section. An add-on (e.g. on Millennium Dawn)
@@ -397,7 +414,8 @@
     const src = hadInstances ? Object.assign({ token: c.token }, c.instances[loadedInstanceIndex]) : c;
     c = src;
     $("chToken").value = c.token || "";
-    $("chName").value = unescapeLocForEdit(c.name && c.name !== c.token ? c.name : "");
+    loadedWithName = !!(c.name && c.name !== c.token);
+    $("chName").value = unescapeLocForEdit(loadedWithName ? c.name : "");
     if ($("charGender")) $("charGender").value = c.gender === "female" ? "female" : "";
     $("chFile").value = file || "custom_characters.txt";
     $("pCivLarge").value = c.portraitCivLarge || "";
@@ -413,7 +431,20 @@
     $("leaderExpire").value = c.leaderExpire || "";
     $("leaderTraits").value = c.leaderTraits || "";
     setRole("boxAdvisor", "roleAdvisor", c.roleAdvisor);
-    if (c.advisorSlot) $("advisorSlot").value = c.advisorSlot;
+    // ⛔ #a-character-save-that-changes-nothing-writes-nothing — a select can only hold a value it has an option for: given
+    // any other, it holds none and sends "", which the save writes as political_advisor. Old World Blues gives 687
+    // advisors a slot of its own (cultural_advisor 360, economic_advisor 327), and a Save that changed nothing made
+    // every one of them a political advisor. The slot the character was loaded with gets an option of its own.
+    if (c.advisorSlot) {
+      const slotSel = $("advisorSlot");
+      if (slotSel && ![...slotSel.options].some((o) => o.value === c.advisorSlot)) {
+        const opt = document.createElement("option");
+        opt.value = c.advisorSlot;
+        opt.textContent = c.advisorSlot;
+        slotSel.appendChild(opt);
+      }
+      slotSel.value = c.advisorSlot;
+    }
     $("advisorCost").value = c.advisorCost || "";
     $("advisorLedger").value = c.advisorLedger || "";
     $("advisorIdeaToken").value = c.advisorIdeaToken || "";
@@ -468,8 +499,42 @@
       chUnsaved.confirmDiscard("Start a new one", () => newChar());
       return;
     }
+    blankCharacterForm();
+    $("charStatus").textContent = "New character — fill in details and Save.";
+    $("chToken").focus();
+    updateLivePreview();
+    if (recruitRefresh) recruitRefresh(); // reset membership status for the blank character
+    // #new-draft-is-not-unsaved-work — the untouched blank is the baseline. Without this the form reads
+    // dirty the instant it is cleared, and the next click in the character list asks whether to discard
+    // the empty form the user just asked for. Only real typing counts from here.
+    if (chUnsaved) chUnsaved.markClean();
+  }
+
+  // ⛔ #a-mod-switch-carries-the-open-item-into-the-next-mod — the mod switch empties the editor the way the Event
+  // and Decision makers do (clearEventEditorForModSwitch, clearDecisionEditorForModSwitch). A character left open
+  // across the switch was saved into the new mod — measured: its characters file and localisation file rewritten
+  // with the other mod's character — because the unsaved-work guard asks only about a form that was edited. The
+  // blank it leaves is the same one "+ New Character" starts from, with no token, so Save refuses it until the
+  // modder picks a character or starts one. The recruit picker lists the new mod's countries again, too.
+  function clearCharacterEditorForModSwitch() {
+    blankCharacterForm();
+    $("charStatus").textContent = "Pick a character from the list, or create a new one.";
+    $("charStatus").style.color = "#8b949e";
+    updateLivePreview();
+    const recruitLoad = recruitRepopulate ? recruitRepopulate() : (recruitRefresh ? recruitRefresh() : null);
+    if (chUnsaved) {
+      chUnsaved.markClean();
+      // The recruit picker is inside the watched root and refills when its fetch lands, so re-baseline then too —
+      // UnlessTouched, as loadChar does, so nothing typed meanwhile is adopted.
+      Promise.resolve(recruitLoad).then(() => chUnsaved.markCleanUnlessTouched()).catch(() => {});
+    }
+  }
+
+  // The blank form "+ New Character" and a mod switch both start from: nothing loaded, the starter values.
+  function blankCharacterForm() {
     editingFile = null;
     loadedToken = null;
+    loadedWithName = false;
     loadedRoles = null; // a blank form had no roles to turn off
     carriedNavyPortraits = { large: "", small: "" }; // a new character carries nothing over from the last one
     loadedInstances = []; loadedInstanceIndex = 0;
@@ -486,14 +551,6 @@
     setRole("boxPortraits", null, false);
     document.querySelectorAll(".ch-card").forEach((x) => x.classList.remove("active"));
     $("deleteCharBtn").classList.add("is-hidden");
-    $("charStatus").textContent = "New character — fill in details and Save.";
-    $("chToken").focus();
-    updateLivePreview();
-    if (recruitRefresh) recruitRefresh(); // reset membership status for the blank character
-    // #new-draft-is-not-unsaved-work — the untouched blank is the baseline. Without this the form reads
-    // dirty the instant it is cleared, and the next click in the character list asks whether to discard
-    // the empty form the user just asked for. Only real typing counts from here.
-    if (chUnsaved) chUnsaved.markClean();
   }
 
   function collect() {
@@ -512,7 +569,8 @@
         ? { previousToken: loadedToken, previousFile: editingFile || "" }
         : {}),
       // Do NOT fall back to the token: for a country leader the token IS the country tag, so a blank
-      // name would silently name the leader after the tag (e.g. an unnamed GER leader would show as "GER"). save() requires a name.
+      // name would silently name the leader after the tag (e.g. an unnamed GER leader would show as "GER"). save() requires a
+      // name of a new character, a leader, and one that loaded with one (#nameless-character-cannot-be-saved).
       name: $("chName").value.trim(),
       gender: $("charGender") ? $("charGender").value : "",
       file: $("chFile").value.trim() || "custom_characters.txt",
@@ -560,7 +618,12 @@
     // `$AST_florence_v._mckenzie$`. Accented letters and hyphens are legal for the same reason — the base game
     // ships 33 such tokens and MD 14.
     if (!/^[\p{L}_][\p{L}\p{N}_.-]*$/u.test(body.token)) { $("charStatus").textContent = "⛔ Token must start with a letter or underscore, then only letters, numbers, underscores, dots and hyphens — no spaces or quotes."; $("charStatus").style.color = "#f85149"; return; }
-    if (!body.name) { $("charStatus").textContent = "⛔ Name required — otherwise the character is named after its token (for a country leader that's the country tag, e.g. \"GER\")."; $("charStatus").style.color = "#f85149"; $("chName").focus(); return; }
+    // #nameless-character-cannot-be-saved — a name is required of a NEW character, a country leader, and one that
+    // loaded with a name; not of every character. The base game ships its ministers nameless on purpose (ENG.txt:
+    // "# Communist ministers, intentionally without loc so they are randomized"; 1,282 of its characters open with an
+    // empty Name box), and every Save of one stopped here, so they could not be edited at all. Saved without a
+    // name, the server writes no name and no localisation line for it, and leaves the block's own `name` as it was.
+    if (!body.name && (!loadedToken || body.roleLeader || loadedWithName)) { $("charStatus").textContent = "⛔ Name required — otherwise the character is named after its token (for a country leader that's the country tag, e.g. \"GER\")."; $("charStatus").style.color = "#f85149"; $("chName").focus(); return; }
     $("charStatus").textContent = "Saving…"; $("charStatus").style.color = "#8b949e";
     try {
       const res = await fetch("/api/characters/save", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -580,6 +643,8 @@
       // previousToken: the server removed an already-removed block and left the INTERMEDIATE character behind
       // as a duplicate. editingFile is updated just above for the same reason on a file move.
       loadedToken = body.token;
+      // …and whether it now has a name: one typed here was just written, and an empty box left its name as it was.
+      loadedWithName = !!body.name;
       // …and the ROLES, for exactly the same reason, which this line was missing. #role-checkbox-cannot-turn-off
       //
       // rolesRemovedByForm on the server compares what the form was LOADED with against what came back, and
@@ -1340,6 +1405,9 @@ The JSON object must have this exact structure:
       const charToken = $("chToken").value.trim() || "custom_character";
       formData.append("name", charToken + "_" + activePortraitTargetInput);
       formData.append("type", "character");
+      // The two SMALL slots are the advisor icon, which the game draws at native size: the server sizes them small, not at the
+      // large portrait's 156x210 (#a-small-portrait-written-large).
+      if (activePortraitTargetInput === "pCivSmall" || activePortraitTargetInput === "pArmySmall") formData.append("slot", "small");
       formData.append("modPath", modPath());
 
       const statusEl = $("charStatus");
@@ -1484,6 +1552,14 @@ The JSON object must have this exact structure:
       } catch (_e) { setStatus(""); removeBtn.style.display = "none"; }
     }
     recruitRefresh = autoDetectMembership; // let loadChar/newChar/box-open re-detect membership
+    // The picker was filled once, for the mod the page opened on, and kept listing that mod's countries after a switch.
+    // #a-mod-switch-carries-the-open-item-into-the-next-mod
+    // The picker leaves its list as it was when the catalogue comes back empty (a mod with no countries and no game found,
+    // or no answer), and here that list is the countries of the mod just left: it is emptied instead.
+    recruitRepopulate = () => (window.NovaCountryPicker
+      ? window.NovaCountryPicker.populate(sel, { modPath: modPath(), all: true, keepValue: false })
+        .then((list) => { if (!list || !list.length) sel.innerHTML = ""; return autoDetectMembership(); }).catch(() => {})
+      : autoDetectMembership());
 
     async function setRecruit(active) {
       const tag = sel.value;
@@ -1498,6 +1574,29 @@ The JSON object must have this exact structure:
         });
         const d = await r.json();
         if (!r.ok || d.error) throw new Error(d.error || "Failed");
+        // #remove-tech-copies-the-base-file — set-startup wrote nothing: `noop` is "your mod has no history file for this
+        // country", `unchanged` is "that file has no recruit_character line for this character". "✓ Removed" was false in both.
+        // …and they are two different facts (review 2 of 1.0.8). Remove is on screen only once a check said the country recruits
+        // the character, and for a country the mod has no file for that check is startup-status, which reads the history the mod
+        // inherits: so on `noop` that inherited file still recruits it, and set-startup will not copy it whole to take one line out.
+        if (!active && d.noop) {
+          setStatus(`Nothing was removed — your mod has no history file of its own for ${tag}. ${tag} recruits this character in the history your mod inherits (the base game's or a base mod's), and Nova does not copy that whole file into your mod to take one line out.`, "#d29922");
+          return;
+        }
+        if (!active && d.unchanged) {
+          setStatus(`Nothing was removed — ${tag}'s history in your mod does not recruit this character.`, "#d29922");
+          return;
+        }
+        // ⛔ #an-add-the-inherited-history-has-copies-it — …and an Add answered `unchanged` added nothing either: the history already
+        // recruits the character. `inherited` says that history is the base game's or a base mod's, which set-startup no longer
+        // copies into the mod to say so; "✓ now recruits" was false in both cases.
+        if (active && d.unchanged) {
+          setStatus(d.inherited
+            ? `${tag} already recruits this character in the history your mod inherits (the base game's or a base mod's). Nothing was written.`
+            : `${tag}'s history in your mod already recruits this character. Nothing was written.`, "#2ea043");
+          removeBtn.style.display = "";
+          return;
+        }
         setStatus(active ? `✓ ${tag} now recruits this character at game start.` : `✓ Removed from ${tag}.`, "#2ea043");
         removeBtn.style.display = active ? "" : "none";
       } catch (e) { setStatus("Failed: " + (e.message || e), "#f85149"); }

@@ -126,7 +126,7 @@ let child = null, browser = null;
       const o = document.getElementById("emptyTreeOverlay");
       return o ? o.innerText.replace(/\s+/g, " ").trim() : "";
     });
-    ok(/Empty Focus Tree/.test(overlay), "the blank mod opens on the empty focus tree card", overlay.slice(0, 200));
+    ok(/Your mod has no focus tree of its own yet/.test(overlay), "the blank mod opens on the empty focus tree card", overlay.slice(0, 200));
     const copyBtn = page.locator("#emptyFocusCreateStarterBtn");
     ok((await copyBtn.count()) === 0 || !(await copyBtn.isVisible()), "⭐⭐⭐ no \"Copy Generic Tree\" button: there is no base game's tree to copy", await copyBtn.count());
     ok(/Nova could not find Hearts of Iron IV on this PC/.test(overlay) && /Home page \(Game folder\)/.test(overlay),

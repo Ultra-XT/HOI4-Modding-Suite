@@ -30,12 +30,17 @@ const W = 8, H = 4;
 const layout = [[1, 2, 5, 4], [3, 6, 7, 8]];
 const pidGrid = Array.from({ length: W * H }, (_, i) => layout[Math.floor((i / W) / 2)][Math.floor((i % W) / 2)]);
 const TYPES = { 1: "land", 2: "lake", 3: "land", 4: "sea", 5: "land", 6: "land", 7: "land", 8: "lake" };
-const neighbours = () => {
+const neighbours = (grid = pidGrid, w = W) => {
   const adj = new Map();
   const add = (a, b) => { if (a === b) return; if (!adj.has(a)) adj.set(a, new Set()); if (!adj.has(b)) adj.set(b, new Set()); adj.get(a).add(b); adj.get(b).add(a); };
-  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { const p = pidGrid[y * W + x]; if (x + 1 < W) add(p, pidGrid[y * W + x + 1]); if (y + 1 < H) add(p, pidGrid[(y + 1) * W + x]); }
+  for (let y = 0; y < H; y++) for (let x = 0; x < w; x++) { const p = grid[y * w + x]; if (x + 1 < w) add(p, grid[y * w + x + 1]); if (y + 1 < H) add(p, grid[(y + 1) * w + x]); }
   return adj;
 };
+// ⛔ #a-coast-is-asked-of-the-map — the Erase guard asks the east–west seam too, as the game's neighbour list joins it, and on the grid above
+// land 1 (x 0–1) sits across the seam from sea 4 (x 6–7). The guard is given the same grid with a column of land 3 on its east edge, so
+// that 1's only water is the lake there as well.
+const W2 = W + 1;
+const pidGrid2 = Array.from({ length: W2 * H }, (_, i) => (i % W2 === W ? 3 : pidGrid[Math.floor(i / W2) * W + (i % W2)]));
 
 (async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "nova-lake-shore-"));
@@ -55,7 +60,7 @@ const neighbours = () => {
     console.log("\n-- 2. THE ERASE GUARD: A LAKE SHORE IS INLAND (B1-1), AND A NEW COAST IS ASKED AGAIN (B4-11) --");
     const LIFTS = ["function eraseProvinceLocal(pid)", "function computeSeaAdjacency()", "function queueWrite(url, body, meta)"];
     const pg = () => P.runPage(LIFTS, P.loadGlobals({
-      seaAdjacent: null, pidGrid, imgW: W, imgH: H, provinceType: types(), provinceDef: defs(), provNeighborsCache: neighbours(), buildProvNeighbors: () => {},
+      seaAdjacent: null, pidGrid: pidGrid2, imgW: W2, imgH: H, provinceType: types(), provinceDef: defs(), provNeighborsCache: neighbours(pidGrid2, W2), buildProvNeighbors: () => {},
       model: { states: [{ id: 9, provinces: [1, 3, 5, 6, 7] }], provinceToState: { 1: 9, 3: 9, 5: 9, 6: 9, 7: 9 }, supplyNodes: [], railways: [] }, stateById: new Map(),
       provinceToOwner: {}, pendingWrites: [], erasedThisStroke: new Set(), eraseEmptied: new Set(), eraseSkippedInland: new Set(), eraseHeld: new Map(), eraseSupplyRail: null,
       pushUndo: () => {}, paintDropRefusal: () => "", unmirrorDroppedMove: () => {}, moveProvinceLevels: () => {}, setProvinceRegionLocally: () => {},

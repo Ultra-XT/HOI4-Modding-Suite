@@ -171,6 +171,150 @@ let warnedNetBlocked = false;
 let closePromptInFlight = false;
 let allowWindowClose = false;
 
+// ⛔ #a-window-that-cannot-start-says-why — A WINDOW WHOSE PAGE CANNOT RUN IS SAID, WITH WHAT TO TRY; NOTHING WAITS FOREVER ON IT.
+//
+// 2026-11-25: Kaspersky injected klhkum.dll into a Nova build whose hash it did not know yet, and the sandboxed renderer died as
+// it started (render-process-gone "crashed", exit code 0x80000003). The splash's load then rejects ERR_FAILED (-2) and neither
+// ready-to-show nor did-fail-load ever comes, so createSplashWindow waited forever: no window, no message, no server, a process
+// left running, and a second launch brought up the dead splash as an empty box. Reproduced without antivirus
+// (webContents.forcefullyCrashRenderer() as the page commits, the repo's own Electron 41.2.1): the same signs. A load's rejection
+// also arrives a moment BEFORE render-process-gone, so the main window's death was reported as "another copy of Nova".
+// The same build ran with --no-sandbox (11-25). This launch's windows can be made without the renderer sandbox instead
+// (webPreferences.sandbox false; measured: the page then runs unsandboxed at medium integrity, as under --no-sandbox, and the GPU
+// process keeps its sandbox), in this process: a relaunch of the portable exe would race its launcher, which deletes the folder
+// it unpacked as soon as the app exits (electron-builder 26.8.1's portable.nsi: ExecWait, then RMDir /r). Offered only when the
+// loading window's page died, once, for this launch only, never remembered.
+// test-a-window-that-cannot-start-says-why.js runs this file against stubs and holds it to all of this.
+const SPLASH_WAIT_MS = 15000;        // the splash is a nicety: startup never waits longer than this for it to paint
+const RENDERER_GONE_WAIT_MS = 1500;  // how long a failed load waits for its page's render-process-gone
+const MAIN_SHOW_WAIT_MS = 15000;     // a main window that loaded but never painted is shown anyway after this
+let rendererSandbox = true;          // this launch's windows; false once the modder chose to open Nova without it
+// Started with --no-sandbox already: there is no sandbox left to offer (`=== true`: hasSwitch answers a boolean, a stub may not)
+const STARTED_WITHOUT_SANDBOX = !!(app.commandLine && typeof app.commandLine.hasSwitch === "function" && app.commandLine.hasSwitch("no-sandbox") === true);
+const sandboxIsOn = () => rendererSandbox && !STARTED_WITHOUT_SANDBOX;
+let mainWindowShown = false;         // ready-to-show came, or the window was shown anyway
+let mainWindowLoaded = false;        // its loadURL resolved: from then on a page that dies is asked about, not a failed start
+let lastMainRendererGone = null;
+let reloadPromptInFlight = false;
+function pageIsGone(win) {
+  try {
+    return !!(win && !win.isDestroyed() && win.webContents && typeof win.webContents.isCrashed === "function" && win.webContents.isCrashed());
+  } catch (_) { return false; }
+}
+function rendererGoneSummary(d) {
+  const n = d ? Number(d.exitCode) : NaN;
+  const code = Number.isFinite(n) ? "0x" + (n >>> 0).toString(16).toUpperCase() : "unknown";
+  return `${(d && d.reason) || "unknown"}, exit code ${code}`;
+}
+/** The render-process-gone details of `wc` if its page dies within `ms` (or `already` has them); null when it does not. */
+function waitForRendererGone(wc, ms, already) {
+  return new Promise((resolve) => {
+    if (already) { resolve(already); return; }
+    if (!wc || (typeof wc.isDestroyed === "function" && wc.isDestroyed())) { resolve(null); return; }
+    let timer = null;
+    const on = (_e, d) => { clearTimeout(timer); resolve(d || { reason: "crashed" }); };
+    timer = setTimeout(() => { try { wc.removeListener("render-process-gone", on); } catch (_) { /* gone */ } resolve(null); }, ms);
+    wc.once("render-process-gone", on);
+  });
+}
+/**
+ * Said on stderr (a harness reads it) and in a box attached to no window, since the one it is about is dead. "retry" when the
+ * modder chose to open Nova without the sandbox, which is offered only for the loading window of a launch still using it;
+ * otherwise Nova ends here (exit code 1) and this answers "closed".
+ */
+async function explainWindowCannotStart(details, which) {
+  const canRetry = which === "loading" && sandboxIsOn();
+  const summary = rendererGoneSummary(details);
+  const plain = sandboxIsOn() ? "" : " (without the sandbox)";
+  try { console.error(`Nova could not start: its ${which} window stopped as it opened (${summary})${plain}.`); } catch (_) { /* no stderr */ }
+  const tech = `Technical detail — please include this in a bug report:\n  The ${which} window's page ended: ${summary}${plain}.`;
+  // One line per paragraph or point: the box wraps them itself.
+  let detail;
+  if (canRetry) {
+    detail = [
+      "This is usually security software (an antivirus) stopping a program it does not know yet. Every new version of Nova is new to it, and some take a few hours to learn it.",
+      "",
+      "What to try:",
+      "  - \"Open Nova without the sandbox\" opens it now, this time only, without Chromium's sandbox: an extra wall around Nova's window. Nova works the same. The wall matters less here than in a web browser: Nova's window shows only Nova's own pages, with the pictures and text of the game and of the mods you open, and does not browse the web. It is there in case a file in a mod were ever made to attack the window.",
+      "  - Or close this, and start Nova again in an hour or two.",
+      "  - If it keeps happening, tell your antivirus that Nova is safe, or report Nova to it as a false alarm.",
+      "",
+      tech,
+    ];
+  } else {
+    let first = "Something on this PC stopped Nova's window from running.";
+    if (STARTED_WITHOUT_SANDBOX) first = "Nova was started without the sandbox, and its window stopped all the same, so something on this PC stops Nova's window from running at all.";
+    else if (!rendererSandbox) first = "It happened without the sandbox too, so something on this PC stops Nova's window from running at all.";
+    detail = [
+      first,
+      "",
+      "What to try, in order:",
+      "  1. Close this and start Nova again.",
+      "  2. Look in your antivirus for anything it blocked or quarantined about Nova, and allow it.",
+      "  3. Restart the PC; if it still happens, download Nova again and replace the copy you have.",
+      "",
+      tech,
+    ];
+  }
+  const buttons = canRetry ? ["Open Nova without the sandbox", "Close Nova"] : ["Close Nova"];
+  let choice = null;
+  try {
+    choice = await dialog.showMessageBox({
+      type: "error",
+      title: "Nova could not open its window",
+      message: "Nova's window stopped as soon as it opened, before it could show anything.",
+      detail: detail.join("\n"),
+      buttons,
+      defaultId: 0,                   // Enter: the first button
+      cancelId: buttons.length - 1,   // Esc and the box's own X: Close Nova
+      noLink: true,
+    });
+  } catch (_) { /* no box could be shown: stderr has said it */ }
+  if (canRetry && choice && choice.response === 0) return "retry";
+  app.exit(1);
+  return "closed";
+}
+/** The main window's page died. While Nova is starting, its failed load says so (whenReady's catch); once loaded, ask. */
+function onMainWindowRendererGone(details) {
+  lastMainRendererGone = details || { reason: "crashed" };
+  try { console.error(`Nova: the main window's page stopped (${rendererGoneSummary(details)}).`); } catch (_) { /* no stderr */ }
+  // ⚠️ nothing more from inside this event: a reload in its dispatch took the whole browser process down (measured, 0x80000003,
+  // when the answer came at once), so the question is asked from the event loop
+  setTimeout(() => askAboutStoppedMainWindow(details), 0);
+}
+function askAboutStoppedMainWindow(details) {
+  if (!mainWindowLoaded || isQuitting || allowWindowClose || reloadPromptInFlight) return;
+  if ((details && details.reason === "clean-exit") || !mainWindow || mainWindow.isDestroyed()) return;
+  const win = mainWindow;
+  try {
+    // loaded but never painted: nothing but the splash is on screen, so bring the (blank) window up to ask over it
+    if (!mainWindowShown) { win.show(); mainWindowShown = true; closeSplashWindow(); }
+    reloadPromptInFlight = true;
+    dialog.showMessageBox(win, {
+      type: "error",
+      title: "Nova's window stopped",
+      message: "Nova's window stopped working, so it is blank now.",
+      // "may be": the Map Editor keeps its Save queue and a painted shape in localStorage (public/map.js, saveMapBackup), and its next
+      // open offers them back if it is on the same mod (load() reads the backup and clears it; checkMapBackup refuses another mod's).
+      // It keeps nothing of the Army tool's divisions and templates (armyHasUnsaved: in the page alone, saved by Save army) nor typing
+      // the state panel has not staged yet. The Focus Tree's Autosave writes a recovery snapshot that opening the tree offers back
+      // (/api/load's snapshotAvailable). A reload opens the same page again, so on those two what they kept comes straight back.
+      detail: `What you saved is safe on disk. Changes you had not saved yet may be lost. The Map Editor keeps the map edits in its Save queue, though not the Army tool's divisions and templates, and offers them back the next time it opens, if that is on the same mod. The Focus Tree offers back what Autosave last kept when that tree opens again, if Autosave is on.\n\nTechnical detail: ${rendererGoneSummary(details)}.`,
+      buttons: ["Reload the window", "Close Nova"],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+    }).then((choice) => {
+      if (mainWindow !== win || win.isDestroyed()) return;
+      // Close Nova: File → Exit's way (before-quit still asks about a world being generated), not window-all-closed's, which
+      // waits for the server to close, and a dead page can leave connections that never let it (measured at load)
+      if (choice && choice.response === 1) { app.quit(); return; }
+      lastMainRendererGone = null;
+      win.webContents.reload();
+    }).catch(() => { /* the question could not be asked: the window stays as it is */ }).finally(() => { reloadPromptInFlight = false; });
+  } catch (_) { reloadPromptInFlight = false; }
+}
+
 // 🌍 #closing-nova-mid-world-asks-first — A WORLD BEING GENERATED IS A CHILD PROCESS WRITING INTO THE MOD (server.js, world-run.js).
 // Closing Nova stops it part-way and leaves the map half-built, so Nova asks first — from EVERY way out: the window's X, and
 // File → Exit, whose role "quit" goes app.quit() → before-quit → close with isQuitting already set, past the window's own
@@ -280,6 +424,16 @@ function resolveAppIconPath() {
 
 function createSplashWindow() {
   return new Promise((resolve) => {
+    // #a-window-that-cannot-start-says-why — settled ONCE, by whichever comes first: shown, failed to load, its page gone, or
+    // SPLASH_WAIT_MS gone by. A splash that is only slow still shows when it can, and the main window closes it.
+    let settled = false;
+    let timer = null;
+    const settle = (outcome) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(outcome);
+    };
     const iconPath = resolveAppIconPath();
     splashWindow = new BrowserWindow({
       width: 500,
@@ -294,8 +448,14 @@ function createSplashWindow() {
         preload: path.join(__dirname, "splash-preload.js"),
         nodeIntegration: false,
         contextIsolation: true,
-        sandbox: true,
+        sandbox: rendererSandbox,   // #a-window-that-cannot-start-says-why: false only once the modder chose it
       },
+    });
+
+    // Before the load: a page killed as it starts rejects the load and sends neither ready-to-show nor did-fail-load.
+    splashWindow.webContents.on("render-process-gone", (_e, details) => {
+      try { console.error(`Nova: the loading window's page stopped (${rendererGoneSummary(details)}).`); } catch (_) { /* no stderr */ }
+      settle({ rendererGone: details || { reason: "crashed" } });
     });
 
     splashWindow.loadFile(path.join(__dirname, "public", "splash.html")).catch(() => {});
@@ -304,13 +464,16 @@ function createSplashWindow() {
       if (splashWindow) {
         splashWindow.show();
       }
-      resolve();
+      settle({ shown: true });
     });
 
     // Fallback to avoid hanging startup if splash html fails to load
     splashWindow.webContents.once("did-fail-load", () => {
-      resolve();
+      settle({ failedToLoad: true });
     });
+
+    timer = setTimeout(() => settle({ timedOut: true }), SPLASH_WAIT_MS);
+    if (timer && typeof timer.unref === "function") timer.unref();
   });
 }
 
@@ -543,7 +706,7 @@ async function createMainWindow() {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: true,
+      sandbox: rendererSandbox,   // #a-window-that-cannot-start-says-why: false only once the modder chose it
       devTools: allowDevTools,
       backgroundThrottling: false,
     },
@@ -628,8 +791,10 @@ async function createMainWindow() {
       }
     });
   }
+  // #a-window-that-cannot-start-says-why — its page can die too: while it loads, the failed load below says so; once loaded, a question
+  mainWindow.webContents.on("render-process-gone", (_e, details) => onMainWindowRendererGone(details));
   mainWindow.once("ready-to-show", () => {
-    if (mainWindow) mainWindow.show();
+    if (mainWindow) { mainWindow.show(); mainWindowShown = true; }
     closeSplashWindow(); // main window is up — dismiss the splash if it's still showing
   });
 
@@ -637,7 +802,28 @@ async function createMainWindow() {
   // splash shows a real progress bar — then load the UI, so the first visit to any tab is instant.
   await runWarmupWithProgress();
 
-  await mainWindow.loadURL(appUrl + "/home.html");
+  // #a-window-that-cannot-start-says-why — a page that dies as it loads rejects this ERR_FAILED (-2) a moment BEFORE its
+  // render-process-gone arrives (measured, Electron 41.2.1): wait for that word, so whenReady's catch says the right thing.
+  // A death heard BEFORE this load (a page that died during the warm) is not this load's: forget it.
+  lastMainRendererGone = null;
+  try {
+    await mainWindow.loadURL(appUrl + "/home.html");
+  } catch (err) {
+    const wc = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : null;
+    const gone = await waitForRendererGone(wc, RENDERER_GONE_WAIT_MS, lastMainRendererGone);
+    if (gone && err && typeof err === "object") err.rendererGone = gone;
+    throw err;
+  }
+  mainWindowLoaded = true;   // from here on a page that dies is asked about (onMainWindowRendererGone), not a failed start
+  // …and a page that loaded but never painted would leave only the splash on screen: show the window anyway after a while
+  const showAnyway = setTimeout(() => {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindowShown && !pageIsGone(mainWindow)) {
+      mainWindow.show();
+      mainWindowShown = true;
+      closeSplashWindow();
+    }
+  }, MAIN_SHOW_WAIT_MS);
+  if (showAnyway && typeof showAnyway.unref === "function") showAnyway.unref();
 
   // Persist the renderer's last-used mod for the next launch's startup warm.
   captureActiveModForNextLaunch();
@@ -652,6 +838,8 @@ async function createMainWindow() {
       if (mayClose && mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
       return;
     }
+    // #a-window-that-cannot-start-says-why — a dead page never answers executeJavaScript (measured): nothing can be asked or saved
+    if (mainWindow.webContents && typeof mainWindow.webContents.isCrashed === "function" && mainWindow.webContents.isCrashed()) return;
     if (isQuitting || allowWindowClose || closePromptInFlight) return;
     event.preventDefault();
     closePromptInFlight = true;
@@ -702,6 +890,9 @@ async function createMainWindow() {
 
   mainWindow.on("closed", () => {
     mainWindow = null;
+    mainWindowShown = false;
+    mainWindowLoaded = false;
+    lastMainRendererGone = null;
     allowWindowClose = false;
     closePromptInFlight = false;
   });
@@ -728,7 +919,9 @@ if (!novaGotSingleInstanceLock) {
   app.quit();
 }
 app.on("second-instance", () => {
-  const w = BrowserWindow.getAllWindows().find((x) => !x.isDestroyed());
+  // #a-window-that-cannot-start-says-why — never a hidden one whose page is gone: the splash of a launch that is showing its box
+  // came up as an empty, frameless box with no close button (measured). A dead window on screen is still brought forward.
+  const w = BrowserWindow.getAllWindows().find((x) => !x.isDestroyed() && !(pageIsGone(x) && !x.isVisible()));
   if (w) { try { if (w.isMinimized()) w.restore(); w.show(); w.focus(); } catch (_) {} }
 });
 
@@ -779,12 +972,31 @@ app.whenReady().then(async () => {
   const asked = serverPortAsked(process.env);
   if (asked && asked.refused) { refuseLaunch(asked.refused); return; }
   try {
-    await createSplashWindow();
+    let splash = await createSplashWindow();
+    // #a-window-that-cannot-start-says-why — a splash whose page died: say so, and on the modder's word make this launch's
+    // windows without the renderer sandbox. The new splash comes BEFORE the dead one goes: with no window, window-all-closed quits.
+    if (splash && splash.rendererGone) {
+      if (await explainWindowCannotStart(splash.rendererGone, "loading") !== "retry") return;
+      rendererSandbox = false;
+      const dead = splashWindow;
+      splash = await createSplashWindow();
+      try { if (dead && !dead.isDestroyed()) dead.destroy(); } catch (_) { /* gone already */ }
+      if (splash && splash.rendererGone) { await explainWindowCannotStart(splash.rendererGone, "loading"); return; }
+    }
     await createMainWindow();
   } catch (err) {
     // …and one whose port cannot be had stops here, said where whatever set it reads: no box, nobody is there to close one
     if (err && err.novaPortRefused) { refuseLaunch(err.message); return; }
     closeSplashWindow();
+    // #a-window-that-cannot-start-says-why — a main window whose page died as it loaded is said as that, not as another copy of
+    // Nova. The box comes FIRST, and nothing waits for the server to close: server.close() waits for every connection to end, and
+    // a page that died at load leaves the network service's preconnected sockets open, so it never called back (measured,
+    // Electron 41.2.1: two sockets that never sent a request). app.exit ends them with the process.
+    if (err && err.rendererGone) {
+      shutdownServer();
+      await explainWindowCannotStart(err.rendererGone, "main");
+      return;
+    }
     dialog.showErrorBox("Nova could not start", describeStartupFailure(err));
     await shutdownServer();
     app.quit();

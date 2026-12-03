@@ -34,7 +34,8 @@ const multer = require("multer");
 const { Jimp } = require("jimp");
 // canBeLocalizationKey is the one write-side test of a localisation key (#loc-key-must-be-ascii): mod-index.js owns
 // it because Mod Health's RULE 3 asks it of the key it reports, and this file's writers ask the same question.
-const { buildModIndex, scanTechnologies: scanModTechnologies, scanLocalization: scanModLocalization, isHoi4GameFolder, canBeLocalizationKey } = require("./mod-index.js");
+const { buildModIndex, scanTechnologies: scanModTechnologies, scanLocalization: scanModLocalization, isHoi4GameFolder, canBeLocalizationKey, locValueCloseQuote,
+  locFileNotLoadedByName, scanMisnamedLocFiles, locFileNotLoadedAdvice, locFileNotLoadedBomMessage, ownEventIdOfBlock } = require("./mod-index.js");
 const mapData = require("./map-data.js");
 
 // #map-writers-had-no-owner — the backup-then-atomic write path, the backup directory and the line-ending
@@ -493,6 +494,20 @@ function networkGameFolderReason(dir, letters) {
   const share = d && letters && typeof letters.get === "function" ? letters.get(d[1].toUpperCase()) : "";
   return share ? `${d[1].toUpperCase()}: is a network drive (${share})` : "";
 }
+/** ⛔ #a-network-game-folder-freezes-nova — why the Game folder choice SAVED in an earlier session is not used, or "" when it is.
+ *  The setting refuses a network folder, but a saved choice was read back as it was saved: a drive letter `net use` has mapped
+ *  to a share since, or a game-folder.json edited by hand to name \\server\share. And the folder in use is asked on every /api
+ *  request (resolveHoi4GameRoot), so each one waited on the share (1.0.8 triage, c2). Told by the address, as the setting tells
+ *  it; `net use` is asked only of a drive letter. `networkDrives` is networkDriveLetters, handed in by a test. */
+function savedGameFolderChoiceProblem(choice, networkDrives = networkDriveLetters) {
+  if (!choice) return "";
+  const drive = /^([A-Za-z]):/.exec(choice);
+  const letters = drive ? networkDrives() : null;
+  if (!networkGameFolderReason(choice, letters)) return "";
+  const what = drive ? `is on ${drive[1].toUpperCase()}:, a network drive (${letters.get(drive[1].toUpperCase())})` : "is a network folder";
+  return `The folder you chose, ${choice}, ${what}, so Nova does not use it: a network folder that stops answering freezes Nova `
+    + `for half a minute at a time. Choose the game's folder on one of this PC's own drives.`;
+}
 /** The local volumes' drive letters (mountvol lists no network drive, which a stat could hang on); C: to F: when it cannot say. */
 function listLocalDrives() {
   if (process.platform !== "win32") return [];
@@ -507,6 +522,7 @@ function listLocalDrives() {
 // ── The Game folder setting (#nova-does-not-find-the-game): the modder's choice, kept in Nova's app data beside active-mod.json.
 const GAME_FOLDER_CHOICE_FILE = path.join(NOVA_APP_DATA_DIR, "game-folder.json");
 let GAME_FOLDER_CHOICE = "";          // the folder the modder chose, as saved ("" = none: detection decides)
+let GAME_FOLDER_CHOICE_SET_ASIDE = null;   // a saved choice not used, and why: { path, why } (savedGameFolderChoiceProblem)
 let GAME_FOLDER_DETECTION = null;     // the last detection's { found, candidates, at }
 // What detection found besides the choice and HOI4_ROOT: a folder, null (nothing), or undefined when one of those two answered
 // first and the rest was never asked — resolveHoi4GameRoot asks it then, once, if that one stops holding the game.
@@ -514,6 +530,9 @@ let _systemGameFolder;
 let _systemGameFolderDetection = null;
 // What resolveHoi4GameRoot answered last (null before its first answer): see noteGameRootServed.
 let _gameRootServed = null;
+// ⛔ #a-game-copy-not-in-use-is-still-the-game — every game folder resolveHoi4GameRoot has answered in this process. Each is still
+// the game's after another copy is chosen, and the write guards keep refusing it (gameFoldersToProtect).
+const _gameRootsServed = new Set();
 
 /** True when `dir` holds the game's program: hoi4.exe, or the Linux or Mac one (mod-index.js isHoi4GameFolder). */
 function hasGameExe(dir) {
@@ -592,6 +611,7 @@ function noteGameRootServed(root) {
   const before = _gameRootServed;
   _gameRootServed = root;
   GAME_ROOT = root === NO_GAME_FOLDER ? "" : root;
+  if (GAME_ROOT) _gameRootsServed.add(GAME_ROOT);
   // The Workshop follows the library that holds the game, as it always has. ⛔ A game in use OUTSIDE every Steam library — a copy
   // kept at an older version, chosen on Home — has no Workshop beside it, and the old default (C:\Program Files (x86)\Steam\…) is
   // not where Steam keeps it on most machines: the real Workshop then dropped out of workshopContentRoots(), and the world
@@ -621,6 +641,11 @@ function loadDotEnv() {
 
 function initDynamicRoots() {
   GAME_FOLDER_CHOICE = readGameFolderChoice();
+  // ⛔ #a-network-game-folder-freezes-nova — a saved choice that is a network folder now is set aside before anything is asked of
+  // it: Home says why, game-folder.json is left as it is, and detection finds the game as if nothing were chosen
+  const why = savedGameFolderChoiceProblem(GAME_FOLDER_CHOICE);
+  GAME_FOLDER_CHOICE_SET_ASIDE = why ? { path: GAME_FOLDER_CHOICE, why } : null;
+  if (why) GAME_FOLDER_CHOICE = "";
   applyGameFolderDetection(detectGameFolderOnThisMachine());
 }
 
@@ -667,6 +692,55 @@ function systemGameFolder() {
     _systemGameFolder = _systemGameFolderDetection.found ? _systemGameFolderDetection.found.path : null;
   }
   return _systemGameFolder;
+}
+/**
+ * ⛔ #a-game-copy-not-in-use-is-still-the-game — EVERY FOLDER NOVA KNOWS HOLDS THE GAME, NOT ONLY THE COPY IN USE.
+ * The write guards (checkActiveRootNotGameRoot, assertPathNotInGameRoot) compared their target with resolveHoi4GameRoot() alone.
+ * Once the modder chose another copy on Home, the Steam install detection had found was an ordinary folder to them: a spirit
+ * sent from a page whose mod list still held the old "Vanilla" entry (the Steam game's path) was written as
+ * `add_ideas = { probe_spirit }` into that game's own history/countries/GER - Germany.txt, and answered ok (1.0.8 triage, LOW 7,
+ * measured on fixtures). Every mod, and vanilla play, loads that file. So the guards protect, besides the copy in use
+ * (NO_GAME_FOLDER when there is none, as before): what detection finds besides the choice and HOI4_ROOT (Steam's own record),
+ * HOI4_ROOT while it holds the game, and every game folder this process has served (noteGameRootServed).
+ * test-a-game-copy-not-in-use-is-still-the-game.js.
+ */
+function gameFoldersToProtect() {
+  const out = [];
+  const add = (p) => { if (p && !out.some((q) => sameFolder(q, p))) out.push(path.resolve(String(p))); };
+  add(resolveHoi4GameRoot());
+  try { add(systemGameFolder()); } catch (_) { /* detection could not say: the others still stand */ }
+  const env = process.env.HOI4_ROOT && String(process.env.HOI4_ROOT).trim();
+  if (env && hasGameExe(path.resolve(env))) add(env);
+  for (const served of _gameRootsServed) add(served);
+  return out;
+}
+/** ⛔ #a-game-copy-not-in-use-is-still-the-game — is `dir` itself a game folder: one Nova knows holds the game
+ *  (gameFoldersToProtect), or any folder that holds the game's program and is not a mod? The program is the marker, never a word
+ *  in the path (test-a-mod-inside-the-game-folder-is-still-a-mod.js), so a copy this process was never told of (a Vanilla entry
+ *  a page remembered from an earlier session) is refused too; a mod that holds a copy of the program has its descriptor.mod. */
+function isAnyGameFolder(dir) {
+  if (!dir || !String(dir).trim()) return false;
+  const d = path.resolve(String(dir));
+  if (gameFoldersToProtect().some((g) => sameFolder(g, d))) return true;
+  return hasGameExe(d) && !fs.existsSync(path.join(d, "descriptor.mod"));
+}
+/** ⛔ #a-game-copy-not-in-use-is-still-the-game — the game folder a path lies in when no list names it. Walking up from `absPath`,
+ *  the first folder that is a mod (it has its descriptor.mod) or the game's (it holds the program and no descriptor.mod, the marker
+ *  isAnyGameFolder reads) decides: that folder when it is the game's, else "". assertPathNotInGameRoot asked gameFoldersToProtect()
+ *  alone, so a route that writes the path it was handed wrote into a copy this process was never told of: the focus editor's
+ *  POST /api/save rewrote such a copy's common/national_focus/germany.txt and answered ok (review of 3fe2b63d, on fixtures). A mod
+ *  kept inside such a copy stops the walk at its own descriptor.mod, as in 1.0.7. Nothing is remembered; a failure answers "". */
+function gameFolderAroundPath(absPath) {
+  try {
+    let cur = path.resolve(String(absPath));
+    for (;;) {
+      if (fs.existsSync(path.join(cur, "descriptor.mod"))) return "";
+      if (hasGameExe(cur)) return cur;
+      const up = path.dirname(cur);
+      if (up.length >= cur.length) return "";   // the top of the drive: a backward walk must make progress
+      cur = up;
+    }
+  } catch (_) { return ""; }
 }
 /** ⛔ #nova-does-not-find-the-game — what to do when a base-game file to copy is not there, which depends on whether Nova found the
  *  game: "Set your HOI4 game path" named a setting no modder could find (review P-P4). The way to set it is Home → Game folder. */
@@ -804,7 +878,7 @@ function pathHasParentPathSegment(p) {
 
   // #dependency-name-typo-is-silent — A DECLARED DEPENDENCY THAT MATCHES NOTHING SAID NOTHING.
   //
-  // Dependency names are matched EXACTLY (case-insensitively) against the installed mods' descriptor names.
+  // Dependency names are matched EXACTLY, capitals included, against the installed mods' descriptor names.
   // One character out and the mod resolves to nothing, silently — and then every reference into that mod
   // looks broken, because Nova cannot see its content.
   //
@@ -817,36 +891,28 @@ function pathHasParentPathSegment(p) {
   //
   // A rule that only goes quiet is indistinguishable from a dead one, so say it: name the dependency that
   // did not resolve, and — when exactly one installed mod is a near miss — say which one they probably meant.
-  function reportUnresolvedDependencies(modRoot) {
+  // `declaredNames`: the names a mod not written yet will declare (the new-storyline wizard's), in place of its descriptor.mod's.
+  function reportUnresolvedDependencies(modRoot, declaredNames) {
     const out = [];
     if (!modRoot) return out;
-    let declared = [];
-    try {
-      const content = fs.readFileSync(path.join(modRoot, "descriptor.mod"), "utf8");
-      const block = /dependencies\s*=\s*\{([^}]*)\}/.exec(content);
-      if (block) for (const m of block[1].matchAll(/"([^"]+)"/g)) declared.push(m[1].trim());
-    } catch (_) { return out; }
+    // ⛔ #a-dependency-in-other-capitals-was-called-resolved — THE NAMES AS THE PAGES READ THEM, RESOLVED AS THE PAGES RESOLVE THEM.
+    // This asked resolveModDependencyRoots above, which compares names without case and reads only the launcher's .mod files,
+    // while the index, every page and the copy-a-research-GUI paths match a name exactly, over every mod folder
+    // (resolveDependencyRootsByNames). So an add-on that wrote "millennium dawn: a modern day mod" was called resolved here and
+    // read nothing of Millennium Dawn anywhere else: Mod Health listed its references into it as broken, with no row saying why.
+    // The other way round, a Workshop mod with no .mod file in the mods folder is read by every page and was called missing here.
+    // A name counts as resolved only where that resolver finds it, as the base-map check does.
+    const declared = Array.isArray(declaredNames) ? declaredNames : declaredDependencyNames(modRoot);
     if (!declared.length) return out;
 
-    // What DID resolve — asked of the resolver itself, so this can never disagree with it.
-    const resolvedNames = new Set();
-    let resolved = [];
-    try { resolved = resolveModDependencyRoots(modRoot) || []; } catch (_) { resolved = []; }
-    for (const root of resolved) {
-      try {
-        const m = /name\s*=\s*"([^"]+)"/.exec(fs.readFileSync(path.join(root, "descriptor.mod"), "utf8"));
-        if (m) resolvedNames.add(m[1].trim().toLowerCase());
-      } catch (_) { /* a dependency without a readable descriptor is still resolved */ }
-    }
-
-    // Every installed mod's name, for the "did you mean" only.
+    // Every name a dependency can resolve to, for the "did you mean" only: the descriptor names of the folders that resolver reads.
     const installed = [];
     try {
-      for (const f of fs.readdirSync(MODS_ROOT).filter((x) => x.endsWith(".mod"))) {
+      for (const dir of listModFolderCandidates()) {
         try {
-          const m = /name\s*=\s*"([^"]+)"/.exec(fs.readFileSync(path.join(MODS_ROOT, f), "utf8"));
-          if (m) installed.push(m[1].trim());
-        } catch (_) {}
+          const m = /\bname\s*=\s*"(.*?)"/.exec(fs.readFileSync(path.join(dir, "descriptor.mod"), "utf8"));
+          if (m && m[1].trim() && !installed.includes(m[1])) installed.push(m[1]);
+        } catch (_) { /* a folder with no readable descriptor has no name to suggest */ }
       }
     } catch (_) {}
 
@@ -868,15 +934,19 @@ function pathHasParentPathSegment(p) {
     };
 
     for (const name of declared) {
-      if (resolvedNames.has(name.toLowerCase())) continue;
+      if (resolveDependencyRootsByNames([name]).length) continue;
       const n = norm(name);
       const near = installed.filter((cand) => {
+        if (cand === name) return false;
         const c = norm(cand);
         if (!c || !n) return false;
+        // #a-dependency-in-other-capitals-was-called-resolved — a name that differs only in its capitals or punctuation is the
+        // nearest miss of all: it normalises to the same letters (distance 0), which `d > 0` turned away.
         const d = editDistance(n, c);
-        return d > 0 && d <= Math.max(2, Math.round(Math.max(n.length, c.length) * 0.15));
+        return d <= Math.max(2, Math.round(Math.max(n.length, c.length) * 0.15));
       });
-      out.push({ name, suggestion: near.length === 1 ? near[0] : "" });
+      const suggestion = near.length === 1 ? near[0] : "";
+      out.push({ name, suggestion, sameLetters: !!suggestion && norm(suggestion) === n });
     }
     return out;
   }
@@ -887,8 +957,15 @@ function pathHasParentPathSegment(p) {
   // things that do not exist. #replace-path. Callers are migrated ONE AT A TIME with a test each: dropping
   // vanilla too eagerly empties the picker for every mod that does NOT replace_path, which is the common case.
   function getActiveRoots(modRoot, subpath = null) {
+    return activeRootsLoader(modRoot)(subpath);
+  }
+  // getActiveRoots with the layers resolved ONCE, for a caller that asks about many folders of one mod — the allow_branch
+  // index walks every folder of common/, events/ and history/, and resolving the dependencies again for each of ~300 folders
+  // read every installed mod's descriptor ~300 times (#a-shared-tree-the-game-hides). getActiveRoots IS this, called once.
+  function activeRootsLoader(modRoot) {
     const gameRoot = resolveHoi4GameRoot();
     const roots = [gameRoot];
+    let deps = [];
     if (modRoot) {
       // Use the robust workshop-aware resolver, which enumerates the workshop dirs directly.
       //
@@ -905,12 +982,14 @@ function pathHasParentPathSegment(p) {
       // The regex is anchored now, so the module-level resolver returns the real root. This caller stays
       // as it is: it is tested, it is correct, and consolidating three resolvers across their call sites
       // is a change that wants its own pass rather than riding along with a one-line regex fix.
-      const deps = resolveDependencyRootsForAssets(modRoot);
+      deps = resolveDependencyRootsForAssets(modRoot);
       for (const d of deps) {
         if (!roots.includes(d)) roots.push(d);
       }
       if (!roots.includes(modRoot)) roots.push(modRoot);
-      if (subpath) {
+    }
+    return (subpath = null) => {
+      if (modRoot && subpath) {
         try {
           // WHOSE declaration it is decides how much it hides, and only one of the two cases is decidable.
           //
@@ -930,8 +1009,8 @@ function pathHasParentPathSegment(p) {
           if (chainReplacesPath(modRoot, deps, subpath)) return roots.filter((r) => r !== gameRoot);
         } catch (_) {}
       }
-    }
-    return roots;
+      return roots.slice();
+    };
   }
 
   // A mod's descriptor.mod `replace_path` entries — directories the mod REPLACES, so vanilla's (and earlier
@@ -1750,24 +1829,279 @@ function declaredDependencyNames(activeRoot) {
 // The damage only becomes visible later, when they install the base mod and their research screen is broken
 // with nothing to point at.
 //
-// Returns the roots to copy from, plus enough to refuse: `missingBaseMods` is non-empty only when the mod
-// DECLARES dependencies and NONE of them resolved.
-function baseGuiSourceRoots(modRoot, gameRoot) {
-  const declared = declaredDependencyNames(modRoot);
+// Returns the roots to copy from, plus enough to refuse: `missingBaseMods` is non-empty when the mod
+// DECLARES dependencies and NONE of them resolved, or when a mod of its chain declares some and none of them is installed.
+// `missingUnder`, name by name: the mod of the chain that declares it, or "" when this mod does, so the refusal says why.
+//
+// ⛔ #an-addon-of-an-addon-reads-the-mod-under-it — the roots are the CHAIN (dependencyChainRoots), not only the names the
+// descriptor lists: an add-on that names only "Hellenic Ascendancy" still runs on Millennium Dawn in game.
+// `declaredNames`: as dependencyChainRoots takes them, for a mod not written yet.
+function baseGuiSourceRoots(modRoot, gameRoot, declaredNames) {
+  const chain = dependencyChainRoots(modRoot, declaredNames);
+  const declared = chain.declared;
   const resolved = resolveDependencyRootsByNames(declared) || [];
+  const noneResolved = (declared.length && resolved.length === 0) ? declared : [];
+  // A mod of the chain without the mod it depends on is the same case one layer down: what the game shows under this mod is
+  // not something Nova can see, so it copies nothing rather than the base game's screen.
+  const deep = noneResolved.length ? [] : chain.deepMissing;
   return {
-    roots: [...resolved, gameRoot].filter(Boolean),
-    missingBaseMods: (declared.length && resolved.length === 0) ? declared : [],
+    roots: [...chain.roots, gameRoot].filter(Boolean),
+    missingBaseMods: noneResolved.length ? noneResolved : deep.map((d) => d.name),
+    missingUnder: noneResolved.length ? noneResolved.map(() => "") : deep.map((d) => d.under),
   };
 }
 
-/** The refusal every materialising site shares, so the wording cannot drift between them. */
-function baseModMissingError(missing, what) {
+// ⛔ #an-addon-of-an-addon-reads-the-mod-under-it — THE MODS BELOW THIS ONE THAT THE GAME LOADS, NOT ONLY THE ONES IT NAMES.
+// HOI4 loads every mod of the playset and uses `dependencies` only to order them, so an add-on that names only "Hellenic
+// Ascendancy" still runs on Millennium Dawn, which Hellenic Ascendancy names. Every resolver here reads only the names the
+// descriptor itself lists, so an add-on over an add-on that ships no research GUI was handed the base game's
+// countrytechtreeview.gui (measured by the review: 149,987 bytes, vanilla's file plus Nova's block), written into the mod, where
+// the game would have shown Millennium Dawn's screen: the harm #addon-copies-vanillas-gui exists to prevent.
+//
+// Walked here: the declared names, every one that resolves, as the add-on's own list was always read; then, from each mod
+// reached, the ONE installed mod it is built on; each folder once (a cycle, or a mod two others depend on, is walked once).
+// Below the add-on, a mod's list is read by the add-on's own rule, and one more:
+//   · a name beside one that resolves is an alternative, not a missing mod. Millennium Dawn's submods name it under its old name
+//     too ("Millennium Dawn: Modern Day Mod", which no installed mod answers to; md_realism_overhaul, installed here, does), and
+//     counting that name as missing refused every research copy for an add-on over one;
+//   · a mod that names SEVERAL installed mods is not followed: a modpack names total conversions so that it loads after whichever
+//     one the playset holds (Nikos Modpack, installed here, names 101, six of them installed), and which one that is, Nova cannot
+//     see. Followed, the first one's research screen was copied into an add-on over it. The walk stops there, as every reader
+//     stops at the names a descriptor lists.
+// `roots` is highest priority first, as the first-wins copy paths read it: a mod before the mod it is built on, and the
+// first-declared of two before the second — the reverse of a post-order walk over the names in reverse order. `deepMissing`:
+// for a mod of the chain none of whose names answers to an installed mod, each of those names, with the mod that declares it
+// (`under`). `links`: each mod of the chain that is built on one, and that one's name, highest priority first.
+// Only the copy-a-research-GUI paths read the chain (baseGuiSourceRoots); every other reader reads the declared names alone, and
+// Mod Health says which mods to add to descriptor.mod so they read the rest (reportUnlistedDependencies).
+// `names`, when given, stands in for the descriptor's list: the names a mod about to be created will list
+// (#a-new-addon-lists-the-mods-its-base-is-built-on), whose descriptor is not written yet.
+function dependencyChainRoots(modRoot, names) {
+  const declared = Array.isArray(names) ? names.map((n) => String(n || "").trim()).filter(Boolean) : declaredDependencyNames(modRoot);
+  const keyOf = (root) => path.resolve(String(root)).toLowerCase();
+  const self = modRoot ? keyOf(modRoot) : "";
+  const nameOf = (root) => { try { return (/\bname\s*=\s*"(.*?)"/.exec(fs.readFileSync(path.join(root, "descriptor.mod"), "utf8")) || [])[1] || path.basename(root); } catch (_) { return path.basename(root); } };
+  const post = [];
+  const deepMissing = [];
+  const baseOf = new Map();          // a mod of the chain (folder key) -> { name, via }: the one installed mod it is built on
+  const seenRoots = new Set([self]);
+  const visit = (root) => {
+    const key = keyOf(root);
+    if (seenRoots.has(key)) return;   // this mod itself, or a folder reached under another name
+    seenRoots.add(key);
+    const bases = new Map();
+    const unresolved = [];
+    for (const n of declaredDependencyNames(root)) {
+      const at = resolveDependencyRootsByNames([n])[0];
+      if (!at) { unresolved.push(n); continue; }
+      const k = keyOf(at);
+      // This mod, named back by a mod under it, or that mod itself: neither is a mod under it.
+      if (k !== self && k !== key && !bases.has(k)) bases.set(k, { name: n, root: at });
+    }
+    if (bases.size === 1) {
+      const base = [...bases.values()][0];
+      baseOf.set(key, { name: base.name, via: nameOf(root) });
+      visit(base.root);
+    } else if (bases.size === 0) {
+      for (const n of unresolved) deepMissing.push({ name: n, under: nameOf(root) });
+    }
+    post.push(root);
+  };
+  const seenNames = new Set();
+  for (let i = declared.length - 1; i >= 0; i--) {
+    if (seenNames.has(declared[i])) continue;
+    seenNames.add(declared[i]);
+    const at = resolveDependencyRootsByNames([declared[i]])[0];
+    if (at) visit(at);
+  }
+  const roots = post.reverse();
+  return { declared, roots, deepMissing, links: roots.map((r) => baseOf.get(keyOf(r))).filter(Boolean) };
+}
+
+// ⛔ #an-addon-of-an-addon-reads-the-mod-under-it — …and say so. The mod a mod of the chain is built on (dependencyChainRoots'
+// links) that this mod's descriptor.mod does not list: the pages of Nova read only the mods a descriptor lists, so its content
+// is missing from Nova's lists and Mod Health reports this mod's references into it as broken. Listing it changes no load order
+// in game, since this mod already loads after the mod built on it, and it puts every page right. A mod that names several
+// installed mods gets no row: which of them the game loads is the playset's to say, and a modpack's list would have had the
+// modder add six total conversions that cannot run together. A name the descriptor lists in other capitals is left to
+// dependency_not_found, which says so.
+function reportUnlistedDependencies(modRoot) {
+  const chain = dependencyChainRoots(modRoot);
+  if (!chain.declared.length) return [];
+  const listed = new Set(chain.declared.map((n) => n.toLowerCase()));
+  const out = [];
+  const said = new Set();
+  for (const link of chain.links) {
+    if (listed.has(link.name.toLowerCase()) || said.has(link.name)) continue;
+    said.add(link.name);
+    out.push({ name: link.name, via: link.via });
+  }
+  return out;
+}
+
+// ⛔ #a-new-addon-lists-the-mods-its-base-is-built-on — A MOD NOVA CREATES OVER AN ADD-ON LISTS THE MODS THAT ADD-ON IS BUILT ON
+// TOO, ABOVE IT. Home's Create (and the wizard's two Create buttons) wrote only the mod the modder picked. Picked "+++Easybuff -
+// Millennium Dawn", the new add-on runs on Millennium Dawn in game, since Easybuff names it, but every page of Nova reads only the
+// mods a descriptor lists: Country Setup showed the base game's 1936 Germany, its Save Details copied that file into the add-on
+// (measured by the triage), where in game it replaces Millennium Dawn's, and Mod Health's dependency_not_listed row flagged the descriptor Nova had
+// just written. So each picked name now comes after the mods it is built on, as dependencyChainRoots walks them (one installed base
+// per mod, a modpack's list not followed), deepest first: Nova layers the listed mods in the order listed, the last on top, as the
+// game loads them. A name the modder listed, in any capitals, is left where they put it and never added a second time. Only for a
+// mod Nova is creating: an existing descriptor.mod is the modder's, and Mod Health says what to add to it.
+function withTheModsTheyAreBuiltOn(names) {
+  const picked = (Array.isArray(names) ? names : []).map((n) => String(n || "").trim()).filter(Boolean);
+  const listed = new Set(picked.map((n) => n.toLowerCase()));
+  const added = new Set();
+  const out = [];
+  for (const name of picked) {
+    let under = [];
+    try { under = dependencyChainRoots(null, [name]).links.map((l) => l.name).reverse(); } catch (_) { under = []; }
+    for (const n of under) {
+      const k = n.toLowerCase();
+      if (listed.has(k) || added.has(k)) continue;
+      added.add(k);
+      out.push(n);
+    }
+    out.push(name);
+  }
+  return out;
+}
+
+/** The refusal every materialising site shares, so the wording cannot drift between them. `under`: baseGuiSourceRoots'
+ *  missingUnder, the mod of the chain that declares each missing name ("" for this mod). */
+function baseModMissingError(missing, what, under) {
+  const q = (names) => names.map((n) => `"${n}"`).join(", ");
+  const byMod = new Map();
+  missing.forEach((n, i) => {
+    const u = (Array.isArray(under) && under[i]) || "";
+    if (!byMod.has(u)) byMod.set(u, []);
+    byMod.get(u).push(n);
+  });
+  // #an-addon-of-an-addon-reads-the-mod-under-it — a name this mod's descriptor does not list is said as the dependency of the mod
+  // that lists it: "This mod depends on" a mod its descriptor never names sends the modder looking for a line that is not there.
+  const deep = [...byMod].filter(([u]) => u);
+  const head = deep.length
+    ? `This mod depends on ${q(deep.map(([u]) => u))}, and ${deep.map(([u, names]) => `"${u}" depends on ${q(names)}`).join(" and ")}`
+    : `This mod depends on ${q(missing)}`;
   return new Error(
-    `This mod depends on ${missing.map((n) => `"${n}"`).join(", ")}, which ${missing.length > 1 ? "are" : "is"} `
+    `${head}, which ${missing.length > 1 ? "are" : "is"} `
     + `not installed, so Nova cannot tell what ${what} should be based on. Copying the base game's version in `
     + `would override that mod's entire research screen and every technology in it would lose its grid box. `
     + `Install ${missing.length > 1 ? "those mods" : "that mod"} (or subscribe to it in the launcher) and try again.`);
+}
+
+// ⛔ #a-copy-needs-the-mod-it-is-copied-over (LB-1, OC-1) — #addon-copies-vanillas-gui, FOR EVERY WRITE THAT COPIES A FILE FROM BELOW.
+//
+// The research GUI copies and Generate a world refused an add-on whose base mod Nova cannot find; every other copy from below never
+// adopted it. The owner's unity and md_domestic_investments_v2 name Millennium Dawn by its old name ("Millennium Dawn: Modern Day Mod")
+// and so resolve to nothing: Save Details on Germany, a spirit's start chip, Set capital and Military's saves copied the BASE GAME's
+// history/countries file into the add-on (57,925 bytes of 1936 Germany where Millennium Dawn's is 97,834), and the Map editor's writes
+// its 64-Brandenburg.txt, definition.csv, colors.txt and adjacencies.csv. In game the add-on still loads over Millennium Dawn (the game
+// uses dependencies only to order the load), so each copy replaces Millennium Dawn's file of that path, and the state file is a second
+// state 64: Nova's own map check then finds land in no state, which HOI4 refuses to load.
+//
+// So a copy is refused when baseGuiSourceRoots' rule finds a base mod missing (`names`: the mod declares base mods and none resolves, or
+// a mod of its chain is missing its own — not the world run's any-name-missing rule, under which a modpack naming several total
+// conversions would be refused every edit) and the file would come from the BASE GAME. A copy from a base mod Nova does see is what the
+// game shows there, and a write that copies nothing (the mod has the file already, or no layer below has one) is not refused.
+// `suggestions`: reportUnresolvedDependencies' "did you mean", for a name this mod's own descriptor gives. `chainRoots`: the base mods
+// Nova does see, highest priority first. `declaredNames`: the names a mod not written yet will declare (the new-storyline wizard's, whose
+// descriptor.mod is written after the refusal would have to come), in place of its descriptor.mod's.
+function missingBaseModsOf(modRoot, gameRoot, declaredNames) {
+  const none = { names: [], under: [], suggestions: [], chainRoots: [] };
+  const given = Array.isArray(declaredNames) ? declaredNames.map((n) => String(n == null ? "" : n).trim()).filter(Boolean) : undefined;
+  if (!modRoot || !(given || declaredDependencyNames(modRoot)).length) return none;
+  const game = gameRoot === undefined ? resolveHoi4GameRoot() : gameRoot;
+  const src = baseGuiSourceRoots(modRoot, game, given);
+  if (!src.missingBaseMods.length) return none;
+  let unresolved = [];
+  try { unresolved = reportUnresolvedDependencies(modRoot, given) || []; } catch (_) { unresolved = []; }
+  return {
+    names: src.missingBaseMods,
+    under: src.missingUnder,
+    suggestions: src.missingBaseMods.map((n, i) => (src.missingUnder[i] ? "" : ((unresolved.find((d) => d.name === n) || {}).suggestion || ""))),
+    chainRoots: src.roots.filter((r) => !(game && sameFolderSpelling(r, game))),
+  };
+}
+/** The refusal every copy from below shares, so the wording cannot drift between the sites. `missing`: missingBaseModsOf's answer;
+ *  `rel`: the file the write would copy from the base game, as the mod would hold it. `instead`: the sentence saying what the refused
+ *  click would have done, for one that copies nothing (Auto-fix). `nameIn`: where the modder corrects a name this mod declares, for a
+ *  mod that has no descriptor.mod yet (the new-storyline wizard's "you typed for the base mod"). */
+function baseModMissingCopyError(missing, rel, instead, nameIn) {
+  const where = nameIn || "in descriptor.mod's dependencies";
+  const q = (n) => `"${n}"`;
+  const names = missing.names || [], under = missing.under || [];
+  const deepBy = new Map();
+  names.forEach((n, i) => { if (under[i]) { if (!deepBy.has(under[i])) deepBy.set(under[i], []); deepBy.get(under[i]).push(n); } });
+  const isAre = names.length > 1 ? "are" : "is";
+  let head, remedy;
+  if (deepBy.size) {
+    // #an-addon-of-an-addon-reads-the-mod-under-it — a name this mod's descriptor does not give is said as the base of the mod that gives it
+    const mids = [...deepBy.keys()];
+    head = `This mod is built on ${joinAnd(mids.map(q))}, and ${[...deepBy].map(([u, ns]) => `${q(u)} is built on ${joinAnd(ns.map(q))}`).join(" and ")}, `
+      + `which ${isAre} not installed (or not under that name)`;
+    remedy = `Install ${names.length > 1 ? "them" : "it"}, or correct the name in the descriptor.mod of ${joinAnd(mids.map(q))}, and try again.`;
+  } else {
+    const one = names.length === 1 ? (missing.suggestions || [])[0] : "";
+    head = one
+      ? `This mod is built on ${q(names[0])}, and no installed mod has that name — did you mean ${q(one)}?`
+      : `This mod is built on ${joinAnd(names.map(q))}, which ${isAre} not installed (or not under that name)`;
+    remedy = one
+      ? `Correct the name ${where}, or install that mod, and try again.`
+      : `Install ${names.length > 1 ? "them" : "it"}, or correct the name ${where}, and try again.`;
+  }
+  const file = rel ? String(rel).replace(/\\/g, "/") : "";
+  const what = instead || `This change would copy the base game's ${file || "file"} into your mod, where in game it would override what `
+    + `${names.length > 1 ? "those mods have" : "that mod has"} there.`;
+  const e = new Error(`${head}${/[?]$/.test(head) ? " So" : ", so"} Nova cannot see the files your mod sits on. ${what} `
+    + `${remedy} Nothing was written.`);
+  e.refused = "missing-base-mod";
+  return e;
+}
+/** The answer a whole-map click gives in a mod whose base mod Nova cannot see (missingBaseModsOf), or null when it may run. Auto-fix, Delete
+ *  map, Generate land and Redraw regions work the mod over against the map beneath it, which there is the base game's, and copy its files in
+ *  as they go: refused before they read anything, as 🌍 Generate a world refuses (refused: "missing-base-mod"). Asked once, up front, because
+ *  each writes records of its own outside the mod as it goes, which the copy guard's put-back cannot reach. `instead`: what the click would
+ *  have done there. */
+function missingBaseModToolRefusal(modRoot, gameRoot, instead) {
+  const missing = missingBaseModsOf(modRoot, gameRoot);
+  return missing.names.length ? { ok: false, refused: "missing-base-mod", error: baseModMissingCopyError(missing, "", instead).message } : null;
+}
+/** Throws baseModMissingCopyError when copying `fromPath` into `modRoot` is a copy from the base game into a mod whose base mod Nova cannot
+ *  see (missingBaseModsOf); returns quietly otherwise. For the writers that copy one file they found below, before they write anything.
+ *  `opts`, for a mod not written yet: { declaredNames, nameIn } (missingBaseModsOf's and baseModMissingCopyError's). */
+function refuseCopyFromBelow(modRoot, fromPath, rel, opts) {
+  if (!modRoot || !fromPath) return;
+  const game = resolveHoi4GameRoot();
+  if (!game || !isUnderAnyRoot(fromPath, [game])) return;
+  const missing = missingBaseModsOf(modRoot, game, opts && opts.declaredNames);
+  if (missing.names.length) throw baseModMissingCopyError(missing, rel || path.relative(game, fromPath), "", opts && opts.nameIn);
+}
+/** ⛔ #a-copy-needs-the-mod-it-is-copied-over — the guard a map request of `modRoot` runs under (safe-write.js beginCopyInGuard), or null
+ *  for a mod whose base mods Nova sees (or that has none). A write is a copy when it would create a file the mod does not have where the
+ *  highest layer below that has one is the base game — the layer the map's writers copy from (map-data.js layersBelow: the mod's own
+ *  replace_path, and a base mod's, hide the layers beneath). */
+function copyInGuardFor(modRoot) {
+  const game = resolveHoi4GameRoot();
+  const missing = missingBaseModsOf(modRoot, game);
+  if (!game || !missing.names.length) return null;
+  const depsLowestFirst = missing.chainRoots.slice().reverse();   // baseRootsFor takes them in declared order, the last one highest
+  return {
+    root: modRoot,
+    isCopyIn: (abs) => {
+      const rel = path.relative(path.resolve(modRoot), abs);
+      if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
+      const dir = path.dirname(rel).split(path.sep).join("/");
+      let below = [];
+      try { below = mapData.layersBelow(modRoot, game, depsLowestFirst, dir === "." ? "" : dir); } catch (_) { below = [game]; }
+      for (const r of below) {
+        if (!fs.existsSync(path.join(r, rel))) continue;
+        return sameFolderSpelling(r, game) ? { rel: rel.split(path.sep).join("/"), from: r } : null;
+      }
+      return null;
+    },
+    refusal: (info) => baseModMissingCopyError(missing, info && info.rel),
+  };
 }
 
 function getAssetRoots(modRoot) {
@@ -1961,32 +2295,17 @@ safeWrite.configure({
  */
 function assertModWritablePath(absPath) {
   assertNotHoi4UserDataDir(absPath);
-  assertNotAWorkshopDownload(absPath); // ⛔ #nova-wrote-into-a-workshop-download — not subject to "Allow editing vanilla game files" either
   assertPathNotInGameRoot(absPath);
   assertNotACopyTheGameDoesNotLoad(absPath); // #two-documents-folders
 }
 
-/**
- * ⛔ #nova-wrote-into-a-workshop-download (B2-20, B0-4) — NEVER WRITE INTO A STEAM WORKSHOP DOWNLOAD.
- *
- * Found on the owner's machine: The Road to 56 (Workshop 820260968) held ✨ New country's output and a colors.txt.bak beside
- * colors.txt (2026-07-19), so every copy of that mod started with Nova's own FATAL country_tag_after_dynamic_marker; Rise of Nations
- * (2624254320's art applied into another item) held five newspaper-style files; and on 11-05 Nova wrote a names file into a Workshop
- * item again. Only the world run refused a Workshop folder (its gate: isUnderAnyRoot(modRoot, workshopContentRoots())); every other
- * writer passed this gate. A Workshop download is its author's: Steam puts the author's files back whenever the author updates it,
- * and a file Nova added stays behind in it for every mod built on it. So the shared gate refuses it, for every writer at once. A
- * modder's own mod folder (Documents, or anywhere the launcher's .mod names) is never under a Workshop content root.
- */
-function assertNotAWorkshopDownload(absPath) {
-  if (!absPath) return;
-  for (const root of workshopContentRoots()) {
-    if (!isUnderAnyRoot(absPath, [root])) continue;
-    const rel = path.relative(path.resolve(root), path.resolve(absPath)).split(/[\\/]+/).filter(Boolean);
-    const item = rel.length && rel[0] !== ".." ? path.join(path.resolve(root), rel[0]) : path.resolve(root);   // (another spelling: the root)
-    throw new Error(`Nova will not write into ${item}: it is a Steam Workshop download, which is its author's, and Steam overwrites it `
-      + `whenever the author updates it. Copy it into your own mod folder first, and edit the copy. Nothing was written.`);
-  }
-}
+// ⛔ #a-workshop-download-is-the-users-to-edit — a Steam Workshop download the modder picks is theirs to edit (the owner, 2026-12-03:
+// what a Steam update later does to it is the modder's to weigh, not a reason to refuse). 1.0.7 refused every write into one
+// (#nova-wrote-into-a-workshop-download, 8f4500a3) after Nova had left files in Workshop items nobody had chosen to edit; those causes
+// have their own fixes: a fresh page never lands in a Workshop download (#first-run-lands-on-a-workshop-download), and no backup
+// copy is left inside a mod. Home's badge says Steam may put the author's files back. A Workshop download BELOW the working mod (its
+// base mod) is a layer like any other: the makers write into the working mod, and the focus page holds a tree of a mod yours
+// depends on (focusReadOnlyDependencyReason), as it does a local base mod's.
 
 // resolveHoi4UserDir() stats up to five candidate paths, and this runs on EVERY write — so answer once.
 // #the-suite-wrote-into-the-hoi4-user-folder — …and answer with BOTH folders: the one HOI4_USER_DIR names and the one
@@ -2222,8 +2541,10 @@ let globalLocMapMemoryFingerprint = "";
 //
 // The "locparse-vN" prefix is what lets a PARSER change (the trailing-#comment fix, for one) bust the
 // persistent on-disk cache even though the .yml files themselves have not moved. Bump it there.
+// v3 = #loc-value-ends-at-the-last-quote: a value with bare inner quotes is read to its last quote. Without the bump a
+// warm locmap_*.json keeps the cut values, and the Save that writes them into the mod goes on as before.
 function locMapFingerprint(fingerprintParts) {
-  return crypto.createHash("sha1").update("locparse-v2\n" + fingerprintParts.join("\n")).digest("hex");
+  return crypto.createHash("sha1").update("locparse-v3\n" + fingerprintParts.join("\n")).digest("hex");
 }
 let cachedVanillaLocFiles = null;
 let cachedVanillaFingerprintParts = null;
@@ -2414,15 +2735,9 @@ function checkActiveRootNotGameRoot(activeRoot) {
   // #two-documents-folders — nor a copy the game does not load. ~100 write routes check their mod root here, including the ones
   // that write without safeModWrite (a .dds copied in, an asset upload), which the gate in assertModWritablePath never sees.
   assertNotACopyTheGameDoesNotLoad(activeRoot, "write into", true);
-  // ⛔ #nova-wrote-into-a-workshop-download (B2-20, B0-4; review of 8f4500a3) — …nor a Steam Workshop download, for those same routes.
-  // The refusal went into assertModWritablePath alone, which a route that copies or deletes without safeModWrite never reaches:
-  // 🗞 Apply newspaper style copied its three nova_event_*.dds into a decoy Workshop item (fs.copyFileSync) before safeModWrite
-  // refused its .gfx, and answered "Nothing was written."; its Remove deleted Nova's files from one. Three such .dds in Rise of
-  // Nations' Workshop item are B0-4's own evidence. Asked before "Allow editing vanilla game files": that is about the game's folder.
-  assertNotAWorkshopDownload(activeRoot);
   if (allowVanillaEdits) return; // user explicitly enabled editing the vanilla game files
-  const gameRoot = resolveHoi4GameRoot();
-  if (gameRoot && path.resolve(activeRoot).toLowerCase() === path.resolve(gameRoot).toLowerCase()) {
+  // ⛔ #a-game-copy-not-in-use-is-still-the-game — any copy of the game, not only the one in use (isAnyGameFolder)
+  if (isAnyGameFolder(activeRoot)) {
     throw new Error("Cannot write directly to the vanilla Hearts of Iron IV directory. Enable “Allow editing vanilla game files” in Settings first (advanced), or select/create a mod.");
   }
 }
@@ -2434,13 +2749,31 @@ function checkActiveRootNotGameRoot(activeRoot) {
  */
 function assertPathNotInGameRoot(absPath) {
   if (allowVanillaEdits) return; // user explicitly enabled editing the vanilla game files
-  const gameRoot = resolveHoi4GameRoot();
-  if (!gameRoot || !absPath) return;
-  const target = path.resolve(absPath);
-  const root = path.resolve(gameRoot);
-  if (target.toLowerCase() === root.toLowerCase() || isPathUnderRoot(target, root)) {
+  if (!absPath) return;
+  // ⛔ #a-game-copy-not-in-use-is-still-the-game — inside any copy Nova knows holds the game, not only the one in use, and inside a
+  // folder that holds the game's program and is no mod (gameFolderAroundPath): a copy no list names
+  if (isUnderAnyRoot(path.resolve(absPath), gameFoldersToProtect()) || gameFolderAroundPath(absPath)) {
     throw new Error("Cannot write into the vanilla Hearts of Iron IV directory. Enable “Allow editing vanilla game files” in Settings first (advanced), or select/create a mod.");
   }
+}
+/** ⛔ #a-game-copy-not-in-use-is-still-the-game — assertPathNotInGameRoot asked ONCE PER PATH by work that asks it of the same files
+ *  again and again. Returns a function of a path that asks the guard the first time it is handed that path and gives the same
+ *  answer every time after: null when the guard let it through, { e } when it threw e. The answers live in that function alone, so
+ *  a caller makes one per request, for work that writes nothing that could change them (no descriptor.mod, no game program).
+ *  Mod Health's Fix all asked the guard once per PROBLEM, and most problems resolve to the same .yml; since the guard walks up the
+ *  folders around its path (gameFolderAroundPath), 3,000 missing names in one mod asked the disk about 45,000 times (2.4 s, against
+ *  1.5 s without the walk) and 210,000 times in a mod with no descriptor.mod (6.6 s), while Nova answered nothing else (review of
+ *  b4ac04ea, measured on fixtures). test-fix-all-asks-the-game-guard-once-per-file.js. */
+function gameFolderRefusalOncePerPath() {
+  const answers = new Map();
+  return (absPath) => {
+    if (!answers.has(absPath)) {
+      let refusal = null;
+      try { assertPathNotInGameRoot(absPath); } catch (e) { refusal = { e }; }
+      answers.set(absPath, refusal);
+    }
+    return answers.get(absPath);
+  };
 }
 
 function detectModRootFromFocusPath(focusFilePath) {
@@ -2586,6 +2919,59 @@ function locLineRegExp(key, flags = "m") {
   );
 }
 
+// ⛔ #loc-writer-keeps-the-line — ONE OWNER FOR "SET THIS KEY'S VALUE ON THE LINE THAT ALREADY HOLDS IT".
+//
+// The writers did this inline, most as `txt.replace(re, (_m, _p, trail) => ` ${key}:0 "${value}"` + trail)`, which keeps
+// the trailing comment and throws group 1 away: the line's indent (a TAB, or none), the key's own spelling and its version
+// digit. Retitling an event in the modder's own file turned ` arme.5.t:0 "Old five"` into `arme.5.t:0 "New"` at column 0,
+// and the decision writer replaced the WHOLE match, so `\tmy_dec:1 "Old" # note` came back as `my_dec:0 "New"`: no TAB,
+// no `:1`, no note. The folder, country-name and equipment writers made the same diff on a save that changed no text.
+// The MIO writer and setLocalizationKeyInPlace already kept group 1; the others never adopted it.
+//
+// So group 1 (everything up to the opening quote) and group 2 (the blanks and comment after the closing one) stay byte for
+// byte, and only the quoted value changes. `escaped` is the value in FILE form already (escapeLocalizationValue, or a value
+// copied verbatim from another .yml). When the text defines the key more than once, the LAST copy is edited: HOI4 keeps the
+// last (locRemoveIdenticalDuplicates and Mod Health's duplicate card say so), and it is the copy every reader here shows,
+// so editing the first changed a line the game ignores. Built by slicing, never by a replacement string, so a `$` in a name
+// stays a `$`. Returns the new text, or null when no line defines the key (the caller then appends one).
+function setLocLineValue(text, key, escaped) {
+  const src = String(text == null ? "" : text);
+  let last = null;
+  for (const m of src.matchAll(locLineRegExp(key, "gm"))) last = m;
+  if (!last) return null;
+  const line = `${last[1]}"${String(escaped == null ? "" : escaped)}"${last[2] || ""}`;
+  return src.slice(0, last.index) + line + src.slice(last.index + last[0].length);
+}
+
+// ⛔ #a-plain-save-writes-no-localisation — DOES THE TEXT A PAGE SENT BACK SAY WHAT THE KEY ALREADY SAYS?
+//
+// A maker's Save posts its boxes' text for every key it owns, edited or not, so the writer has to tell "unchanged" from
+// "edited" itself. A false "edited" is not harmless: the mod gains its own copy of a key the base game or a dependency
+// defines (a second definition, which also stops following that layer), or the modder's own line is rewritten. What comes
+// back differs from what is stored in ways that are not edits:
+//   • the page UNESCAPES a value to edit it (`\"` → `"`), so a value read RAW off its line (findModLocalizationEntry) is
+//     unescaped before comparing, and a bare inner quote (`Our "friends"`) compares equal to itself;
+//   • the page TRIMS it;
+//   • a list that resolves `$key$` references for display (events, decisions) hands the box the RESOLVED text;
+//   • the Events page unescapes again what the server had already unescaped, so a value may come back in file form.
+// `stored` is what a reader has: raw off the line when `raw`, else unescaped as getLocalizationMap gives it. `resolve`, when
+// given, resolves a stored value the way that page's list did. Anything else that differs is an edit.
+function locTextUnchanged(stored, sent, opts) {
+  if (stored == null) return false;
+  const raw = !!(opts && opts.raw);
+  const resolve = opts && typeof opts.resolve === "function" ? opts.resolve : null;
+  const want = String(sent == null ? "" : sent);
+  const have = raw ? unescapeLocalizationValue(stored) : String(stored);
+  if (have === want || have.trim() === want.trim()) return true;
+  if (String(stored) === escapeLocalizationValue(want)) return true;
+  if (resolve) {
+    let shown = null;
+    try { shown = resolve(have); } catch (_) { shown = null; }
+    if (shown != null && String(shown).trim() === want.trim()) return true;
+  }
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // Mod Health's deterministic localisation repairs, as PURE TEXT TRANSFORMS.
 //
@@ -2646,12 +3032,10 @@ function humanizeLocKey(id) {
 
 /** Add `key:0 "readable"`, or replace the line if the key is already there. -> { text, changed } */
 function locUpsertKey(text, key, readable) {
-  const line = ` ${key}:0 "${escapeLocalizationValue(readable)}"`;
-  const re = locLineRegExp(key);
-  if (re.test(text)) {
-    return { text: text.replace(re, (_m, _p, trail) => line + (trail || "")), changed: true };
-  }
-  return { text: text.replace(/\s*$/, "") + "\n" + line + "\n", changed: true };
+  const escaped = escapeLocalizationValue(readable);
+  const inPlace = setLocLineValue(text, key, escaped); // #loc-writer-keeps-the-line
+  if (inPlace !== null) return { text: inPlace, changed: true };
+  return { text: text.replace(/\s*$/, "") + "\n" + ` ${key}:0 "${escaped}"` + "\n", changed: true };
 }
 
 /**
@@ -2725,17 +3109,98 @@ function locCloseUnterminatedQuote(text, lineNo) {
   return { text: parts.join("\n"), key: head[1], error: "" };
 }
 
-// NOTE: there is deliberately no value-capturing variant here. The three READERS
-// (loadEventLocalizations, findModLocalizationEntry, writeLeaderTraitToFile) each match a different key
-// shape — a generic key, an escaped key, a multi-line description — so they keep their own patterns and gain
-// only the trailing-comment branch. A shared helper none of them could actually use would be dead code whose
-// name implies coverage it does not give.
+/**
+ * Add `add_namespace = <ns>` to the event files whose events use a namespace nothing declares. The ONE owner of that repair, for
+ * "Fix all" (POST /api/modhealth/fix-batch) and for the card's own Auto-fix (POST /api/modhealth/fix).
+ *
+ * #the-fix-tier-could-only-touch-localisation — add_namespace was the first deterministic fix that is not a .yml edit. An event id
+ * is `<namespace>.<number>`; HOI4 will not register the event at all unless its file declares `add_namespace = <namespace>`; and
+ * the namespace is DERIVED from the id the modder already wrote, so there is nothing to choose. The write goes through
+ * safeModWrite, which backs the file up and matches its existing line endings, so no new write path is introduced.
+ *
+ * ⛔ #the-namespace-card-went-to-the-ai — this lived inline in the batch route, so only "Fix all" could run it. The card's blue
+ * "🩹 Auto-fix" (the client puts the rule in its deterministic tier) posts to /api/modhealth/fix, which had no branch for the rule
+ * and fell through to the AI path: "No Gemini API key found" without a key, and with one the whole events file went to an online
+ * model, under a button and a confirm that never say AI. "Fix all" shows only for two fixable problems or more, so in a mod with
+ * just this one the card was the only way, and it never worked.
+ *
+ * ⛔ …and it reads the file BYTE FOR BYTE (#backup-decoded-and-re-encoded): a bare utf8 read put U+FFFD for every byte of a
+ * Windows-1252 file and wrote that back, so the comments and names in it lost their accents to add one line. A file that does not
+ * read back as it is on disk is refused, and left as it is.
+ *
+ * gameFolderRefusal: optional, a gameFolderRefusalOncePerPath() the caller made for this request.
+ * -> { results: [{ rule, entityId, ok: true, file, namespaces } | { rule, entityId, error }], filesWritten }
+ */
+function addMissingEventNamespaces(modRoot, problems, gameFolderRefusal) {
+  // ⛔ #a-game-copy-not-in-use-is-still-the-game — the game-folder guard once per FILE, not once per problem (fix-batch hands its
+  // per-request gameFolderRefusalOncePerPath(); the card's single problem gets one of its own).
+  const askGuard = typeof gameFolderRefusal === "function" ? gameFolderRefusal : gameFolderRefusalOncePerPath();
+  const results = [];
+  let filesWritten = 0;
+  const byFile = new Map();
+  for (const p of problems || []) {
+    if (!p || p.rule !== "event_namespace_undeclared") continue;
+    const rel = String(p.file || "").replace(/^[\\/]+/, "");
+    const id = String(p.entityId || "");
+    const dot = id.lastIndexOf(".");            // an event id splits on the LAST dot
+    const ns = dot > 0 ? id.slice(0, dot) : "";
+    // #a-namespace-may-have-dots — `add_namespace = MUN_czech.news` is the base game's own, and Millennium Dawn's israel.coalition
+    // and The Road to 56's 39 are the same shape: the rule reports `my.mod.5` as namespace "my.mod", and this refused it with "No
+    // event file and namespace to derive the declaration from.", by the card and by Fix all. The Event maker's Save gate
+    // (public/events.js) takes the same shape.
+    if (!rel || !/\.txt$/i.test(rel) || !/^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*$/.test(ns)) {
+      results.push({ rule: p.rule, entityId: p.entityId, error: "No event file and namespace to derive the declaration from." });
+      continue;
+    }
+    const abs = path.resolve(modRoot, rel);
+    if (!abs.toLowerCase().startsWith(modRoot.toLowerCase() + path.sep.toLowerCase())) {
+      results.push({ rule: p.rule, entityId: p.entityId, error: "That file is outside the mod folder." });
+      continue;
+    }
+    const refused = askGuard(abs);
+    if (refused) { results.push({ rule: p.rule, entityId: p.entityId, error: refused.e.message }); continue; }
+    if (!byFile.has(abs)) byFile.set(abs, { rel, need: new Set(), edits: [] });
+    byFile.get(abs).need.add(ns);
+    byFile.get(abs).edits.push(p);
+  }
+  for (const [abs, g] of byFile) {
+    let raw;
+    try { raw = fs.readFileSync(abs); }
+    catch (e) { for (const p of g.edits) results.push({ rule: p.rule, entityId: p.entityId, error: `Could not read ${g.rel}: ${e.message}` }); continue; }
+    const txt = raw.toString("utf8");
+    if (!Buffer.from(txt, "utf8").equals(raw)) {
+      for (const p of g.edits) results.push({ rule: p.rule, entityId: p.entityId, error: `${g.rel} is not valid UTF-8, so Nova will not rewrite it: every character it cannot read would come back as "�". Re-save it as UTF-8 in your editor, then try again. Nothing was changed.` });
+      continue;
+    }
+    // A file may legitimately need more than one namespace, and may already declare some of them. The namespace goes in escaped: a
+    // dot in it is a dot, so `add_namespace = myXmod` is not taken for `my.mod` (#a-namespace-may-have-dots).
+    const missing = [...g.need].filter((ns) => !new RegExp(`(^|\\n)\\s*add_namespace\\s*=\\s*${escapeRegExpForIdeaScan(ns)}\\s*(\\r?\\n|$)`).test(txt));
+    if (missing.length) {
+      const bom = txt.startsWith("﻿") ? "﻿" : "";
+      const body = bom ? txt.slice(1) : txt;
+      // Declarations go at the TOP, where every shipping file puts them — but after a leading comment
+      // block, so an author's header note stays first.
+      const lines = body.split("\n");
+      let at = 0;
+      while (at < lines.length && (lines[at].trim() === "" || lines[at].trim().startsWith("#"))) at++;
+      const decl = missing.map((ns) => `add_namespace = ${ns}`).join("\n") + "\n\n";
+      const next = bom + lines.slice(0, at).join("\n") + (at ? "\n" : "") + decl + lines.slice(at).join("\n");
+      try { safeModWrite(abs, next, "modhealth-add-namespace"); filesWritten++; }
+      catch (e) { for (const p of g.edits) results.push({ rule: p.rule, entityId: p.entityId, error: `Could not write ${g.rel}: ${e.message}` }); continue; }
+    }
+    for (const p of g.edits) results.push({ rule: p.rule, entityId: p.entityId, ok: true, file: g.rel, namespaces: missing });
+  }
+  return { results, filesWritten };
+}
+
+// NOTE: there is deliberately no value-capturing variant here. The READERS (loadEventLocalizations,
+// findModLocalizationEntry) each match a different key shape — a generic key, an escaped key — so they keep their
+// own patterns, gain the trailing-comment branch, and end a value where mod-index's locValueCloseQuote does: at its
+// LAST quote (#loc-value-ends-at-the-last-quote).
 //
-// Every call site replaces the line with the callback `(_m, _p, trail) => line + (trail || "")`, which
-// re-attaches the modder's comment verbatim. That is written inline rather than wrapped in a helper because
-// each site already holds the regex for its own `.test()` and would otherwise rebuild it — and because a
-// replacement FUNCTION is not subject to `$` substitution, which is exactly why asLiteralReplacement() is no
-// longer needed on these paths.
+// The WRITERS are another matter. Each one used to replace the line inline with `(_m, _p, trail) => line + trail`,
+// which kept the modder's comment and rebuilt everything before the value, so every edit reset the indent and the
+// version digit. They now go through setLocLineValue (above, #loc-writer-keeps-the-line), which keeps both groups.
 
 function getAllowedModDirectoryRootsForRead() {
   const roots = [];
@@ -2950,6 +3415,56 @@ function maskPdxNonCodeMemo(text) {
   _lastMaskInput = text;
   _lastMaskOutput = maskPdxNonCode(text);
   return _lastMaskOutput;
+}
+
+// ⛔ #rename-follows-only-the-first-reference-on-a-line — A RENAME WALKER REWRITES EVERY REFERENCE, WHEREVER IT SITS.
+//
+// The rename walkers matched `(^|\n)([^\n#]*?\b<keyword>\s*=\s*)(<value>)` with /g. Each match consumed the line's
+// start, so only the FIRST `<keyword> = …` on a line was ever rewritten: after a spirit rename,
+// `OR = { has_idea = other has_idea = OLD }` and `add_ideas = other add_ideas = OLD` still named the old id, and a
+// `has_idea` naming a dead id is always false, so the gate it guards silently inverts. Millennium Dawn writes 65 such
+// references on 50 lines, Old World Blues 34 on 10. A loop of the same replace would not help: every pass matches the
+// same first occurrence.
+//
+// Now each walker FINDS on a copy with every comment blanked to spaces (same length, so an offset in it is the same
+// offset in the text) and SPLICES the original at those offsets, the way removeDeletedTechFromGrantSites already did. A
+// commented-out reference, or a commented id inside a `{ … }` value, is left as it is; the old pattern's `[^\n#]`
+// kept the first of those apart but its brace value still renamed an id behind a `#` inside the braces.
+//
+// `find(mask)` returns the offsets at which `oldId` starts. One whose text is not `oldId` is skipped, not trusted.
+function renameIdAtMaskedOffsets(text, oldId, newId, find) {
+  const src = String(text == null ? "" : text);
+  if (!oldId || !newId || oldId === newId || !src.includes(oldId)) return src;
+  const mask = src.replace(/#[^\n]*/g, (c) => " ".repeat(c.length));
+  const offsets = [...new Set(find(mask) || [])].filter((o) => Number.isInteger(o) && o >= 0).sort((a, b) => a - b);
+  let out = "", cursor = 0, spliced = false;
+  for (const o of offsets) {
+    if (o < cursor || src.slice(o, o + oldId.length) !== oldId) continue;
+    out += src.slice(cursor, o) + newId;
+    cursor = o + oldId.length;
+    spliced = true;
+  }
+  return spliced ? out + src.slice(cursor) : src;
+}
+// Every `<keyword> = <value>` that `valueRe` (global; its LAST group is the value) finds in the mask, and every place
+// `idRe` (global; its first group is the boundary before the id, empty at the start of the value) finds the id inside
+// that value. Offsets are into the mask, which are offsets into the text.
+function offsetsOfIdInKeywordValues(mask, valueRe, idRe) {
+  const out = [];
+  valueRe.lastIndex = 0;
+  let m;
+  while ((m = valueRe.exec(mask)) !== null) {
+    if (!m[0]) { valueRe.lastIndex++; continue; }
+    const val = m[m.length - 1] || "";
+    const valStart = m.index + m[0].length - val.length;
+    idRe.lastIndex = 0;
+    let h;
+    while ((h = idRe.exec(val)) !== null) {
+      out.push(valStart + h.index + (h[1] || "").length);
+      if (!h[0]) idRe.lastIndex++;
+    }
+  }
+  return out;
 }
 
 // Find the `}` matching the `{` at openIndex, ignoring braces in comments and quoted strings.
@@ -3402,7 +3917,10 @@ function mostCommonFocusIdPrefix(block) {
   return best;
 }
 
-function extractFocusTreeCountries(text) {
+// opts.details: also each tree's own focus count (`ownFocuses`, the `focus = {` at its first level) and its
+// `shared_focus = ROOT` links (`links`) — what the focus page's tree list says about a generic tree (#generic-tree-list).
+function extractFocusTreeCountries(text, opts) {
+  const details = !!(opts && opts.details);
   let clean = String(text || "").replace(/#.*$/gm, "");
   // #ideas-file-missing-its-last-brace, the same class one maker over. Clausewitz closes an unclosed block
   // at end of file, and `matchBraceForward` does not — so a focus file one `}` short lost the tree that
@@ -3464,7 +3982,12 @@ function extractFocusTreeCountries(text) {
     // `default = yes` tree — that's the GENERIC fallback for every country, so it must stay untagged even if
     // its focuses happen to share a prefix (otherwise the generic tree gets mislabelled as one country's).
     if (!tag && !isDefault) tag = mostCommonFocusIdPrefix(block);
-    out.push({ treeId, tag, isDefault, countryBlock });
+    if (details) {
+      const own = focusTreeOwnFocusesAndLinks(block);
+      const entry = { treeId, tag, isDefault, countryBlock, ownFocuses: own.focuses, links: own.links };
+      if (opts.block) entry.block = block;   // the tree's braced block, comments removed — for a caller that reads its focuses
+      out.push(entry);
+    } else out.push({ treeId, tag, isDefault, countryBlock });
   }
   return out;
 }
@@ -3946,20 +4469,28 @@ function getFocusTreeContinuousPosition(fileText, treeId) {
 // can carry per-country `offset = { x y trigger = { tag = TAG } }` adjustments. We resolve these so the
 // editor can DISPLAY a country's inherited shared branches (EU/Gulf/African Union/…), read-only.
 
+// The bareword a shared focus id may be (#token-interior-hyphen): letters of any script, digits, _ . - — the charset
+// setSharedFocusConnection accepts. An ASCII-only reader cut `GEF_Begin_Industrial_Build-up` at the hyphen and `A.B` at the
+// dot, so a link Nova itself had written read back as a different id. (#a-shared-tree-the-game-hides, below.)
+const SHARED_FOCUS_ID_RE_SRC = "[\\p{L}\\p{N}_.\\-]+";
+
 // Bare `shared_focus = ID` references in a tree (NOT the `shared_focus = { ... }` definition blocks).
 function parseSharedFocusReferences(treeText) {
   const clean = String(treeText || "").replace(/#[^\n]*/g, "");
   const out = [];
-  const re = /(^|[^A-Za-z0-9_])shared_focus[ \t]*=[ \t]*([A-Za-z0-9_]+)/g; // value is an id, not "{"
+  const re = new RegExp("(^|[^A-Za-z0-9_])shared_focus[ \\t]*=[ \\t]*(" + SHARED_FOCUS_ID_RE_SRC + ")", "gu"); // value is an id, not "{"
   let m;
   while ((m = re.exec(clean)) !== null) out.push(m[2]);
   return [...new Set(out)];
 }
 
-// Index every `shared_focus = { ... }` definition across a set of {file,text} → byId + byFile maps.
+// Index every `shared_focus = { ... }` and `joint_focus = { ... }` definition across a set of {file,text} → byId + byFile
+// maps. A tree links both with the same `shared_focus = ID` line: Millennium Dawn's generic tree links three joint roots
+// (CZE_SLO_open_political_court, BRA_americas_unity, BNL_benelux_union_treaty), and reading only `shared_focus = {` left
+// all three out — the branch the game draws, and the root a modder would link, did not exist for Nova.
 function indexSharedFocusDefs(fileTexts) {
-  const byId = new Map();   // id -> { block, file }
-  const byFile = new Map(); // file -> [ { id, block } ]
+  const byId = new Map();   // id -> { block, file, rel, joint }
+  const byFile = new Map(); // file -> [ { id, block, joint } ]
   for (const ft of fileTexts || []) {
     const text = String(ft.text || "");
     // #comment-brace-hides-shared-defs — MATCH BRACES AGAINST A COMMENT-BLANKED COPY.
@@ -3974,19 +4505,21 @@ function indexSharedFocusDefs(fileTexts) {
     // that never adopted it. Blanking preserves LENGTH, so indices from the masked copy are valid against
     // the original — the block is still sliced from `text` and keeps its comments byte-for-byte.
     const scan = text.replace(/#[^\n]*/g, (c) => " ".repeat(c.length));
-    const re = /(^|[^A-Za-z0-9_])shared_focus[ \t]*=[ \t]*\{/g;
+    const re = /(^|[^A-Za-z0-9_])(shared_focus|joint_focus)[ \t]*=[ \t]*\{/g;
+    const idRe = new RegExp("(?:^|\\n)\\s*id[ \\t]*=[ \\t]*(" + SHARED_FOCUS_ID_RE_SRC + ")", "u");
     let m;
     while ((m = re.exec(scan)) !== null) {
-      const open = scan.indexOf("{", m.index);
+      const open = scan.indexOf("{", m.index + m[1].length);
       const close = matchBraceForward(scan, open);
       if (open === -1 || close === -1) break;
       const block = text.slice(open + 1, close);
       re.lastIndex = close + 1;
-      const id = (block.match(/(?:^|\n)\s*id[ \t]*=[ \t]*([A-Za-z0-9_]+)/) || [])[1];
+      const id = (scan.slice(open + 1, close).match(idRe) || [])[1];
       if (!id) continue;
-      byId.set(id, { block, file: ft.file });
+      const joint = m[2] === "joint_focus";
+      byId.set(id, { block, file: ft.file, rel: ft.rel || "", joint });
       if (!byFile.has(ft.file)) byFile.set(ft.file, []);
-      byFile.get(ft.file).push({ id, block });
+      byFile.get(ft.file).push({ id, block, joint });
     }
   }
   return { byId, byFile };
@@ -4031,42 +4564,65 @@ function parseSharedFocusForDisplay(id, block, file, countryTag, treeId) {
   const icon = (block.match(/(?:^|\n)\s*icon[ \t]*=[ \t]*([A-Za-z0-9_.:-]+)/) || [])[1] || "";
   const baseX = parseFloat((block.match(/(?:^|\n)\s*x[ \t]*=[ \t]*(-?\d+)/) || [])[1] || "0");
   const baseY = parseFloat((block.match(/(?:^|\n)\s*y[ \t]*=[ \t]*(-?\d+)/) || [])[1] || "0");
-  const relTo = (block.match(/(?:^|\n)\s*relative_position_id[ \t]*=[ \t]*([A-Za-z0-9_]+)/) || [])[1] || "";
+  const blockScan = maskPdxNonCode(block);
+  const idSrc = "(" + SHARED_FOCUS_ID_RE_SRC + ")";   // #token-interior-hyphen — the same id charset every reader here uses
+  const relTo = (blockScan.match(new RegExp("(?:^|\\n)\\s*relative_position_id[ \\t]*=[ \\t]*" + idSrc, "u")) || [])[1] || "";
   const { x, y } = applySharedFocusOffset(block, baseX, baseY, countryTag, treeId);
   // #focus-refs-read-through-a-comment — scan the MASKED block. Two things were wrong here and
   // maskPdxNonCode, a few hundred lines up this same file, fixes both: a commented-out `focus = X` was read
   // as a live link, and `[^}]*` ends the body at the first `}` it sees — including one inside a comment,
   // which truncates the list instead of extending it. Masked, a comment is spaces, so neither can happen.
-  const blockScan = maskPdxNonCode(block);
   const prereqs = [];
   for (const pm of blockScan.matchAll(/prerequisite[ \t]*=[ \t]*\{([^}]*)\}/g)) {
-    for (const fm of pm[1].matchAll(/focus[ \t]*=[ \t]*([A-Za-z0-9_]+)/g)) prereqs.push(fm[1]);
+    for (const fm of pm[1].matchAll(new RegExp("focus[ \\t]*=[ \\t]*" + idSrc, "gu"))) prereqs.push(fm[1]);
   }
   // mutually_exclusive is a sibling block of the same shape — needed so the read-only shared layer can
   // draw the red mutex connectors, not just the prerequisite lines.
   const mutex = [];
   for (const mm of blockScan.matchAll(/mutually_exclusive[ \t]*=[ \t]*\{([^}]*)\}/g)) {
-    for (const fm of mm[1].matchAll(/focus[ \t]*=[ \t]*([A-Za-z0-9_]+)/g)) mutex.push(fm[1]);
+    for (const fm of mm[1].matchAll(new RegExp("focus[ \\t]*=[ \\t]*" + idSrc, "gu"))) mutex.push(fm[1]);
   }
   return { id, icon, x, y, relativePositionId: relTo, prerequisites: prereqs, mutuallyExclusive: mutex, sharedFile: file, shared: true };
 }
 
 // Full resolve: given the tree text + the country tag + all candidate {file,text}, return the shared
-// focuses the tree inherits (every def in each file that holds a referenced group root).
-function resolveSharedFocuses(treeText, countryTag, fileTexts) {
-  const refs = parseSharedFocusReferences(treeText);
-  if (!refs.length) return { refs: [], files: [], focuses: [] };
+// focuses the tree inherits: the BRANCH of each linked root — the root and the shared/joint focuses whose prerequisite
+// chain reaches it — not every definition in the root's file (#a-shared-tree-the-game-hides).
+// opts: { refs (the links to resolve; default: every link in the text), treeId (for has_focus_tree offsets; default: the
+// text's first tree), judge(def) → {verdict, why} | null }. A root the judge answers "no" for is listed in `roots` and not
+// drawn; a "maybe" one is drawn with `maybe: true` and its `why` on every focus of the branch.
+function resolveSharedFocuses(treeText, countryTag, fileTexts, opts = {}) {
+  const refs = Array.isArray(opts.refs) ? opts.refs : parseSharedFocusReferences(treeText);
+  if (!refs.length) return { refs: [], files: [], roots: [], focuses: [] };
   // MD's shared-tree offsets target a country by its focus-tree id (has_focus_tree = egypt_focus), not its
   // tag — so the loaded tree's id decides which offset shifts the shared branch clear of the country's own focuses.
-  const treeId = (String(treeText || "").match(/focus_tree\s*=\s*\{[\s\S]*?\bid\s*=\s*([A-Za-z0-9_]+)/) || [])[1] || "";
-  const { byId, byFile } = indexSharedFocusDefs(fileTexts);
+  const treeId = String(opts.treeId || "") || (String(treeText || "").match(/focus_tree\s*=\s*\{[\s\S]*?\bid\s*=\s*([A-Za-z0-9_]+)/) || [])[1] || "";
+  const model = buildSharedFocusModel(fileTexts);
   const includedFiles = new Set();
-  for (const ref of refs) { const d = byId.get(ref); if (d) includedFiles.add(d.file); }
+  const roots = [];
   const focuses = [];
-  for (const file of includedFiles) {
-    for (const { id, block } of (byFile.get(file) || [])) focuses.push(parseSharedFocusForDisplay(id, block, file, countryTag, treeId));
+  const drawn = new Set();
+  for (const ref of refs) {
+    const d = model.defs.get(ref);
+    if (!d) continue;
+    const members = model.branch(ref);
+    const j = typeof opts.judge === "function" ? opts.judge(d) : null;
+    const verdict = j && j.verdict ? j.verdict : "";
+    roots.push({ rootId: ref, file: d.file, relPath: d.rel || "", joint: d.joint, focusCount: members.length, verdict, why: j && j.why ? j.why : "" });
+    if (verdict === "no") continue;
+    includedFiles.add(d.file);
+    for (const id of members) {
+      if (drawn.has(id)) continue;
+      drawn.add(id);
+      const m = model.defs.get(id);
+      const f = parseSharedFocusForDisplay(id, m.block, m.file, countryTag, treeId);
+      f.rootId = ref;
+      if (m.joint) f.joint = true;
+      if (verdict === "maybe") { f.maybe = true; f.why = j.why; }
+      focuses.push(f);
+    }
   }
-  return { refs, files: [...includedFiles], focuses };
+  return { refs, files: [...includedFiles], roots, focuses };
 }
 
 // Surgically add or remove a `shared_focus = <id>` connection in a focus_tree's header (enable/disable
@@ -4103,7 +4659,10 @@ function setSharedFocusConnection(fileText, opts = {}) {
   }
   if (treeOpen === -1) throw new Error("focus_tree block not found" + (treeId ? ` (id ${treeId})` : ""));
   const body = text.slice(treeOpen + 1, treeClose);
-  const lineRe = new RegExp("(^|\\n)[ \\t]*shared_focus[ \\t]*=[ \\t]*" + sid + "\\b[^\\n]*");
+  // #a-dotted-shared-id-matched-another — the id is the pattern's TEXT: escaped, and ended where a bareword ends. The validator
+  // above lets a `.` through, and unescaped it matches any character, so unlinking `A.B` removed `AxB`'s line instead; `\b`
+  // after an id ending in `-` or `.` could never match at all.
+  const lineRe = new RegExp("(^|\\n)[ \\t]*shared_focus[ \\t]*=[ \\t]*" + escapeRegExpForIdeaScan(sid) + "(?=[ \\t\\r\\n}#]|$)[^\\n]*");
   const existing = lineRe.exec(body);
   let newBody = body;
   if (enabled) {
@@ -4124,20 +4683,1581 @@ function setSharedFocusConnection(fileText, opts = {}) {
     }
   } else {
     if (!existing) return text; // not linked
-    newBody = body.slice(0, existing.index) + body.slice(existing.index + existing[0].length);
+    // ⛔ #a-removed-link-takes-its-caption — THE LINE TAKES ITS CAPTION WITH IT, by the copier's rule (captionStartAbove): the comment
+    // lines of words directly above it, and never a commented-out line of script or a caption that heads the lines after it too.
+    // Unlink took the line alone, so on Millennium Dawn's generic tree "# Gagauzia mini tree" was left over a blank line, captioning
+    // whatever came next, and a Link then appended the line elsewhere. A line taken out between two blank lines takes one of them
+    // with it, so the header does not fill with gaps.
+    const lineAt = existing.index + existing[1].length;   // where the shared_focus line starts, in `body`
+    let from = existing.index;
+    if (existing[1]) {
+      const cap = captionStartAbove(text, treeOpen + 1 + lineAt, treeOpen) - (treeOpen + 1);
+      if (cap < lineAt) from = cap - 1;   // the line break before the caption, as `existing` starts with the one before the line
+    }
+    let to = existing.index + existing[0].length;
+    if (body[from] === "\n") {
+      // (at 0 there is no line before it in the body: lastIndexOf would find this very line break, and call the "{" line blank)
+      const prevStart = from > 0 ? body.lastIndexOf("\n", from - 1) + 1 : 0;
+      const nextEnd = body.indexOf("\n", to + 1);
+      const blankBefore = prevStart > 0 && !/\S/.test(body.slice(prevStart, from));
+      const blankAfter = body[to] === "\n" && nextEnd !== -1 && !/\S/.test(body.slice(to + 1, nextEnd));
+      if (blankBefore && blankAfter) to = nextEnd;
+    }
+    newBody = body.slice(0, from) + body.slice(to);
   }
   return text.slice(0, treeOpen + 1) + newBody + text.slice(treeClose);
 }
 
-// List the shared-focus GROUPS available to link (one entry per file holding shared_focus defs).
-function listAvailableSharedGroups(fileTexts) {
-  const { byFile } = indexSharedFocusDefs(fileTexts);
-  const groups = [];
-  for (const [file, defs] of byFile.entries()) {
-    if (defs.length) groups.push({ file, rootId: defs[0].id, count: defs.length });
+// ===== Shared trees: whole branches, and which countries the game shows them to ====================
+// ⛔ #a-shared-tree-the-game-hides — A `shared_focus = ROOT` LINE IS NOT A BRANCH FOR EVERY COUNTRY ON THE TREE.
+//
+// The game includes the ROOT'S BRANCH — the root and every shared or joint focus whose prerequisite chain reaches it — and
+// only for a country the root's `allow_branch` admits. Nova drew every definition of the root's FILE for every country:
+// Millennium Dawn's generic tree links 9 roots, so Bhutan was shown 158 + 245 focuses where the game shows it 158 (measured
+// 2026-11-28 on the installed MD: the judge answers "no" for Bhutan on all nine), and
+// MD's three joint roots (CZE_SLO, MERCOSUR, Benelux), defined as `joint_focus = {`, were not found at all. Measured on the
+// installed base game and MD: no branch crosses a file, 5 base-game files and 3 MD files hold more than one root, and 12
+// roots of each carry an allow_branch.
+//
+// judgeAllowBranch answers yes / no / maybe for one country from what the files say (see its own note). "no" only when every
+// path is a definite no: a branch the judge cannot rule out is drawn, marked, with what it waits for — never hidden.
+
+/** Every focus id a definition's prerequisite blocks name (an OR inside one block is a list; several blocks are AND). */
+function sharedFocusPrerequisiteIds(block) {
+  const scan = maskPdxNonCode(block);
+  const out = [];
+  for (const pm of scan.matchAll(/(?:^|[^\p{L}\p{N}_.\-])prerequisite[ \t]*=[ \t]*\{([^{}]*)\}/gu)) {
+    for (const fm of pm[1].matchAll(new RegExp("(?:^|[^\\p{L}\\p{N}_.\\-])focus[ \\t]*=[ \\t]*(" + SHARED_FOCUS_ID_RE_SRC + ")", "gu"))) out.push(fm[1]);
   }
-  return groups.sort((a, b) => a.file.localeCompare(b.file));
+  return out;
 }
+
+/**
+ * The shared and joint focus definitions of a set of files, as branches. `fileTexts` is [{file, text, rel?}], highest
+ * priority first as the readers build it. → { defs: Map(id → {id, file, rel, joint, block, prereqs, relPos, allowBranch}),
+ * byFile: Map(file → [ids, in file order]), isRoot(id), branch(id) → [ids], rootsOf(id) → Set(root ids) }.
+ * A root is a definition none of whose prerequisites is another shared or joint focus; one whose prerequisite is a focus
+ * of some country's tree is still a root (externalPrereq — taken only where that tree is).
+ */
+function buildSharedFocusModel(fileTexts) {
+  const { byId, byFile: rawByFile } = indexSharedFocusDefs(fileTexts);
+  const defs = new Map();
+  for (const [id, d] of byId) {
+    let allowBranch = null, relPos = "";
+    for (const st of splitTopLevelPdxStatements(d.block)) {
+      const k = String(st.key || "").toLowerCase();
+      const v = String(st.value || "").trim();
+      if (k === "allow_branch" && v.startsWith("{") && allowBranch == null) allowBranch = v.slice(1, v.lastIndexOf("}"));
+      else if (k === "relative_position_id" && !relPos) relPos = v;
+    }
+    defs.set(id, { id, file: d.file, rel: d.rel || "", joint: !!d.joint, block: d.block, prereqs: sharedFocusPrerequisiteIds(d.block), relPos, allowBranch });
+  }
+  const kids = new Map();
+  for (const d of defs.values()) {
+    for (const p of d.prereqs) {
+      if (p === d.id || !defs.has(p)) continue;
+      if (!kids.has(p)) kids.set(p, []);
+      kids.get(p).push(d.id);
+    }
+  }
+  const byFile = new Map();
+  for (const [file, list] of rawByFile) byFile.set(file, list.map((x) => x.id).filter((id, i, a) => a.indexOf(id) === i && defs.get(id) && defs.get(id).file === file));
+  const isRoot = (id) => { const d = defs.get(id); return !!d && !d.prereqs.some((p) => p !== id && defs.has(p)); };
+  const branchMemo = new Map();
+  const branch = (rootId) => {
+    if (branchMemo.has(rootId)) return branchMemo.get(rootId);
+    const seen = new Set(defs.has(rootId) ? [rootId] : []);
+    const queue = [...seen];
+    while (queue.length) {
+      const x = queue.shift();
+      for (const k of kids.get(x) || []) if (!seen.has(k)) { seen.add(k); queue.push(k); }
+    }
+    const out = [...seen];
+    branchMemo.set(rootId, out);
+    return out;
+  };
+  const rootsOf = (id) => {
+    const out = new Set();
+    const seen = new Set();
+    const queue = [id];
+    while (queue.length) {
+      const x = queue.shift();
+      if (seen.has(x) || !defs.has(x)) continue;
+      seen.add(x);
+      if (isRoot(x)) out.add(x);
+      for (const p of defs.get(x).prereqs) if (defs.has(p) && !seen.has(p)) queue.push(p);
+    }
+    return out;
+  };
+  return { defs, byFile, isRoot, branch, rootsOf };
+}
+
+// ── The allow_branch judge ────────────────────────────────────────────────────────────────────────────────────────
+//
+// judgeAllowBranch(blockText, tag, ctx) → { verdict: "yes" | "no" | "maybe", why }. PURE: everything it needs to know about
+// the mod comes in `ctx` (buildAllowBranchIndex builds one from the layers' script files; {} knows nothing and answers
+// "maybe" for anything that needs the files). It decides:
+//   · tag / original_tag — both the country's own tag at the start of the game;
+//   · OR / AND / an implicit AND / NOT (which is NOR) / always;
+//   · has_dlc — owned, as Nova's tree scoring assumes;
+//   · a scripted trigger `<name> = yes|no` — its body, recursively, depth-limited; a cycle is "maybe";
+//   · has_country_flag = F and is_in_array on a GLOBAL array holding THIS — by every place the layers set that flag or
+//     fill that array (set_country_flag, add_to_array): the flag can hold for the country only if one of them can reach
+//     it. A setter in history/countries/<TAG>, inside a `<TAG> = {` scope, in on_startup, or in a scripted effect called
+//     from those, under limits the judge can evaluate for the scope country, is followed; any other scope change, an
+//     event, a decision, a focus reward, is "maybe" — it can happen in the game;
+//   · has_global_flag and anything else: "maybe", "depends on the game".
+const AB_YES = "yes", AB_NO = "no", AB_MAYBE = "maybe";
+const abAnd = (a, b) => (a === AB_NO || b === AB_NO ? AB_NO : (a === AB_MAYBE || b === AB_MAYBE ? AB_MAYBE : AB_YES));
+const abOr = (a, b) => (a === AB_YES || b === AB_YES ? AB_YES : (a === AB_MAYBE || b === AB_MAYBE ? AB_MAYBE : AB_NO));
+const abNot = (a) => (a === AB_YES ? AB_NO : (a === AB_NO ? AB_YES : AB_MAYBE));
+const AB_MAX_DEPTH = 14;
+// A key that names a country (`GER = { … }`): three characters, a letter first. AND and NOT share the shape and are not countries.
+const abIsTagToken = (k) => /^[A-Z][A-Z0-9]{2}$/.test(String(k || "")) && k !== "AND" && k !== "NOT";
+// THIS / ROOT, alone or as `.id`: in an allow_branch and in a limit, the country being judged.
+const abIsThis = (v) => /^(?:THIS|ROOT)(?:\.id)?$/i.test(String(v || "").trim());
+
+function abLeaf(v, leaf) { return { v, leaves: [leaf] }; }
+function abCombine(parts, mode) {
+  if (!parts.length) return { v: mode === "or" ? AB_MAYBE : AB_YES, leaves: mode === "or" ? [{ kind: "other", text: "an empty OR" }] : [] };
+  const pick = (v) => parts.filter((p) => p.v === v);
+  if (mode === "and") {
+    const no = pick(AB_NO);
+    if (no.length) return { v: AB_NO, leaves: no[0].leaves };
+    const mb = pick(AB_MAYBE);
+    if (mb.length) return { v: AB_MAYBE, leaves: [].concat(...mb.map((p) => p.leaves)) };
+    return { v: AB_YES, leaves: [].concat(...parts.map((p) => p.leaves)) };
+  }
+  const yes = pick(AB_YES);
+  if (yes.length) return { v: AB_YES, leaves: yes[0].leaves };
+  const mb = pick(AB_MAYBE);
+  if (mb.length) return { v: AB_MAYBE, leaves: [].concat(...mb.map((p) => p.leaves)) };
+  return { v: AB_NO, leaves: [].concat(...parts.map((p) => p.leaves)) };
+}
+const abNegateLeaves = (leaves) => leaves.map((l) => Object.assign({}, l, { neg: !l.neg }));
+
+/** Evaluate a trigger block's BODY (the text inside its braces) for the country `X` (null: the scope is not known). */
+function abEvalBody(body, X, ctx, depth, stack, mode = "and") {
+  const parts = [];
+  for (const st of splitTopLevelPdxStatements(body)) {
+    const r = abEvalStatement(st, X, ctx, depth, stack);
+    parts.push(r);
+    // Short-circuit only where the answer is final; the leaves of what was not read are not needed to explain it.
+    if (mode === "and" && r.v === AB_NO) break;
+    if (mode === "or" && r.v === AB_YES) break;
+  }
+  return abCombine(parts, mode);
+}
+
+function abMemo(ctx, key, compute) {
+  if (!ctx.__abMemo) ctx.__abMemo = new Map();
+  if (ctx.__abMemo.has(key)) return ctx.__abMemo.get(key);
+  const cutsBefore = ctx.__abCuts || 0;
+  const r = compute();
+  // A result reached through a cycle that was cut short is only true from inside that cycle: never keep it.
+  if ((ctx.__abCuts || 0) === cutsBefore) ctx.__abMemo.set(key, r);
+  return r;
+}
+function abCut(ctx) { ctx.__abCuts = (ctx.__abCuts || 0) + 1; }
+
+function abEvalStatement(st, X, ctx, depth, stack) {
+  const key = String(st.key || "");
+  const k = key.toLowerCase();
+  const op = String(st.op || "");
+  const val = String(st.value || "").trim();
+  const isBlock = val.startsWith("{");
+  const inner = isBlock ? val.slice(1, val.lastIndexOf("}") > 0 ? val.lastIndexOf("}") : val.length) : "";
+  const short = (s) => (s.length > 60 ? s.slice(0, 57) + "…" : s);
+  const other = (text) => abLeaf(AB_MAYBE, { kind: "other", text: short(text) });
+  if (op !== "=") return other(`${key} ${op} ${val.replace(/\s+/g, " ")}`);
+  if (k === "or") return abEvalBody(inner, X, ctx, depth, stack, "or");
+  if (k === "and") return abEvalBody(inner, X, ctx, depth, stack, "and");
+  if (k === "not") { const r = abEvalBody(inner, X, ctx, depth, stack, "or"); return { v: abNot(r.v), leaves: abNegateLeaves(r.leaves) }; }
+  if (k === "always") {
+    const v = /^yes$/i.test(val) ? AB_YES : (/^no$/i.test(val) ? AB_NO : AB_MAYBE);
+    return abLeaf(v, { kind: "always", text: `always = ${val}` });
+  }
+  if (k === "tag" || k === "original_tag") {
+    const T = val.replace(/"/g, "").toUpperCase();
+    if (!/^[A-Z][A-Z0-9]{1,2}$/.test(T)) return other(`${key} = ${val}`);
+    if (!X) return abLeaf(AB_MAYBE, { kind: "tag", tag: T, unknownScope: true });
+    return abLeaf(T === X ? AB_YES : AB_NO, { kind: "tag", tag: T });
+  }
+  if (k === "has_dlc") return abLeaf(AB_YES, { kind: "dlc", text: `has_dlc = ${val}` });
+  if (k === "has_global_flag") {
+    const f = isBlock ? ((inner.match(/(?:^|\s)flag\s*=\s*([^\s{}]+)/) || [])[1] || inner.trim()) : val;
+    return abLeaf(AB_MAYBE, { kind: "global_flag", flag: f });
+  }
+  if (k === "has_country_flag") {
+    let flag = val, extra = false;
+    if (isBlock) {
+      const sts = splitTopLevelPdxStatements(inner);
+      const fl = sts.find((s) => String(s.key).toLowerCase() === "flag");
+      flag = fl ? String(fl.value || "").trim() : "";
+      extra = sts.some((s) => String(s.key).toLowerCase() !== "flag");
+    }
+    if (!flag || /[@\[\]$]/.test(flag)) return other(`has_country_flag = ${short(val)}`);
+    if (!X) return abLeaf(AB_MAYBE, { kind: "flag", flag, unknownScope: true });
+    const r = abFlagHolds(flag, X, ctx, depth, stack);
+    return extra ? { v: abAnd(r.v, AB_MAYBE), leaves: [Object.assign({}, r.leaves[0], { v: abAnd(r.v, AB_MAYBE), extra: true })] } : r;
+  }
+  if (k === "is_in_array") {
+    const sts = isBlock ? splitTopLevelPdxStatements(inner) : [];
+    let arr = "", value = "";
+    const a = sts.find((s) => String(s.key).toLowerCase() === "array");
+    const vv = sts.find((s) => String(s.key).toLowerCase() === "value");
+    if (a && vv) { arr = String(a.value || "").trim(); value = String(vv.value || "").trim(); }
+    else if (sts.length === 1 && sts[0].op === "=") { arr = String(sts[0].key || ""); value = String(sts[0].value || "").trim(); }
+    if (!/^global\./i.test(arr) || !abIsThis(value)) return abLeaf(AB_MAYBE, { kind: "array", array: arr || "an array", value, other: true });
+    if (!X) return abLeaf(AB_MAYBE, { kind: "array", array: arr, unknownScope: true });
+    return abArrayHolds(arr.replace(/^global\./i, "global."), X, ctx, depth, stack);
+  }
+  const trig = typeof ctx.trigger === "function" ? ctx.trigger(key) : null;
+  if (trig != null && /^(yes|no)$/i.test(val)) {
+    const neg = /^no$/i.test(val);
+    const sk = `trigger:${key}|${X || ""}`;
+    if (stack.has(sk) || depth >= AB_MAX_DEPTH) { abCut(ctx); return abLeaf(AB_MAYBE, { kind: "other", text: `the scripted trigger ${key} (too deep, or it calls itself)` }); }
+    const r = abMemo(ctx, sk, () => { stack.add(sk); try { return abEvalBody(trig, X, ctx, depth + 1, stack, "and"); } finally { stack.delete(sk); } });
+    const v = neg ? abNot(r.v) : r.v;
+    return abLeaf(v, { kind: "trigger", name: key, neg, inner: neg ? abNegateLeaves(r.leaves) : r.leaves });
+  }
+  if (abIsTagToken(key) && isBlock) return other(`${key} = { … } (another country's state)`);
+  return other(isBlock ? `${key} = { … }` : `${key} = ${val}`);
+}
+
+/** Can the country flag `flag` hold for X? Every setter of it in the layers, followed to where it runs. */
+function abFlagHolds(flag, X, ctx, depth, stack) {
+  const setters = typeof ctx.flagSetters === "function" ? ctx.flagSetters(flag) : null;
+  if (setters == null) return abLeaf(AB_MAYBE, { kind: "flag", flag, noIndex: true });
+  if (!setters.length) return abLeaf(AB_NO, { kind: "flag", flag, v: AB_NO, nowhere: true });
+  const sk = `flag:${flag}|${X}`;
+  if (stack.has(sk) || depth >= AB_MAX_DEPTH) { abCut(ctx); return abLeaf(AB_MAYBE, { kind: "flag", flag, v: AB_MAYBE }); }
+  const v = abMemo(ctx, sk, () => {
+    stack.add(sk);
+    try {
+      let best = AB_NO;
+      for (const s of setters) {
+        let r = abSetterState(s, X, ctx, depth + 1, stack).v;
+        if (s.temp) r = abAnd(r, AB_MAYBE);
+        best = abOr(best, r);
+        if (best === AB_YES) break;
+      }
+      if (best === AB_YES && typeof ctx.flagCleared === "function" && ctx.flagCleared(flag)) best = AB_MAYBE;
+      return best;
+    } finally { stack.delete(sk); }
+  });
+  return abLeaf(v, { kind: "flag", flag, v });
+}
+
+/** Can X be in the global array `array`? Every add_to_array of it in the layers. */
+function abArrayHolds(array, X, ctx, depth, stack) {
+  const setters = typeof ctx.arraySetters === "function" ? ctx.arraySetters(array) : null;
+  if (setters == null) return abLeaf(AB_MAYBE, { kind: "array", array, noIndex: true });
+  if (!setters.length) return abLeaf(AB_NO, { kind: "array", array, v: AB_NO, nowhere: true });
+  const sk = `array:${array}|${X}`;
+  if (stack.has(sk) || depth >= AB_MAX_DEPTH) { abCut(ctx); return abLeaf(AB_MAYBE, { kind: "array", array, v: AB_MAYBE }); }
+  const v = abMemo(ctx, sk, () => {
+    stack.add(sk);
+    try {
+      let best = AB_NO;
+      for (const s of setters) {
+        const value = String(s.value || "").trim();
+        const lit = value.replace(/\.id$/i, "").toUpperCase();
+        let r;
+        if (abIsTagToken(lit) && !/^(THIS|ROOT|PREV|FROM)$/.test(lit)) {
+          // A literal country: in the array for X only when it IS X, and then only as surely as the line runs at all.
+          if (lit !== X) continue;
+          r = abSetterState(s, X, ctx, depth + 1, stack).run;
+        } else if (/^THIS(?:\.id)?$/i.test(value)) {
+          r = abSetterState(s, X, ctx, depth + 1, stack).v;
+        } else {
+          const st = abSetterState(s, X, ctx, depth + 1, stack);
+          r = st.run === AB_NO ? AB_NO : AB_MAYBE;
+        }
+        best = abOr(best, r);
+        if (best === AB_YES) break;
+      }
+      if (best === AB_YES && typeof ctx.arrayRemoved === "function" && ctx.arrayRemoved(array)) best = AB_MAYBE;
+      return best;
+    } finally { stack.delete(sk); }
+  });
+  return abLeaf(v, { kind: "array", array, v });
+}
+
+// Where a line runs, walked from the top of its file: { v: does it run at the start of the game with THIS = X,
+// run: does it run at the start of the game at all, cur: the country THIS is when that is a literal tag }.
+const AB_WRAPPERS = new Set(["effect", "hidden_effect", "immediate", "on_actions", "after", "this"]);
+const AB_CHANCE = new Set(["random", "random_list", "option", "while_loop_effect", "for_loop_effect", "for_each_loop", "for_each_scope_loop"]);
+// ⛔ #effect-tooltip-never-runs — what is inside these is shown in a tooltip and never run: abSetterState does not walk into them,
+// so a flag set, a tree loaded or an effect called there never happens. effect_tooltip was taken for a chance (maybe): the base
+// game's load_focus_tree in JUNO_brazil_events.73 (events/TOA_Brazil.txt), inside one, was named in the split's notes of all 280
+// countries on the generic tree. (custom_effect_tooltip takes a localisation key, so it is no wrapper of effects either.)
+const AB_NEVER_RUNS = new Set(["effect_tooltip"]);
+function abBaseState(info, X) {
+  if (info && info.category === "history_country" && info.baseTag) {
+    return { v: X ? (X === info.baseTag ? AB_YES : AB_NO) : AB_MAYBE, run: AB_YES, cur: info.baseTag };
+  }
+  if (info && info.category === "history") return { v: AB_MAYBE, run: AB_YES, cur: null };
+  return { v: AB_MAYBE, run: AB_MAYBE, cur: null };
+}
+function abCond(limitText, who, ctx, depth, stack) {
+  if (limitText == null) return AB_YES;
+  return abEvalBody(limitText, who || null, ctx, depth, stack, "and").v;
+}
+function abStep(st, block, parentKey, X, ctx, depth, stack) {
+  const key = String(block.key || "");
+  const k = key.toLowerCase();
+  const L = block.limitText == null ? null : block.limitText;
+  if (k === "on_startup" && String(parentKey || "").toLowerCase() === "on_actions") return { v: AB_MAYBE, run: AB_YES, cur: null };
+  if (String(parentKey || "").toLowerCase() === "on_actions") return { v: AB_MAYBE, run: AB_MAYBE, cur: null };
+  if (k === "if") {
+    const condX = X ? abCond(L, X, ctx, depth, stack) : AB_MAYBE;
+    const v = abAnd(st.v, condX);
+    const condCur = abCond(L, st.cur, ctx, depth, stack);
+    return { v, run: v === AB_YES ? AB_YES : abAnd(st.run, condCur), cur: st.cur };
+  }
+  if (k === "else_if" || k === "else") {
+    const condX = X ? abCond(L, X, ctx, depth, stack) : AB_MAYBE;
+    return { v: abAnd(abAnd(st.v, condX), AB_MAYBE), run: abAnd(abAnd(st.run, abCond(L, st.cur, ctx, depth, stack)), AB_MAYBE), cur: st.cur };
+  }
+  if (AB_WRAPPERS.has(k)) return st;
+  if (AB_CHANCE.has(k) || /^\d+$/.test(key) && String(parentKey || "").toLowerCase() === "random_list") {
+    return { v: abAnd(st.v, AB_MAYBE), run: abAnd(st.run, AB_MAYBE), cur: st.cur };
+  }
+  if (/^\d{1,4}\.\d{1,2}\.\d{1,2}$/.test(key)) return { v: abAnd(st.v, AB_MAYBE), run: abAnd(st.run, AB_MAYBE), cur: st.cur };   // a dated history block
+  if (abIsTagToken(key) && (typeof ctx.isTag !== "function" || ctx.isTag(key))) {
+    // `GER = { … }`: THIS becomes GER whenever the line above runs at all, under the block's own limit (judged for GER).
+    const cond = abCond(L, key, ctx, depth, stack);
+    const run = abAnd(st.run, cond);
+    return { v: X ? (X === key ? run : AB_NO) : AB_MAYBE, run, cur: key };
+  }
+  if (k === "every_country" || k === "every_other_country") {
+    const condX = X ? abCond(L, X, ctx, depth, stack) : AB_MAYBE;
+    let v = abAnd(st.run, condX);
+    if (k === "every_other_country") v = abAnd(v, abNot(st.v));
+    return { v, run: v === AB_YES ? AB_YES : (L == null ? st.run : abAnd(st.run, AB_MAYBE)), cur: null };
+  }
+  if (/^(?:every|random|all)_[a-z_]*country$/.test(k) || k === "random_country") {
+    const condX = X ? abCond(L, X, ctx, depth, stack) : AB_MAYBE;
+    return { v: abAnd(abAnd(st.run, condX), AB_MAYBE), run: abAnd(st.run, AB_MAYBE), cur: null };
+  }
+  // Any other block: a scope we cannot follow (ROOT, FROM, capital_scope, a state, a variable…) or a wrapper we do not know.
+  const run = abAnd(st.run, AB_MAYBE);
+  return { v: X ? run : AB_MAYBE, run, cur: null };
+}
+
+/** The state AT a setter or call site: its file's base, or — inside a scripted effect — every place that effect is called. */
+function abSetterState(s, X, ctx, depth, stack) {
+  const info = typeof ctx.fileInfo === "function" ? ctx.fileInfo(s.file) : null;
+  const chain = typeof ctx.chainAt === "function" ? ctx.chainAt(s.file, s.index) : null;
+  if (!info || !chain) return { v: AB_MAYBE, run: AB_MAYBE, cur: null };
+  let st = abBaseState(info, X);
+  let i = 0;
+  if (info.category === "scripted_effects" && chain.length) {
+    st = abEffectState(chain[0].key, X, ctx, depth, stack);
+    i = 1;
+  }
+  for (; i < chain.length; i++) {
+    if (AB_NEVER_RUNS.has(String(chain[i].key || "").toLowerCase())) return { v: AB_NO, run: AB_NO, cur: null };   // #effect-tooltip-never-runs
+    st = abStep(st, chain[i], i ? chain[i - 1].key : "", X, ctx, depth, stack);
+  }
+  return st;
+}
+
+/** A scripted effect's body runs wherever `<name> = yes` is written: the state there, any of them. */
+function abEffectState(name, X, ctx, depth, stack) {
+  const sk = `effect:${name}|${X || ""}`;
+  if (stack.has(sk) || depth >= AB_MAX_DEPTH) { abCut(ctx); return { v: AB_MAYBE, run: AB_MAYBE, cur: null }; }
+  return abMemo(ctx, sk, () => {
+    const sites = typeof ctx.callSites === "function" ? ctx.callSites(name) : [];
+    // Called from nowhere Nova reads: it may still run (a GUI, a console), so it is not ruled out.
+    if (!sites || !sites.length) return { v: AB_MAYBE, run: AB_MAYBE, cur: null };
+    stack.add(sk);
+    try {
+      let v = AB_NO, run = AB_NO, cur, same = true;
+      for (const site of sites) {
+        const st = abSetterState(site, X, ctx, depth + 1, stack);
+        v = abOr(v, st.v);
+        run = abOr(run, st.run);
+        if (cur === undefined) cur = st.cur; else if (cur !== st.cur) same = false;
+      }
+      return { v, run, cur: same && cur ? cur : null };
+    } finally { stack.delete(sk); }
+  });
+}
+
+/** Plain words for a verdict: what decided it. `who(tag)` names a country ("Jordan (JOR)"); the tag alone by default. */
+function abWhy(r, X, who = (t) => t) {
+  const flat = [];
+  const walk = (leaves, via) => {
+    for (const l of leaves || []) {
+      if (l.kind === "trigger") walk(l.inner, l.name);
+      else flat.push(Object.assign({ via }, l));
+    }
+  };
+  walk(r.leaves, "");
+  const list = (xs, n = 6) => (xs.length > n ? xs.slice(0, n).join(", ") + ` and ${xs.length - n} more` : xs.join(", "));
+  const uniq = (xs) => [...new Set(xs)];
+  const via = (l) => (l.via ? ` (${l.via})` : "");
+  // ⛔ #a-reason-names-countries-by-name — a country is named as the page names it, "Jordan (JOR)" (`who`), never by its tag alone: the
+  // 🔗 Shared tree dialog said "names only other countries (JOR, IRQ, … and 5 more), not NEP". A flag or an array keeps its script name.
+  const W = who(X);
+  const nameList = (ls) => list(uniq(ls.map((l) => l.tag)).map((t) => who(t)));
+  if (r.v === AB_NO) {
+    const tags = flat.filter((l) => l.kind === "tag" && !l.neg && l.tag !== X);
+    if (tags.length && tags.length === flat.filter((l) => !l.neg).length) return `its condition names only other countries — ${nameList(tags)} — not ${W}`;
+    const excl = flat.find((l) => l.kind === "tag" && l.neg && l.tag === X);
+    if (excl) return `its condition leaves ${W} out${via(excl)}`;
+    const fl = flat.find((l) => l.kind === "flag" && !l.neg);
+    if (fl) return fl.nowhere ? `the country flag ${fl.flag} is set nowhere in the mod's files${via(fl)}` : `the country flag ${fl.flag} is never set for ${W}${via(fl)}`;
+    const ar = flat.find((l) => l.kind === "array" && !l.neg);
+    if (ar) return ar.nowhere ? `nothing fills ${ar.array}${via(ar)}` : `${W} is never put in ${ar.array}${via(ar)}`;
+    const al = flat.find((l) => l.kind === "always");
+    if (al) return `its condition is ${al.text}${via(al)}`;
+    if (tags.length) return `its condition names other countries: ${nameList(tags)}`;
+    return "its condition is never true for " + W;
+  }
+  if (r.v === AB_MAYBE) {
+    const words = uniq(flat.filter((l) => l.kind !== "tag" && l.kind !== "dlc" && l.kind !== "always" || l.unknownScope).map((l) => {
+      if (l.kind === "global_flag") return `the global flag ${l.flag}`;
+      if (l.kind === "flag") return l.noIndex ? `the country flag ${l.flag}` : `the country flag ${l.flag} (set during the game)`;
+      if (l.kind === "array") return l.other ? `${l.array} holding ${l.value || "a value"}` : `${l.array}`;
+      if (l.kind === "tag") return `which country it is`;
+      return l.text;
+    }));
+    return "depends on the game: " + (words.length ? list(words, 3) : "a condition Nova cannot read");
+  }
+  const named = flat.find((l) => l.kind === "tag" && !l.neg && l.tag === X);
+  if (named) return `its condition names ${W}${via(named)}`;
+  const fl = flat.find((l) => l.kind === "flag" && !l.neg);
+  if (fl) return `the country flag ${fl.flag} is set for ${W} at the start of the game${via(fl)}`;
+  const ar = flat.find((l) => l.kind === "array" && !l.neg);
+  if (ar) return `${W} is put in ${ar.array} at the start of the game${via(ar)}`;
+  const ex = flat.filter((l) => l.kind === "tag" && l.neg);
+  if (ex.length) return `its condition leaves out only other countries: ${nameList(ex)}`;
+  return flat.length ? "its condition always holds" : "it has no condition";
+}
+
+/**
+ * Which countries the game shows a shared/joint root's branch to. `blockText` is the root's allow_branch — its body, the
+ * braced block, or `allow_branch = { … }`; empty or null means the root has none (every country on the tree sees it).
+ * Pure: see the note above for what it decides and what `ctx` carries. `opts.who(tag)` names a country in `why` ("Nepal (NEP)").
+ */
+function judgeAllowBranch(blockText, tag, ctx = {}, opts = {}) {
+  const X = String(tag || "").trim().toUpperCase();
+  let body = blockText == null ? "" : String(blockText);
+  const head = /^\s*allow_branch\s*=\s*/i.exec(body);
+  if (head) body = body.slice(head[0].length);
+  const t = body.trim();
+  if (t.startsWith("{")) body = t.slice(1, t.lastIndexOf("}") > 0 ? t.lastIndexOf("}") : t.length);
+  if (!maskPdxNonCode(body).trim()) return { verdict: AB_YES, why: "it has no allow_branch: every country on the tree sees it" };
+  if (!X) return { verdict: AB_MAYBE, why: "no country was named" };
+  const c = ctx || {};
+  const r = abEvalBody(body, X, c, 0, new Set(), "and");
+  return { verdict: r.v, why: abWhy(r, X, opts && typeof opts.who === "function" ? opts.who : undefined) };
+}
+
+/**
+ * The index judgeAllowBranch reads about a mod: scripted triggers and effects, and every country-flag setter, global-array
+ * setter and scripted-effect call in the script files that load. PURE apart from `read`.
+ *
+ * `files`: [{ rel, text? }] — every common/, events/ and history/ .txt that loads, in load order (lowest priority first),
+ * `rel` relative to its root; `read(file)` returns a file's text when `text` is not given (the server reads 180 MB of
+ * Millennium Dawn + base game once and keeps only offsets). `tags`: the country tags that load (optional), so a block
+ * named like a tag is taken for a country scope only when it is one.
+ */
+function buildAllowBranchIndex({ files, read, tags } = {}) {
+  const list = (files || []).map((f, i) => {
+    const rel = String(f.rel || "").replace(/\\/g, "/").replace(/^\/+/, "");
+    const low = rel.toLowerCase();
+    let category = "other", baseTag = "";
+    if (low.startsWith("history/countries/")) {
+      category = "history_country";
+      const m = /^([A-Za-z][A-Za-z0-9]{2})/.exec(rel.split("/").pop());
+      baseTag = m ? m[1].toUpperCase() : "";
+      if (!baseTag) category = "history";
+    } else if (low.startsWith("history/")) category = "history";
+    else if (low.startsWith("common/scripted_effects/")) category = "scripted_effects";
+    else if (low.startsWith("common/scripted_triggers/")) category = "scripted_triggers";
+    else if (low.startsWith("common/on_actions/")) category = "on_actions";
+    return { i, rel, category, baseTag, src: f };
+  });
+  const textOf = (f) => {
+    if (f.src.text != null) return String(f.src.text);
+    try { return String(read(f.src) || ""); } catch (_) { return ""; }
+  };
+  const blankComments = (t) => t.replace(/#[^\n]*/g, (c) => " ".repeat(c.length));
+  // ⛔ #a-focus-cache-keeps-every-mod — every name and body the index keeps is a copy of its own (keptString): "keeps only offsets"
+  // was not true while each flag name, effect name and trigger body was a view into its whole file, which kept every script file
+  // that sets a flag alive in the server's cache.
+  const own = (s) => keptString(s);
+  const triggers = new Map();
+  const effects = new Map();
+  // Pass 1: names. Later files overwrite earlier ones (a higher layer's definition of a name is the one that is used).
+  for (const f of list) {
+    if (f.category !== "scripted_triggers" && f.category !== "scripted_effects") continue;
+    const text = textOf(f);
+    for (const st of splitTopLevelPdxStatements(text)) {
+      const v = String(st.value || "").trim();
+      if (!st.key || !v.startsWith("{")) continue;
+      if (f.category === "scripted_triggers") triggers.set(own(st.key), own(v.slice(1, v.lastIndexOf("}") > 0 ? v.lastIndexOf("}") : v.length)));
+      else effects.set(own(st.key), f.i);
+    }
+  }
+  // Pass 2: setters and calls, by offset.
+  const flagSet = new Map(), flagClr = new Set(), arrAdd = new Map(), arrRem = new Set(), calls = new Map();
+  const push = (m, k, v) => { k = own(k); if (!m.has(k)) m.set(k, []); m.get(k).push(v); };
+  const reFlag = /(?<![\p{L}\p{N}_.\-:@])(set_country_flag|clr_country_flag)[ \t\r\n]*=[ \t\r\n]*(\{|[^\s{}]+)/gu;
+  const reArr = /(?<![\p{L}\p{N}_.\-:@])(add_to_array|remove_from_array|clear_array)[ \t\r\n]*=[ \t\r\n]*\{/gu;
+  const reCall = /(?<![\p{L}\p{N}_.\-:@])([A-Za-z_][\p{L}\p{N}_.\-]*)[ \t\r\n]*=[ \t\r\n]*yes(?![\p{L}\p{N}_])/gu;
+  // #a-country-gets-its-own-tree (S5) — every place a script asks which tree a country has, or gives it one: what a country's own
+  // tree changes besides the tree (has_focus_tree = <the tree it had> stops being true; load_focus_tree = <it> takes it back).
+  const treeRefs = new Map();
+  const reTree = /(?<![\p{L}\p{N}_.\-:@])(has_focus_tree|load_focus_tree)[ \t\r\n]*=[ \t\r\n]*(\{|[^\s{}#]+)/gu;
+  const blockAt = (scan, open) => { const close = matchBraceForward(scan, open); return close === -1 ? scan.slice(open + 1) : scan.slice(open + 1, close); };
+  for (const f of list) {
+    const text = textOf(f);
+    if (!text) continue;
+    const scan = blankComments(text);
+    let m;
+    if (scan.indexOf("focus_tree") !== -1) {
+      reTree.lastIndex = 0;
+      while ((m = reTree.exec(scan)) !== null) {
+        let id = m[2];
+        if (id === "{") id = (/(?:^|\s)tree[ \t\r\n]*=[ \t\r\n]*([^\s{}#]+)/.exec(blockAt(scan, m.index + m[0].length - 1)) || [])[1] || "";
+        id = id.replace(/"/g, "");
+        if (id) push(treeRefs, id, { file: f.i, index: m.index, kind: m[1] === "has_focus_tree" ? "has" : "load" });
+      }
+    }
+    reFlag.lastIndex = 0;
+    while ((m = reFlag.exec(scan)) !== null) {
+      if (m[2] === "{") {
+        const body = blockAt(scan, m.index + m[0].length - 1);
+        const fl = (/(?:^|\s)flag[ \t\r\n]*=[ \t\r\n]*([^\s{}]+)/.exec(body) || [])[1];
+        if (!fl) continue;
+        if (m[1] === "set_country_flag") push(flagSet, fl, { file: f.i, index: m.index, temp: /(?:^|\s)days[ \t\r\n]*=/.test(body) });
+        else flagClr.add(own(fl));
+      } else if (m[1] === "set_country_flag") push(flagSet, m[2], { file: f.i, index: m.index, temp: false });
+      else flagClr.add(own(m[2]));
+    }
+    reArr.lastIndex = 0;
+    while ((m = reArr.exec(scan)) !== null) {
+      const body = blockAt(scan, m.index + m[0].length - 1);
+      const sts = splitTopLevelPdxStatements(body);
+      let arr = "", value = "";
+      const a = sts.find((s) => String(s.key).toLowerCase() === "array");
+      const vv = sts.find((s) => String(s.key).toLowerCase() === "value");
+      if (a) { arr = String(a.value || "").trim(); value = vv ? String(vv.value || "").trim() : ""; }
+      else if (sts.length) { arr = String(sts[0].key || ""); value = String(sts[0].value || "").trim(); }
+      if (!/^global\./i.test(arr)) continue;
+      arr = arr.replace(/^global\./i, "global.");
+      if (m[1] === "add_to_array") push(arrAdd, arr, { file: f.i, index: m.index, value: own(value) });
+      else arrRem.add(own(arr));
+    }
+    if (effects.size) {
+      reCall.lastIndex = 0;
+      while ((m = reCall.exec(scan)) !== null) if (effects.has(m[1])) push(calls, m[1], { file: f.i, index: m.index });
+    }
+  }
+  // Block trees, built the first time a file's chain is asked for.
+  const trees = new Map();
+  const treeOf = (fi) => {
+    if (trees.has(fi)) return trees.get(fi);
+    if (trees.size >= 96) trees.delete(trees.keys().next().value);   // a few files' text at a time, never the whole mod
+    const f = list[fi];
+    const text = f ? textOf(f) : "";
+    const scan = maskPdxNonCode(text);
+    const blocks = [];
+    const stack = [];
+    for (let i = 0; i < scan.length; i++) {
+      const ch = scan[i];
+      if (ch === "{") {
+        let j = i - 1;
+        while (j >= 0 && /\s/.test(scan[j])) j--;
+        let key = "";
+        if (j >= 0 && (scan[j] === "=" || scan[j] === ">" || scan[j] === "<")) {
+          j--;
+          while (j >= 0 && (scan[j] === "=" || scan[j] === ">" || scan[j] === "<")) j--;
+          while (j >= 0 && /\s/.test(scan[j])) j--;
+          let e = j + 1;
+          while (j >= 0 && !/[\s{}=<>]/.test(scan[j])) j--;
+          key = own(scan.slice(j + 1, e).replace(/^﻿/, ""));   // not a view into `scan`, which the tree would then keep beside `text`
+        }
+        const b = { key, open: i, close: scan.length, parent: stack.length ? stack[stack.length - 1] : -1, limit: -1 };
+        blocks.push(b);
+        const idx = blocks.length - 1;
+        if (b.parent !== -1 && key.toLowerCase() === "limit" && blocks[b.parent].limit === -1) blocks[b.parent].limit = idx;
+        stack.push(idx);
+      } else if (ch === "}") {
+        const idx = stack.pop();
+        if (idx !== undefined) blocks[idx].close = i;
+      }
+    }
+    const t = { text, blocks };
+    trees.set(fi, t);
+    return t;
+  };
+  const chainAt = (fi, index) => {
+    const t = treeOf(fi);
+    const bs = t.blocks;
+    let lo = 0, hi = bs.length - 1, at = -1;
+    while (lo <= hi) { const mid = (lo + hi) >> 1; if (bs[mid].open < index) { at = mid; lo = mid + 1; } else hi = mid - 1; }
+    while (at !== -1 && !(bs[at].open < index && bs[at].close > index)) at = bs[at].parent;
+    const out = [];
+    for (let b = at; b !== -1; b = bs[b].parent) {
+      const blk = bs[b];
+      const lim = blk.limit !== -1 ? bs[blk.limit] : null;
+      out.push({ key: blk.key, limitText: lim ? t.text.slice(lim.open + 1, lim.close) : null });
+    }
+    return out.reverse();
+  };
+  // The blocks around an offset, outermost first, each with its body as the file has it (comments and all): what a note about a
+  // line needs to read the conditions beside it (#a-country-gets-its-own-tree). `open`/`close` are offsets in the file.
+  const blockChainAt = (fi, index) => {
+    const t = treeOf(fi);
+    const bs = t.blocks;
+    let lo = 0, hi = bs.length - 1, at = -1;
+    while (lo <= hi) { const mid = (lo + hi) >> 1; if (bs[mid].open < index) { at = mid; lo = mid + 1; } else hi = mid - 1; }
+    while (at !== -1 && !(bs[at].open < index && bs[at].close > index)) at = bs[at].parent;
+    const out = [];
+    for (let b = at; b !== -1; b = bs[b].parent) out.push({ key: bs[b].key, open: bs[b].open, close: bs[b].close, body: t.text.slice(bs[b].open + 1, bs[b].close) });
+    return out.reverse();
+  };
+  const tagSet = tags ? new Set([...tags].map((x) => String(x).toUpperCase())) : null;
+  return {
+    trigger: (name) => (triggers.has(name) ? triggers.get(name) : null),
+    flagSetters: (flag) => flagSet.get(flag) || [],
+    flagCleared: (flag) => flagClr.has(flag),
+    arraySetters: (arr) => arrAdd.get(String(arr).replace(/^global\./i, "global.")) || [],
+    arrayRemoved: (arr) => arrRem.has(String(arr).replace(/^global\./i, "global.")),
+    callSites: (name) => calls.get(name) || [],
+    fileInfo: (fi) => list[fi] || null,
+    chainAt,
+    blockChainAt,
+    treeRefs: (id) => treeRefs.get(String(id)) || [],
+    isTag: tagSet ? (t) => tagSet.has(String(t).toUpperCase()) : undefined,
+    counts: { files: list.length, triggers: triggers.size, effects: effects.size, flagSetters: [...flagSet.values()].reduce((n, a) => n + a.length, 0), arraySetters: [...arrAdd.values()].reduce((n, a) => n + a.length, 0), calls: [...calls.values()].reduce((n, a) => n + a.length, 0), treeRefs: [...treeRefs.values()].reduce((n, a) => n + a.length, 0) },
+  };
+}
+
+/** The roots a root's branch is placed relative to: a focus of the branch whose relative_position_id is a focus of ANOTHER branch
+ *  (Millennium Dawn's POTEF001 sits relative to USoE001). Linked without that root, those focuses are drawn out of place. */
+function sharedRootPlacedRelativeTo(model, rootId) {
+  const members = model.branch(rootId);
+  const inBranch = new Set(members);
+  const out = new Set();
+  for (const id of members) {
+    const m = model.defs.get(id);
+    if (!m || !m.relPos || inBranch.has(m.relPos) || !model.defs.has(m.relPos)) continue;
+    for (const r of model.rootsOf(m.relPos)) if (r !== rootId) out.add(r);
+  }
+  return [...out];
+}
+
+// List the shared/joint ROOTS available to link — not files (#a-shared-tree-the-game-hides): a link names one root and the
+// game includes that root's branch, so a file holding two roots offers two. `count` (= focusCount) is the branch's size.
+// opts.judge(def) → {verdict, why}: whether the game shows the branch to the country the list is for.
+function listAvailableSharedGroups(fileTexts, opts = {}) {
+  const model = buildSharedFocusModel(fileTexts);
+  const groups = [];
+  for (const [file, ids] of model.byFile) {
+    for (const id of ids) {
+      if (!model.isRoot(id)) continue;
+      const d = model.defs.get(id);
+      const members = model.branch(id);
+      const ext = d.prereqs.filter((p) => !model.defs.has(p));
+      const j = typeof opts.judge === "function" ? opts.judge(d) : null;
+      groups.push({
+        file, relPath: d.rel || "", rootId: id, joint: d.joint, count: members.length, focusCount: members.length,
+        verdict: j && j.verdict ? j.verdict : "", why: j && j.why ? j.why : "",
+        placedRelativeTo: sharedRootPlacedRelativeTo(model, id), externalPrereq: ext.length > 0, externalPrereqIds: ext,
+      });
+    }
+  }
+  return groups.sort((a, b) => a.file.localeCompare(b.file));   // stable: a file's roots stay in file order
+}
+
+// ── Nova's own copy of a tree for one country (#generic-tree-list; written by the split, S4) ─────────────────────────
+// The ONE definition of the marker line the copy carries first, so the list that reads it and the copier that writes it
+// cannot drift apart. A file "is a country's Nova copy" when it carries this line for that tag AND its tree's country block
+// still names exactly that tag; "an unassigned copy" when the block names nobody (after Back to generic).
+function novaCountryCopyMarker({ name, tag, sourceTreeId, sourceRel, date } = {}) {
+  return `# Nova: ${name}'s (${tag}) own copy of ${sourceTreeId} from ${sourceRel}, made ${date}. It does not follow later changes to that tree.`;
+}
+function readNovaCountryCopyMarker(text) {
+  const m = /^[ \t]*#[ \t]*Nova:[ \t]*(.*?)'s \(([A-Z][A-Z0-9]{1,2})\) own copy of (\S+) from (.+?), made (\d{4}-\d{2}-\d{2})\./m.exec(String(text || "").replace(/^\uFEFF/, ""));
+  return m ? { name: m[1], tag: m[2], sourceTreeId: m[3], sourceRel: m[4], date: m[5] } : null;
+}
+/** Every tag a tree's `country = { … }` block names (tag / original_tag, anywhere in it), upper-case. */
+function countryBlockTagSet(countryBlock) {
+  const out = new Set();
+  for (const m of String(countryBlock || "").matchAll(/\b(?:original_)?tag\s*=\s*"?([A-Za-z][A-Za-z0-9]{1,2})"?(?![A-Za-z0-9_])/g)) out.add(m[1].toUpperCase());
+  return out;
+}
+
+/** A focus_tree's own focuses (the `focus = {` at its first level) and its `shared_focus = ROOT` links. `block` is the
+ *  tree's braced block with comments removed, as extractFocusTreeCountries holds it. */
+function focusTreeOwnFocusesAndLinks(block) {
+  let depth = 0, focuses = 0;
+  const links = [];
+  const re = new RegExp("\\{|\\}|(?<![\\p{L}\\p{N}_.\\-:@])(focus|shared_focus)[ \\t\\r\\n]*=[ \\t\\r\\n]*(\\{|" + SHARED_FOCUS_ID_RE_SRC + ")", "gu");
+  let m;
+  while ((m = re.exec(String(block || ""))) !== null) {
+    if (m[0] === "{") { depth++; continue; }
+    if (m[0] === "}") { depth--; continue; }
+    const opens = m[2] === "{";
+    if (depth === 1) {
+      if (m[1] === "focus" && opens) focuses++;
+      else if (m[1] === "shared_focus" && !opens) links.push(m[2]);
+    }
+    if (opens) depth++;
+  }
+  return { focuses, links: [...new Set(links)] };
+}
+/** The ids of a focus_tree's own focuses (the `focus = {` at its first level), `block` as focusTreeOwnFocusesAndLinks takes it. */
+function focusTreeOwnFocusIds(block) {
+  const text = String(block || "");
+  const ids = [];
+  let depth = 0;
+  const re = /\{|\}|(?<![\p{L}\p{N}_.\-:@])focus[ \t\r\n]*=[ \t\r\n]*\{/gu;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    if (m[0] === "{") { depth++; continue; }
+    if (m[0] === "}") { depth--; continue; }
+    if (depth === 1) {
+      const open = m.index + m[0].length - 1;
+      const close = matchBraceForward(text, open);
+      const body = close === -1 ? text.slice(open + 1) : text.slice(open + 1, close);
+      const st = splitTopLevelPdxStatements(body).find((s) => String(s.key).toLowerCase() === "id");
+      if (st && String(st.value || "").trim()) ids.push(String(st.value).trim());
+    }
+    depth++;
+  }
+  return ids;
+}
+
+/** The tags scoreFocusTreeCountryBlock can score a tree differently for: every token a `tag =` / `original_tag =` in its rule
+ *  names, and the tree's implied (prefix) tag. For any OTHER tag the score is the rule's base — what an empty tag gets — so
+ *  a list of 400 countries scores each tree's rule a handful of times instead of 400. Upper-case. */
+function focusTreeScoreCandidates(countryBlock, impliedTag) {
+  const out = new Set();
+  for (const m of String(countryBlock || "").matchAll(/\b(?:original_)?tag\s*=\s*"?([A-Za-z0-9_]+)/gi)) out.add(m[1].toUpperCase());
+  if (impliedTag) out.add(String(impliedTag).toUpperCase());
+  return out;
+}
+
+// ── ⛔ #a-country-gets-its-own-tree (S4) — ONE COPIER FOR A COUNTRY'S OWN TREE AND FOR + New Tree / Copy Generic Tree ─────────
+//
+// HOI4 needs every focus id and every tree id to be unique across all that loads (vanilla 11,191 ids, Millennium Dawn 26,245,
+// no duplicate), so a copy of a tree is a NEW tree: each focus renamed, every reference to it renamed with it, a tree id of its
+// own. buildCountryTreeCopy makes that copy of ONE tree of a file, as text, and nothing else:
+//   · only that tree's block, brace-matched on a copy with comments and strings masked; nothing else of the file comes along;
+//   · `marker` as the first line; `id = newTreeId`; the country block REPLACED whole, since the file is new and Nova's (the tag's
+//     own rule, or `country = { factor = 0 }` with no tag: a tree for the owner dialog to give); `default = no`;
+//   · each `shared_focus = ROOT` line taken out, with the comment lines directly above it (its caption), unless ROOT is kept —
+//     keepRoots, and forcedRoots: a root whose branch a focus of the copy names. A prerequisite into a branch the tree no longer
+//     links can never be met, and nothing in the file says so;
+//   · every own focus id → prefix + id where a key names it AS A FOCUS: TREE_COPY_FOCUS_REF_KEYS, `target` inside a `shortcut`,
+//     and the focus's own `id` (only that one: an `inlay_window` or an event has an `id` too); `has_focus_tree = sourceTreeId` →
+//     newTreeId. A word that only equals a focus id — an idea named after its focus, a loc key, a tech-bonus label — stays;
+//   · one line ending, `eol`, throughout.
+// Which keys name a tree's OWN focus — MEASURED 2026-11-28 over the 71 fallback and group trees the base game, every Workshop
+// item and every mod a .mod file names in either Paradox mod folder start a country with (each tree once): focus 14,113 · id
+// 8,952 · relative_position_id 7,212 · has_completed_focus 1,621 · unlock_national_focus 76 · complete_national_focus 24 ·
+// target in a shortcut 11. Equal to a focus id but NOT a reference to one, so left alone: name in add_tech_bonus (285),
+// add_doctrine_cost_reduction (28), add_mastery_bonus (12), shortcut (7) and add_daily_mastery (1) — loc keys; add_ideas (80),
+// remove_idea (8), idea (2), add_idea (1) — ideas; icon (18) — sprites; localization (4), text (1), character (2), load_oob,
+// set_cosmetic_tag, modifier (3), add_country_leader_trait. uncomplete_national_focus and has_focus_tree name an own focus or the
+// tree in none of the 71 and are covered all the same: the game reads them as it reads the others. No id was quoted.
+const TREE_COPY_FOCUS_REF_KEYS = ["focus", "relative_position_id", "has_completed_focus", "complete_national_focus", "uncomplete_national_focus", "unlock_national_focus"];
+const TREE_COPY_TOKEN = "[\\p{L}\\p{N}_.\\-:@]";
+const treeCopyEolOf = (text) => (String(text || "").indexOf("\r\n") !== -1 ? "\r\n" : "\n");
+
+/** The focus_tree block of `text` whose own `id` is `treeId`: { start (of the word focus_tree), open, close, unclosed }, offsets
+ *  into `text`, or null. Clausewitz closes a block at the end of the file (#ideas-file-missing-its-last-brace), so a tree whose
+ *  last brace is missing ends there (`unclosed`). */
+function findFocusTreeBlock(text, treeId) {
+  const src = String(text || "");
+  const scan = maskPdxNonCode(src);
+  const re = new RegExp(`(^|[^\\p{L}\\p{N}_.\\-:@])focus_tree[ \\t\\r\\n]*=[ \\t\\r\\n]*\\{`, "gu");
+  let m;
+  while ((m = re.exec(scan)) !== null) {
+    const start = m.index + m[1].length;
+    const open = scan.indexOf("{", start);
+    let close = matchBraceForward(scan, open);
+    const unclosed = close === -1;
+    if (unclosed) close = src.length;
+    const idSt = splitTopLevelPdxStatements(scan.slice(open + 1, close)).find((s) => String(s.key).toLowerCase() === "id");
+    if (idSt && String(idSt.value || "").trim() === treeId) return { start, open, close, unclosed };
+    if (unclosed) return null;
+    re.lastIndex = close + 1;
+  }
+  return null;
+}
+
+/** The country block a tree Nova made carries (LF, a tab per level, at the indentation of a tree's header): its country's own
+ *  rule — it scores 100 for that tag and nothing for any other — or, with no tag, nobody's (`factor = 0`), a tree for the owner
+ *  dialog to give. ONE text, for the copy, for a copy given back (S5 reuse) and for Back to generic (S6). */
+function novaTreeCountryBlock(tag) {
+  const T = String(tag || "").trim().toUpperCase();
+  return T ? `country = {\n\t\tfactor = 0\n\t\tmodifier = {\n\t\t\tadd = 100\n\t\t\ttag = ${T}\n\t\t}\n\t}` : "country = { factor = 0 }";
+}
+/** The marker line of a copy that is not one country's (+ New Tree, Copy Generic Tree): a tree for the owner dialog to give.
+ *  Deliberately not readNovaCountryCopyMarker's shape, so the list never takes it for a country's copy. */
+/** Today as YYYY-MM-DD on the modder's clock, for a copy's marker line: toISOString gives the UTC date, so a copy made at 00:16
+ *  local time in a zone two hours ahead of UTC said it was made the day before (#a-copy-says-the-day-it-was-made). */
+function localDateYmd(d = new Date()) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+function novaTreeCopyMarker({ sourceTreeId, sourceRel, date } = {}) {
+  return `# Nova: a copy of ${sourceTreeId} from ${sourceRel}, made ${date}, for you to give to a country. It does not follow later changes to that tree.`;
+}
+// ⛔ #a-names-file-is-not-the-editors — the line under the header of a localisation file a tree copy wrote: the focus editor never
+// takes such a file as the file it adds new names to (/api/localization/status, syncLocalizationTargetFromStatus).
+const NOVA_NAMES_MARKER_RE = /^[ \t]*#[ \t]*Nova: names for\b/m;
+const novaNamesMarkerLine = (relTree) => `# Nova: names for ${relTree}`;
+/** Whether the first lines of a localisation file carry that marker. Reads 2 KB, never the whole file. */
+function isNovaNamesFile(abs) {
+  let fd = null;
+  try {
+    fd = fs.openSync(abs, "r");
+    const buf = Buffer.alloc(2048);
+    const n = fs.readSync(fd, buf, 0, buf.length, 0);
+    const head = buf.slice(0, n).toString("utf8").replace(/^\uFEFF/, "").split(/\r?\n/).slice(0, 6).join("\n");
+    return NOVA_NAMES_MARKER_RE.test(head);
+  } catch (_) {
+    return false;
+  } finally {
+    if (fd !== null) { try { fs.closeSync(fd); } catch (_) { /* a descriptor the OS takes back */ } }
+  }
+}
+/** A localisation file a tree copy writes: BOM, `l_<lang>:` first, the names marker, then ` KEY:0 "VALUE"` lines; `entries` are
+ *  [{key, value}] with the value as it should read (escaped here) or [{key, raw}] written as it is (an alias `$id$`). */
+function buildTreeCopyLocFile({ lang, relTree, entries, eol = "\n" }) {
+  const lines = [`l_${lang}:`, novaNamesMarkerLine(relTree)];
+  for (const e of entries || []) lines.push(` ${e.key}:0 "${e.raw != null ? e.raw : escapeLocalizationValue(e.value)}"`);
+  return "\uFEFF" + lines.join(eol) + eol;
+}
+
+/**
+ * The copy itself (see the note above). PURE.
+ * opts: { sourceTreeId, tag ("" = no country: factor 0), newTreeId, prefix (ids become prefix + id, so it ends in "_"),
+ *         keepRoots: [root ids], eol ("\r\n" | "\n"; default the source's), marker (the first line, "" for none),
+ *         sharedRootsOf(id) → iterable of the root ids whose branch holds that shared/joint focus, or null when it is none }.
+ * → { text, treeId, prefix, eol, renames: Map(old id → new id), ownFocuses, copyFocuses, links, keptRoots, droppedRoots,
+ *     forcedRoots: [{rootId, refs:[{key, id, in}]}], outsideRefs: [{key, id, in}] (names neither the copy's focus nor a branch of
+ *     a root the source links: another tree's focus, or nothing at all — as it did in the source) }.
+ */
+function buildCountryTreeCopy(sourceText, opts = {}) {
+  const src = String(sourceText == null ? "" : sourceText).replace(/^\uFEFF/, "");
+  const sourceTreeId = String(opts.sourceTreeId || "").trim();
+  const tag = String(opts.tag || "").trim().toUpperCase();
+  const newTreeId = String(opts.newTreeId || "").trim();
+  const prefix = String(opts.prefix || "");
+  const eol = opts.eol === "\r\n" || opts.eol === "\n" ? opts.eol : treeCopyEolOf(src);
+  const marker = opts.marker == null ? "" : String(opts.marker).replace(/[\r\n]+/g, " ").trim();
+  const sharedRootsOf = typeof opts.sharedRootsOf === "function" ? opts.sharedRootsOf : () => null;
+  const bareword = /^[\p{L}_][\p{L}\p{N}_.\-]*$/u;
+  if (!sourceTreeId) throw new Error("Nova was not told which tree to copy.");
+  if (!bareword.test(newTreeId)) throw new Error(`"${newTreeId}" cannot be a focus tree's id: it must start with a letter and hold only letters, digits, _ . and -.`);
+  if (!bareword.test(prefix + "x")) throw new Error(`"${prefix}" cannot start a focus id: it must start with a letter and hold only letters, digits, _ . and -.`);
+  if (tag && !/^[A-Z][A-Z0-9]{2}$/.test(tag)) throw new Error(`"${tag}" is not a country tag: a tag is exactly 3 characters starting with a letter, like GER.`);
+  const where = findFocusTreeBlock(src, sourceTreeId);
+  if (!where) throw new Error(`There is no focus tree with the id ${sourceTreeId} in that file.`);
+  // The tree alone, as text, with its closing brace (Clausewitz's at the end of the file when it had none).
+  let tree = src.slice(where.start, where.close) + "}";
+  const open = where.open - where.start;
+  const bodyAt = open + 1;
+  const TOK = TREE_COPY_TOKEN;
+  const masked0 = maskPdxNonCode(tree);
+  const ownList = focusTreeOwnFocusIds(masked0.slice(open));
+  const own = new Set(ownList);
+  const shortcutRanges = (scan) => {
+    const out = [];
+    const re = new RegExp(`(?<!${TOK})shortcut[ \\t\\r\\n]*=[ \\t\\r\\n]*\\{`, "gu");
+    let m;
+    while ((m = re.exec(scan)) !== null) {
+      const o = scan.indexOf("{", m.index);
+      const c = matchBraceForward(scan, o);
+      out.push([o, c === -1 ? scan.length : c]);
+      re.lastIndex = c === -1 ? scan.length : c + 1;
+    }
+    return out;
+  };
+  const inAny = (ranges, i) => ranges.some(([o, c]) => i > o && i < c);
+  // The tree's own focuses: where each lies and where its own `id` value is.
+  const focusSpans = [];   // [open, close, id, idValueAt]
+  {
+    let depth = 0;
+    const re = new RegExp(`\\{|\\}|(?<!${TOK})focus[ \\t\\r\\n]*=[ \\t\\r\\n]*\\{`, "gu");
+    let m;
+    while ((m = re.exec(masked0)) !== null) {
+      if (m[0] === "{") { depth++; continue; }
+      if (m[0] === "}") { depth--; continue; }
+      const o = m.index + m[0].length - 1;
+      if (depth === 1) {
+        let c = matchBraceForward(masked0, o);
+        if (c === -1) c = masked0.length;
+        const idSt = splitTopLevelPdxStatements(masked0.slice(o + 1, c)).find((s) => String(s.key).toLowerCase() === "id");
+        const v = idSt ? String(idSt.value || "") : "";
+        const at = idSt ? o + 1 + idSt.start + idSt.text.length - v.length : -1;
+        focusSpans.push([o, c, v.trim(), at]);
+      }
+      depth++;
+    }
+  }
+  const focusAt = (i) => { const s = focusSpans.find(([o, c]) => i > o && i < c); return s ? s[2] : "(the tree's header)"; };
+  // ── its links, and which of them stay ──
+  const links = [];
+  for (const st of splitTopLevelPdxStatements(tree.slice(bodyAt, tree.length - 1))) {
+    const v = String(st.value || "").trim();
+    if (String(st.key).toLowerCase() === "shared_focus" && v && !v.startsWith("{") && !links.includes(v)) links.push(v);
+  }
+  const keep = new Set((opts.keepRoots || []).map(String).filter((r) => links.includes(r)));
+  // Every reference the tree makes, read before anything moves: one into a linked branch that is not kept keeps that branch.
+  const refKeys = [...TREE_COPY_FOCUS_REF_KEYS, "target"];
+  const refRe = new RegExp(`(?<!${TOK})(${refKeys.join("|")})([ \\t\\r\\n]*=[ \\t\\r\\n]*)(${TOK}+)(?!${TOK})`, "gu");
+  const shortcuts0 = shortcutRanges(masked0);
+  const forced = new Map();
+  const outsideRefs = [];
+  const subs = [];   // [at, length, to] in `tree`
+  for (const m of masked0.matchAll(refRe)) {
+    const key = m[1], id = m[3];
+    if (key === "target" && !inAny(shortcuts0, m.index)) continue;
+    if (own.has(id)) { subs.push([m.index + m[1].length + m[2].length, id.length, prefix + id]); continue; }
+    const roots = sharedRootsOf(id);
+    const linked = (roots ? [...roots] : []).filter((r) => links.includes(r));
+    if (!linked.length) { outsideRefs.push({ key, id, in: focusAt(m.index) }); continue; }
+    for (const r of linked) {
+      if (keep.has(r)) continue;
+      if (!forced.has(r)) forced.set(r, []);
+      forced.get(r).push({ key, id, in: focusAt(m.index) });
+    }
+  }
+  for (const r of forced.keys()) keep.add(r);
+  for (const [, , id, at] of focusSpans) if (at >= 0 && own.has(id)) subs.push([at, id.length, prefix + id]);
+  for (const m of masked0.matchAll(new RegExp(`(?<!${TOK})has_focus_tree([ \\t\\r\\n]*=[ \\t\\r\\n]*)(${TOK}+)(?!${TOK})`, "gu"))) {
+    if (m[2] === sourceTreeId) subs.push([m.index + "has_focus_tree".length + m[1].length, m[2].length, newTreeId]);
+  }
+  subs.sort((a, b) => b[0] - a[0]);
+  for (const [at, len, to] of subs) tree = tree.slice(0, at) + to + tree.slice(at + len);
+  const renames = new Map();
+  for (const id of ownList) if (!renames.has(id)) renames.set(id, prefix + id);
+  // ── the header: id, country, default, and the links that go (the line of each, a link with its caption) ──
+  const countryText = novaTreeCountryBlock(tag);
+  const statementLine = (from, to) => {
+    const ls = tree.lastIndexOf("\n", from - 1) + 1;
+    let le = tree.indexOf("\n", to);
+    le = le === -1 ? tree.length : le + 1;
+    const before = tree.slice(ls, from), after = tree.slice(to, le).replace(/\r?\n$/, "");
+    return /\S/.test(before) || !/^[ \t]*(#.*)?$/.test(after) ? [from, to] : [ls, le];
+  };
+  // ⛔ #a-removed-link-takes-its-caption — a link taken out as a whole line takes its caption (captionStartAbove): the comment lines of
+  // words directly above it — never a commented-out line of script — and a caption that heads several lines only when every one of
+  // them goes. Left behind, Millennium Dawn's "# GCC Shared tree" and seven more captions sat over `shortcut = {` in every split of
+  // its generic tree.
+  const linkLines = [];   // [lineStart, lineEnd] of each link taken out as a whole line
+  const edits = [];   // { from, to, text, after } in `tree`; never overlapping
+  let idDone = false, countryDone = false, defaultDone = false, idEnd = -1, countryEnd = -1;
+  for (const st of splitTopLevelPdxStatements(tree.slice(bodyAt, tree.length - 1))) {
+    const k = String(st.key).toLowerCase();
+    const from = bodyAt + st.start, to = bodyAt + st.end;
+    const v = String(st.value || "").trim();
+    if (k === "id") {
+      if (!idDone) { edits.push({ from, to, text: `id = ${newTreeId}` }); idDone = true; idEnd = to; }
+    } else if (k === "country") {
+      if (!countryDone) { edits.push({ from, to, text: countryText }); countryDone = true; countryEnd = to; }
+      else { const [a, b] = statementLine(from, to); edits.push({ from: a, to: b, text: "" }); }
+    } else if (k === "default") {
+      if (!defaultDone) { edits.push({ from, to, text: "default = no" }); defaultDone = true; }
+      else { const [a, b] = statementLine(from, to); edits.push({ from: a, to: b, text: "" }); }
+    } else if (k === "shared_focus" && v && !v.startsWith("{") && !keep.has(v)) {
+      const [a, b] = statementLine(from, to);
+      if (a === from && b === to) edits.push({ from: a, to: b, text: "" });   // not a line of its own: the statement alone
+      else linkLines.push([a, b]);
+    }
+  }
+  const linksGoing = new Set(linkLines.map(([a]) => a));
+  for (const [a, b] of linkLines) edits.push({ from: captionStartAbove(tree, a, -1, (ls) => linksGoing.has(ls)), to: b, text: "" });
+  if (!countryDone) edits.push({ from: idEnd, to: idEnd, text: `\n\t${countryText}` });
+  if (!defaultDone) { const at = countryDone ? countryEnd : idEnd; edits.push({ from: at, to: at, text: "\n\tdefault = no", after: true }); }
+  edits.sort((x, y) => (y.from - x.from) || ((y.after ? 1 : 0) - (x.after ? 1 : 0)));
+  for (const e of edits) {
+    let { from, to } = e;
+    // A line taken out between two blank lines takes one of them with it, so the header does not fill with gaps.
+    if (e.text === "" && from > 0 && tree[from - 1] === "\n") {
+      const prevStart = tree.lastIndexOf("\n", from - 2) + 1;
+      const ne = tree.indexOf("\n", to);
+      if (!/\S/.test(tree.slice(prevStart, from - 1)) && ne !== -1 && !/\S/.test(tree.slice(to, ne))) to = ne + 1;
+    }
+    tree = tree.slice(0, from) + e.text + tree.slice(to);
+  }
+  const copyFocuses = focusTreeOwnFocusIds(maskPdxNonCode(tree).slice(open)).length;
+  const text = ((marker ? marker + "\n" : "") + tree + "\n").replace(/\r\n|\r|\n/g, eol);
+  return {
+    text, treeId: newTreeId, prefix, eol, renames, ownFocuses: ownList.length, copyFocuses, links,
+    keptRoots: links.filter((r) => keep.has(r)), droppedRoots: links.filter((r) => !keep.has(r)),
+    forcedRoots: [...forced].map(([rootId, refs]) => ({ rootId, refs })), outsideRefs,
+  };
+}
+
+// ── #a-country-gets-its-own-tree (S5, S6) — the pure parts of the split, Back to generic and their notes ─────────────────────────
+
+/** `text` with the country block of its tree `treeId` replaced by `countryText` (LF; written in the file's own line ending) and
+ *  NOTHING else touched — the comments, the rest of the header, every focus. A tree with no country block gets one after its id.
+ *  Throws when the file holds no tree with that id. */
+function setFocusTreeCountryBlock(text, treeId, countryText) {
+  const src = String(text || "");
+  const where = findFocusTreeBlock(src, treeId);
+  if (!where) throw new Error(`There is no focus tree with the id ${treeId} in that file.`);
+  const eol = treeCopyEolOf(src);
+  const sts = splitTopLevelPdxStatements(src.slice(where.open + 1, where.close));
+  const ct = String(countryText).replace(/\r\n|\r|\n/g, eol);
+  const c = sts.find((s) => String(s.key).toLowerCase() === "country");
+  if (c) return src.slice(0, where.open + 1 + c.start) + ct + src.slice(where.open + 1 + c.end);
+  const idSt = sts.find((s) => String(s.key).toLowerCase() === "id");
+  const at = where.open + 1 + idSt.end;
+  return src.slice(0, at) + eol + "\t" + ct + src.slice(at);
+}
+
+/** The ids a national_focus file defines: { trees: [tree ids], focuses: [every focus, shared_focus and joint_focus id] }. */
+function focusFileDefinedIds(text) {
+  const scan = maskPdxNonCode(String(text || ""));
+  const trees = [], focuses = [];
+  const re = /(?<![\p{L}\p{N}_.\-:@])(focus_tree|focus|shared_focus|joint_focus)[ \t\r\n]*=[ \t\r\n]*\{/gu;
+  let m;
+  while ((m = re.exec(scan)) !== null) {
+    const open = m.index + m[0].length - 1;
+    let close = matchBraceForward(scan, open);
+    if (close === -1) close = scan.length;
+    // only the block's OWN id: the first-level statements of its body (a focus_tree's id, not one of its focuses'); none, nothing
+    let depth = 0;
+    const idRe = /\{|\}|(?<![\p{L}\p{N}_.\-:@])id[ \t\r\n]*=[ \t\r\n]*([\p{L}\p{N}_.\-:@]+)/gu;
+    idRe.lastIndex = open + 1;
+    let k;
+    while ((k = idRe.exec(scan)) !== null && k.index < close) {
+      if (k[0] === "{") { depth++; continue; }
+      if (k[0] === "}") { depth--; continue; }
+      if (depth === 0) { (m[1] === "focus_tree" ? trees : focuses).push(k[1]); break; }
+    }
+  }
+  return { trees, focuses };
+}
+
+/** The focuses a country's history marks done at the start: [{ date: "" (every start) | "1939.1.1" (a start on or after it), ids }],
+ *  for the ids in `ownIds` only. `complete_national_focus = X` anywhere outside a dated block counts for every start. */
+function historyFocusCompletions(histText, ownIds) {
+  const own = ownIds instanceof Set ? ownIds : new Set(ownIds || []);
+  const scan = maskPdxNonCode(String(histText || ""));
+  const dated = splitTopLevelPdxStatements(scan).filter((s) => /^\d{1,4}\.\d{1,2}\.\d{1,2}$/.test(String(s.key)));
+  const by = new Map();
+  for (const m of scan.matchAll(/(?<![\p{L}\p{N}_.\-:@])complete_national_focus[ \t\r\n]*=[ \t\r\n]*([\p{L}\p{N}_.\-:@]+)/gu)) {
+    if (!own.has(m[1])) continue;
+    const d = dated.find((s) => m.index >= s.start && m.index < s.end);
+    const date = d ? String(d.key) : "";
+    if (!by.has(date)) by.set(date, []);
+    if (!by.get(date).includes(m[1])) by.get(date).push(m[1]);
+  }
+  return [...by].map(([date, ids]) => ({ date, ids })).sort((a, b) => (a.date === "" ? -1 : b.date === "" ? 1 : a.date.localeCompare(b.date, "en", { numeric: true })));
+}
+
+/** A history or bookmark date ("2000.1.1", "1936.1.1.12", quoted or not) as one number that sorts by day and then hour — a date
+ *  written without an hour is hour 0; NaN when it is not a date. #a-dated-start-block-is-the-start */
+function historyDateKey(s) {
+  const m = /^\s*"?(\d{1,4})\.(\d{1,2})\.(\d{1,2})(?:\.(\d{1,2}))?"?\s*$/.exec(String(s == null ? "" : s));
+  return m ? ((+m[1] * 100 + +m[2]) * 100 + +m[3]) * 100 + +(m[4] || 0) : NaN;
+}
+
+/**
+ * ⛔ #a-dated-start-block-is-the-start — WHAT A COUNTRY'S HISTORY SETS AT THE START OF THE GAME, AS THE GAME RUNS IT: the undated
+ * statements in order, then every dated block on or before the start (`startKey`, a historyDateKey) in date order — the order
+ * countryStartIdeaIds follows for a country's spirits. Millennium Dawn writes a whole country inside its `2000.1.1 = { … }` block and
+ * starts at 2000.1.1.12: Syria's `load_focus_tree = Syria_2000` there IS the tree Syria starts with, and reading the undated part
+ * only, the focus page listed Syria as a group tree and offered to give it a tree of its own it would never use. Only statements
+ * directly in those places count (one inside an `if` is a condition this does not judge). A start that is not known (NaN) runs no
+ * dated block, as before. → { rulingParty, cosmeticTag, loadFocusTree, loadFocusTreeAt (offset in `histText` of that statement, or
+ * -1), loadFocusTreeDate (its dated block's key; "" when undated) }
+ */
+function historyStartState(histText, startKey) {
+  const s = String(histText == null ? "" : histText);
+  const out = { rulingParty: "", cosmeticTag: "", loadFocusTree: "", loadFocusTreeAt: -1, loadFocusTreeDate: "" };
+  const unq = (v) => String(v == null ? "" : v).trim().replace(/^"([^"]*)"$/, "$1").trim();
+  const firstValue = (from, to, want) => {   // the first `want = …` directly in s[from, to)
+    let v = null;
+    scanPdxTopLevel(s, from, to, (k, a, b) => { if (v === null && k.toLowerCase() === want) v = s.slice(a, b); });
+    return v;
+  };
+  const apply = (key, a, b, isBlock, at, date) => {
+    const k = key.toLowerCase();
+    if (k === "set_politics") {
+      if (!isBlock) return;
+      const rp = firstValue(a + 1, b - 1, "ruling_party");
+      if (rp !== null && unq(rp)) out.rulingParty = unq(rp);
+    } else if (k === "set_cosmetic_tag") { if (!isBlock) out.cosmeticTag = unq(s.slice(a, b)); }
+    else if (k === "drop_cosmetic_tag") out.cosmeticTag = "";
+    else if (k === "load_focus_tree") {
+      const id = isBlock ? unq(firstValue(a + 1, b - 1, "tree") || "") : unq(s.slice(a, b));
+      if (id) { out.loadFocusTree = id; out.loadFocusTreeAt = at; out.loadFocusTreeDate = date; }
+    }
+  };
+  const dated = [];
+  let i = 0;
+  scanPdxTopLevel(s, 0, s.length, (key, a, b, isBlock, at) => {
+    const dk = historyDateKey(key);
+    if (Number.isNaN(dk)) apply(key, a, b, isBlock, at, "");   // the undated statements run first, in order
+    else if (dk <= startKey && isBlock) dated.push({ key: dk, i, date: key, open: a, close: b - 1 });
+    i++;
+  });
+  dated.sort((x, y) => x.key - y.key || x.i - y.i);
+  for (const d of dated) scanPdxTopLevel(s, d.open + 1, d.close, (key, a, b, isBlock, at) => apply(key, a, b, isBlock, at, d.date));
+  return out;
+}
+
+/**
+ * The statements directly in s[from, to), read as splitTopLevelPdxStatements reads them — a key (a bare word, or a quoted one, as
+ * Millennium Dawn writes `"USA" = { … }`: #a-quoted-key-is-a-key), any = / < / >, then a value (a braced block, a quoted string or
+ * a bare word), `#` comments and strings skipped — but without the comment capture and copies a rebuild needs: the catalogue
+ * reads every country's history for its ruling party, and that split cost the cold catalogue of Millennium Dawn 90 ms of its
+ * 1.5 s. Calls visit(key, valueStart, valueEnd, isBlock, keyStart) in order. #a-country-named-by-another-countrys-name
+ */
+function scanPdxTopLevel(s, from, to, visit) {
+  // character codes: " 34, # 35, \ 92, { 123, } 125, = 61, < 60, > 62, space 32, tab 9, CR 13, LF 10; a BOM (65279) is no letter
+  const isIdent = (c) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 46 || c === 45 || c === 58 || (c > 127 && c !== 65279);
+  const isOp = (c) => c === 61 || c === 60 || c === 62;
+  let i = from;
+  const skip = () => {
+    while (i < to) {
+      const c = s.charCodeAt(i);
+      if (c === 35) { while (i < to && s.charCodeAt(i) !== 10) i++; }
+      else if (c === 32 || c === 9 || c === 13 || c === 10) i++;
+      else break;
+    }
+  };
+  const skipString = () => {   // at the opening quote; ends past the closing one
+    i++;
+    while (i < to) { const c = s.charCodeAt(i); if (c === 34) break; if (c === 92) i++; i++; }
+    i++;
+  };
+  while (i < to) {
+    skip();
+    if (i >= to) break;
+    let keyStart = i, key = "";
+    if (s.charCodeAt(i) === 34) {
+      // a quoted key: one that an operator follows on its line (unquotePdxKeys' rule); any other quoted text is skipped
+      let j = i + 1;
+      for (let c = s.charCodeAt(j); j < to && c !== 34 && c !== 10 && c !== 92; c = s.charCodeAt(++j));
+      let k = j + 1;
+      while (k < to && (s.charCodeAt(k) === 32 || s.charCodeAt(k) === 9)) k++;
+      if (j < to && s.charCodeAt(j) === 34 && k < to && isOp(s.charCodeAt(k))) {
+        const inner = s.slice(i + 1, j);
+        const word = /^[\p{L}\p{N}_.\-:@]+$/u.test(inner);
+        key = word ? inner : "_".repeat(j - i + 1);
+        keyStart = word ? i + 1 : i;
+        i = j + 1;
+      } else { skipString(); continue; }
+    } else {
+      while (i < to && isIdent(s.charCodeAt(i))) i++;
+      if (i === keyStart) { i++; continue; }   // a stray character (a lone brace): skipped, as the split skips it
+      key = s.slice(keyStart, i);
+    }
+    skip();
+    while (i < to && isOp(s.charCodeAt(i))) i++;
+    skip();
+    const valStart = i;
+    const first = i < to ? s.charCodeAt(i) : -1;
+    let isBlock = false;
+    if (first === 123) {
+      isBlock = true;
+      let d = 0;
+      for (; i < to; i++) {
+        const c = s.charCodeAt(i);
+        if (c === 34) { i++; while (i < to && s.charCodeAt(i) !== 34) { if (s.charCodeAt(i) === 92) i++; i++; } }
+        else if (c === 35) { while (i < to && s.charCodeAt(i) !== 10) i++; i--; }
+        else if (c === 123) d++;
+        else if (c === 125) { d--; if (d === 0) { i++; break; } }
+      }
+    } else if (first === 34) skipString();
+    else {
+      while (i < to) { const c = s.charCodeAt(i); if (c === 32 || c === 9 || c === 13 || c === 10 || c === 35) break; i++; }
+    }
+    if (i > to) i = to;
+    visit(key, valStart, i, isBlock, keyStart);
+  }
+}
+
+/** ⛔ #a-quoted-key-is-a-key — a quoted key (`"USA" = { … }`, as Millennium Dawn's histories and bookmarks write a country's block)
+ *  read as the bare word it names, every offset kept. splitTopLevelPdxStatements reads a key only as a bare word, so the quote that
+ *  closed `"USA"` opened a string and the split took everything to the next quote in the file as one value: in Millennium Dawn's
+ *  USA history, 175 lines and the set_politics among them, so the United States had no ruling party. A key with a space in it
+ *  becomes underscores. Only for readers that ask about keys; the text is not written back. */
+function unquotePdxKeys(text) {
+  return String(text == null ? "" : text).replace(/"([^"\\\n]*)"(?=[ \t]*[=<>])/g, (m, inner) => (/^[\p{L}\p{N}_.\-:@]+$/u.test(inner) ? ` ${inner} ` : "_".repeat(m.length)));
+}
+
+/**
+ * ⛔ #a-note-reads-as-the-game-shows-it — A LOCALISED NAME IN A NOTE, IN A MODDER'S WORDS. `value` has had its one level of `$key$`
+ * resolved by the caller. [ROOT.GetName] / [ROOT.GetNameDef] / [ROOT.GetNameDefCap] / [ROOT.GetNonIdeologyName] (or THIS) become
+ * the country's name and [ROOT.GetAdjective] its adjective (opts.name, opts.adjective, when given); another scope's name —
+ * [FROM.GetName], [FROM.GetNameDefCap], [PREV.GetName] — is "another country" ("Another country" as the name's first word), and
+ * its adjective "another country's"; any other [ … ] token
+ * ([ROOT.GetNeutralParty], [GetDateText], [?var|%Y0]) is "…". § colour codes and £icons go, as the page takes them out
+ * (loading-overlay.js's novaStripLocCodes). A `$key$` nothing names stays as it is (the caller's one level of aliases has run).
+ * The split's notes showed "Coax [FROM.GetName] to join the Nordic Defense Council" to all 280 generic countries of the base game,
+ * and "§YThe Declaration of the Rights of Man…§!" on Old World Blues.
+ * → the words, or "" when no letter or digit is left (a caller then names the id alone, so the id is always there to find).
+ */
+function plainLocWords(value, opts = {}) {
+  const o = opts || {};
+  let s = String(value == null ? "" : value);
+  s = s.replace(/\[([^\]\n]*)\]/g, (_m, inner, at, whole) => {
+    const g = /^(?:(.+)\.)?Get(?:NonIdeology)?(NameDefCap|NameDef|NameWithFlag|Name|AdjectiveCap|Adjective)$/.exec(String(inner || "").trim());
+    if (!g) return "…";
+    const adj = g[2].startsWith("Adjective");
+    if (!g[1] || /^(root|this)$/i.test(g[1])) {
+      const own = adj ? o.adjective : o.name;
+      return own ? String(own) : "…";
+    }
+    const other = adj ? "another country's" : "another country";
+    // capitalised as the name's first word (nothing but codes and spaces before it): "Another country Accepts Subjugation"
+    return !/[\p{L}\p{N}]/u.test(String(whole).slice(0, at).replace(/§[A-Za-z0-9!]/g, "")) ? "A" + other.slice(1) : other;
+  });
+  s = s.replace(/§[A-Za-z0-9!]/g, "").replace(/£[^\s§[$]+/g, "").replace(/[§£]/g, "");
+  s = s.replace(/[ \t]{2,}/g, " ").replace(/…(?:\s*…)+/g, "…").trim();
+  s = s.replace(/^[:;,.–—-]+\s*/, "").trim();
+  return /[\p{L}\p{N}]/u.test(s) ? s : "";
+}
+/** A country's name as the page shows it: § colour codes out. #a-country-named-by-another-countrys-name */
+const plainCountryName = (s) => String(s == null ? "" : s).replace(/§[A-Za-z0-9!]/g, "").replace(/[ \t]{2,}/g, " ").trim();
+
+/** ⛔ #a-removed-link-takes-its-caption — a comment line that is commented-out SCRIPT, not words: a disabled link
+ *  (`#shared_focus = GUAY_disperse_military_power`, two of them over a live link in the base game's paraguay.txt and uruguay.txt), a
+ *  parked template (`#\tfocus = {` … `#\t}`, 35 lines over the first link of estonia.txt, latvia.txt and lithuania.txt), a filter
+ *  line (`### search_filters = {…}`). The modder's own lines, never a caption. */
+const COMMENTED_OUT_SCRIPT_RE = /^[ \t]*#+[ \t]*(?:[\p{L}\p{N}_.:@$-]+[ \t]*[=<>{]|[{}])/u;
+
+/** ⛔ #a-removed-link-takes-its-caption — where the CAPTION of the line that starts at `ls` begins (`ls` itself when it has none): a
+ *  comment above a key is that key's, so a line taken out takes its caption along. The caption is the comment lines of WORDS directly
+ *  above the line, back to the previous blank or code line, and:
+ *   - never a line that starts at or before `floor` (a block's opening line: its trailing comment is not a caption);
+ *   - never a commented-out line of script (COMMENTED_OUT_SCRIPT_RE), nor anything above one: the walk stops there;
+ *   - nothing at all when the caption heads more than this line — the line after it is another statement, or a commented-out one,
+ *     with no blank line or other caption between: Millennium Dawn's "# EU shared tree" heads USoE001 AND POTEF001, and stays over
+ *     the one left. `going(lineStart)`, for a writer that takes several lines out at once (the copy), says which of the lines after
+ *     it go too: a group that goes whole takes its caption.
+ *  Taking every comment run above the line instead (8317eba3..efc75e62) deleted estonia.txt's 35-line template with its first
+ *  link, paraguay.txt's two disabled links with the link under them, and "# EU shared tree" with USoE001. */
+function captionStartAbove(text, ls, floor = -1, going = null) {
+  const s = String(text == null ? "" : text);
+  let at = ls;
+  while (at > 0) {
+    const ps = s.lastIndexOf("\n", at - 2) + 1;
+    if (ps >= at || ps <= floor) break;   // a backward walk must progress, and stays inside the block
+    const line = s.slice(ps, at - 1);
+    if (!/^[ \t]*#/.test(line) || COMMENTED_OUT_SCRIPT_RE.test(line)) break;
+    at = ps;
+  }
+  if (at === ls) return ls;
+  // Does the caption head more than this line? The lines after it, while they are lines this writer takes out too.
+  let le = s.indexOf("\n", ls);
+  while (le !== -1) {
+    const ns = le + 1;
+    const ne = s.indexOf("\n", ns);
+    const next = s.slice(ns, ne === -1 ? s.length : ne);
+    if (!/\S/.test(next) || /^[ \t]*\}/.test(next)) break;   // a blank line, or the block's end: the group ends with this line
+    if (/^[ \t]*#/.test(next) && !COMMENTED_OUT_SCRIPT_RE.test(next)) break;   // another caption: so does it
+    if (typeof going === "function" && going(ns)) { le = ne; continue; }   // a line that goes too
+    return ls;   // a statement (or a commented-out one) it heads as well: the caption stays over it
+  }
+  return at;
+}
+
+// The block keys whose every statement must hold (an implicit AND) — a line inside one is gated by the lines beside it…
+const TREE_REF_CONDITION_BLOCKS = new Set(["trigger", "limit", "allowed", "allow", "visible", "available", "potential", "and", "hidden_trigger", "custom_trigger_tooltip", "cancel_trigger", "remove_trigger", "bypass"]);
+// …and the children that gate the block they are in: an event's trigger, a decision's allowed / visible / available, an if's limit.
+const TREE_REF_GATES = new Set(["trigger", "limit", "allowed", "allow", "visible", "available", "potential"]);
+/** Whether a block makes another country THIS: a tag, a state, a named scope, an iterator (random_list is a chance, not a scope). */
+function treeRefChangesScope(key) {
+  const k = String(key || "");
+  const low = k.toLowerCase();
+  if (low === "random_list") return false;
+  if (abIsTagToken(k) || /^\d+$/.test(k) || /[.:@]/.test(k)) return true;
+  if (/^(any|every|random|all)_/.test(low)) return true;
+  return /^(root|from|prev|owner|controller|capital_scope|overlord|faction_leader|occupied_country_tag)$/.test(low);
+}
+
+/**
+ * Whether a has_focus_tree / load_focus_tree line (a ctx.treeRefs entry) can apply to the country X — the cry-wolf rule for the
+ * split's notes: never name a line whose scope or conditions leave X out. "no": it runs only for another country (a `GER = { … }`
+ * scope, another country's history), or a condition beside it, or one gating a block it is in, is never true for X (`tag = GER`,
+ * a flag only GER is ever given, …); "yes": it runs for X at the start; else "maybe". `ctx`: buildAllowBranchIndex's.
+ */
+function treeRefVerdictFor(ref, X, ctx) {
+  const st = abSetterState({ file: ref.file, index: ref.index }, X, ctx, 0, new Set());
+  if (st.v === AB_NO) return AB_NO;
+  const chain = typeof ctx.blockChainAt === "function" ? ctx.blockChainAt(ref.file, ref.index) : [];
+  const andOf = (stmts) => abCombine(stmts.map((s) => abEvalStatement(s, X, ctx, 0, new Set())), "and").v;
+  const bodyOf = (v) => { const t = String(v || "").trim(); return t.slice(1, t.lastIndexOf("}") > 0 ? t.lastIndexOf("}") : t.length); };
+  // Which country THIS is at the line, followed from the top: a tag's own block makes it that tag; an iterator over countries makes
+  // it any of them; ROOT and FROM are the definition's own; any other scope (a variable, an event target, PREV, an owner, a state)
+  // is DERIVED from the scope it is written in — inside `NOR = { var:SWE.SWE_com_norway = { … } }` it is a country of Norway's, and
+  // a line there does not apply to Bhutan whatever the variable holds.
+  let scope = { kind: "root" };
+  for (const b of chain) {
+    const k = String(b.key || "");
+    const low = k.toLowerCase();
+    if (abIsTagToken(k) && (typeof ctx.isTag !== "function" || ctx.isTag(k))) scope = { kind: "tag", tag: k.toUpperCase() };
+    else if (/^(every|any|random|all)_[a-z_]*country$/.test(low) || low === "random_country") scope = { kind: "any" };
+    else if (low === "root") scope = { kind: "root" };
+    else if (/^from(\.from)*$/.test(low)) scope = { kind: "from" };
+    else if (treeRefChangesScope(k)) scope = { kind: "derived", of: scope };
+  }
+  let base = scope;
+  while (base.kind === "derived") base = base.of;
+  if (base.kind === "tag" && base.tag !== X) return AB_NO;
+  // a targeted decision's FROM is the country it targets: its `targets` list, or its target_trigger's FROM block, decides who that is
+  const info = typeof ctx.fileInfo === "function" ? ctx.fileInfo(ref.file) : null;
+  if (base.kind === "from" && info && /^common\/decisions\//i.test(String(info.rel || "")) && chain[1]) {
+    for (const s of splitTopLevelPdxStatements(chain[1].body)) {
+      const sk = String(s.key || "").toLowerCase();
+      const v = String(s.value || "").trim();
+      if (sk === "targets" && v.startsWith("{")) {
+        const tags = bodyOf(v).split(/\s+/).filter((x) => abIsTagToken(x)).map((x) => x.toUpperCase());
+        if (tags.length && !tags.includes(X)) return AB_NO;
+      } else if (sk === "target_trigger" && v.startsWith("{")) {
+        const from = splitTopLevelPdxStatements(bodyOf(v)).find((x) => String(x.key || "").toLowerCase() === "from" && String(x.value || "").trim().startsWith("{"));
+        if (from && abEvalBody(bodyOf(from.value), X, ctx, 0, new Set(), "and").v === AB_NO) return AB_NO;
+      }
+    }
+  }
+  for (let i = chain.length - 1; i >= 0; i--) {
+    const b = chain[i];
+    const k = String(b.key || "").toLowerCase();
+    // where the line (or the block holding it) starts, in this block's body
+    const at = (i === chain.length - 1 ? ref.index : chain[i + 1].open) - (b.open + 1);
+    const others = splitTopLevelPdxStatements(b.body).filter((s) => !(at >= s.start && at < s.end));
+    if (k === "or" || k === "not") { /* one choice of several, or the line negated: the others gate nothing */ }
+    else if (TREE_REF_CONDITION_BLOCKS.has(k) || /^(any|all)_/.test(k)) { if (andOf(others) === AB_NO) return AB_NO; }
+    else {
+      const gates = others.filter((s) => TREE_REF_GATES.has(String(s.key || "").toLowerCase()) && String(s.value || "").trim().startsWith("{"));
+      for (const g of gates) if (abEvalBody(bodyOf(g.value), X, ctx, 0, new Set(), "and").v === AB_NO) return AB_NO;
+    }
+    if (treeRefChangesScope(b.key)) break;   // the conditions further out are about another country
+  }
+  return st.v === AB_YES ? AB_YES : AB_MAYBE;
+}
+
+/** Where a ctx.treeRefs entry is, in a modder's words: "the decision “Form Scandinavia” (SWE_form_scandinavia)", "the event
+ *  usa.1120", "SWE.txt's history"… `nameOf(key)` gives a key's English name, or "". */
+function treeRefPlace(ref, ctx, nameOf = () => "") {
+  const info = typeof ctx.fileInfo === "function" ? ctx.fileInfo(ref.file) : null;
+  const rel = info ? String(info.rel || "") : "";
+  const low = rel.toLowerCase();
+  const chain = typeof ctx.blockChainAt === "function" ? ctx.blockChainAt(ref.file, ref.index) : [];
+  const valueOf = (b, key) => { const s = b ? splitTopLevelPdxStatements(b.body).find((x) => String(x.key).toLowerCase() === key) : null; return s ? String(s.value || "").trim() : ""; };
+  const named = (what, id) => { const n = id ? nameOf(id) : ""; return n ? `${what} “${n}” (${id})` : `${what} ${id}`; };
+  if (low.startsWith("events/") && chain[0]) {
+    const id = valueOf(chain[0], "id");
+    const title = valueOf(chain[0], "title");
+    const n = /^[\p{L}\p{N}_.\-:]+$/u.test(title) ? nameOf(title) : "";
+    return n ? `the event “${n}” (${id})` : `the event ${id || rel}`;
+  }
+  if (low.startsWith("common/decisions/") && chain[1]) return named("the decision", chain[1].key);
+  if (low.startsWith("common/ideas/") && chain[2]) return named("the idea", chain[2].key);
+  if (low.startsWith("common/national_focus/") && chain[0]) {
+    const id = valueOf(chain[0], "id");
+    if (/^(shared_focus|joint_focus)$/i.test(chain[0].key)) return named("the shared focus", id);
+    if (chain[1] && /^focus$/i.test(chain[1].key)) return named("the focus", valueOf(chain[1], "id"));
+    return `the focus tree ${id}`;
+  }
+  if (low.startsWith("common/scripted_effects/") && chain[0]) return `the scripted effect ${chain[0].key}`;
+  if (low.startsWith("common/scripted_triggers/") && chain[0]) return `the scripted trigger ${chain[0].key}`;
+  if (low.startsWith("common/on_actions/") && chain[0]) return `the on_action ${(chain[1] || chain[0]).key}`;
+  if (low.startsWith("common/scripted_guis/") && chain[0]) return `the scripted GUI ${chain[0].key}`;
+  if (low.startsWith("history/")) return `${rel.split("/").pop()}'s history`;
+  return rel;
+}
+/** When a ctx.treeRefs entry runs, around its `place` (treeRefPlace), for a note to say precisely when: "when the event “Unrest”
+ *  (syr.12) happens", "when the decision … is taken", "when the focus … is completed", "when the idea … is added", a history line by
+ *  its dated block against the start `startKey` — "at the start of the game (SYR - Syria.txt's history)" or "in a game started on or
+ *  after 2011.1.1 (…)" — else "when <place> runs". #a-dated-start-block-is-the-start */
+function treeRefWhen(ref, ctx, startKey, place) {
+  const info = ctx && typeof ctx.fileInfo === "function" ? ctx.fileInfo(ref.file) : null;
+  const low = info ? String(info.rel || "").toLowerCase() : "";
+  if (low.startsWith("history/")) {
+    const chain = typeof ctx.blockChainAt === "function" ? ctx.blockChainAt(ref.file, ref.index) : [];
+    const d = chain.find((b) => Number.isFinite(historyDateKey(b.key)));
+    return d && !(historyDateKey(d.key) <= startKey) ? `in a game started on or after ${d.key} (${place})` : `at the start of the game (${place})`;
+  }
+  if (low.startsWith("events/")) return `when ${place} happens`;
+  if (low.startsWith("common/decisions/")) return `when ${place} is taken`;
+  if (low.startsWith("common/national_focus/")) return `when ${place} is completed`;
+  if (low.startsWith("common/ideas/")) return `when ${place} is added`;
+  return `when ${place} runs`;
+}
+/** The dates of the bookmarks a common/bookmarks file declares (`bookmarks = { bookmark = { date = 1936.1.1.12 … } }`), comments and
+ *  strings read as the game reads them: [{ key (historyDateKey), date }]. #a-dated-start-block-is-the-start */
+function bookmarkDates(text) {
+  const out = [];
+  const inner = (st) => { const v = String((st && st.value) || "").trim(); return v.startsWith("{") ? v.slice(1, -1) : null; };
+  for (const top of splitTopLevelPdxStatements(unquotePdxKeys(text))) {   // a bookmark's countries are "JAP" = { … }
+    const body = String(top.key).toLowerCase() === "bookmarks" ? inner(top) : null;
+    if (body == null) continue;
+    for (const b of splitTopLevelPdxStatements(body)) {
+      const bb = String(b.key).toLowerCase() === "bookmark" ? inner(b) : null;
+      if (bb == null) continue;
+      const d = splitTopLevelPdxStatements(bb).find((x) => String(x.key).toLowerCase() === "date");
+      const key = d ? historyDateKey(d.value) : NaN;
+      if (Number.isFinite(key)) out.push({ key, date: String(d.value).trim().replace(/^"([^"]*)"$/, "$1") });
+    }
+  }
+  return out;
+}
+/**
+ * ⛔ #a-country-named-by-another-countrys-name — A COUNTRY'S NAMES AS THE GAME SHOWS THEM, and the one Nova's lists call it by.
+ *
+ * The game names a country by its ruling party: <TAG>_<ideology group> when the localisation has that key, else <TAG>; while a
+ * cosmetic tag is set, <COS>_<group>, else <COS>, come before those (one with neither — Millennium Dawn sets 262 flag-only cosmetic
+ * tags like UAE_AUTH at its start — leaves the country's own names). `layers`: each layer's localisation (getCountryLocNames), the
+ * mod's first; a key is the first layer's that has it, with text. `groups`: the ideology groups the game loads (ideologiesFor).
+ * `rulingParty` / `cosmeticTag`: at the start (historyStartState).
+ *  · label — what the list calls it: THE NAME IT ALWAYS HAD — its bare <TAG> name, else the first of <TAG>_neutrality, _democratic,
+ *    _fascism, _communism (of the groups the game loads) — UNLESS that name comes from a LOWER layer than the name the game shows
+ *    at the start AND the layers above that one name the country for EVERY group the game loads; then the start name. Only then
+ *    is the bare name a lower layer's country under a tag the mod gave another, which the game never shows, nor any other name of
+ *    that layer: the list called Millennium Dawn's MAL, which its own files name Mali for all five of its groups, by the base
+ *    game's bare MAL, "Malaysia". ⛔ #a-renamed-ideology-keeps-the-name — a mod that renames SOME of a country's names gave the
+ *    tag to nobody: the game still shows the lower layer's names (and its bare name, for a group no layer names) under the rest.
+ *    One renaming only GER_fascism ("Greater German Reich") had every list call Germany by that one name, and a search for
+ *    "germany" put the base game's two other Germanys (DDR, WGR) first. The measured cost, 2026-12-01, against the previous rule:
+ *    Millennium Dawn's SIL is Silesia again (it names four of its five groups), Rise of Nations' INC, SAR, DON and SIC and Novum
+ *    Vexillum's PLU take their base game names (Neo-Inca State, Sarawak, Don Republic, Sichuan, Palau), the start name beside
+ *    them; nothing else moves on those, Old World Blues, The Road to 56, Hearts of Minecraft or the base game.
+ *    Where every name is one layer's (the base game) nothing moves: Germany stays Germany, and a country with no bare
+ *    name keeps the name it had (Abkhaz Military Authority), its start name beside it. With the ruling party unknown, "lower" is
+ *    measured from the highest layer that names the country at all. With none of those names, the start name, else the first name
+ *    of any group the game loads (Old World Blues has only its own groups), else the tag.
+ *  · shown — the name the game shows at the start ("German Reich"; "Mali", where that is the label too): the focus page's search
+ *    ranks a country first by it, so of two countries listed by one name, the one the game shows by it comes first (Rise of Nations
+ *    lists GER and FRG both as "German Empire", and GER is the German Empire at its start). "" when its history sets no ruling party
+ *    by the start (Rise of Nations' Sinkiang, whose first set_politics is in 1919): then no name is "the" one.
+ *  · names — every other name the game can show for it, which a search finds it by: <TAG>_<group> for each group, the bare name
+ *    for a group without one, and the cosmetic tag's the same way. A lower layer's bare name the game never shows is none of them,
+ *    so a search for "Malaysia" does not find Mali. `alternates` (beside `layers`, one per layer: a Map of key -> [text], or null):
+ *    the other texts a layer's files give one of those keys — the game shows one of them, which may not be the one kept
+ *    (#a-name-defined-twice-is-found-by-both) — are names too.
+ */
+function countryNamesShown({ tag, layers, groups, rulingParty = "", cosmeticTag = "", alternates = null } = {}) {
+  const T = String(tag || "").trim().toUpperCase();
+  const Ls = (layers || []).filter((o) => o && typeof o === "object");
+  const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k) && /\S/.test(String(o[k] == null ? "" : o[k]));
+  const layerOf = (k) => { for (let i = 0; i < Ls.length; i++) if (has(Ls[i], k)) return i; return -1; };
+  const look = (k) => { const i = layerOf(k); return i === -1 ? null : Ls[i][k]; };
+  const text = (k) => { const i = layerOf(k); return i === -1 ? "" : plainCountryName(resolveLocValue(look, Ls[i][k])); };
+  const OLD = ["neutrality", "democratic", "fascism", "communism"];
+  const gs = (Array.isArray(groups) && groups.length ? groups : OLD).map((g) => String(g)).filter(Boolean);
+  const prefer = OLD.filter((g) => gs.includes(g)).concat(gs.filter((g) => !OLD.includes(g)));
+  const rp = String(rulingParty || "").trim();
+  const cos = String(cosmeticTag || "").trim();
+  const order = [];
+  if (cos && cos !== T) { if (rp) order.push(`${cos}_${rp}`); order.push(cos); }
+  if (rp) order.push(`${T}_${rp}`);
+  order.push(T);
+  const shownKey = rp ? order.find((k) => layerOf(k) !== -1) || "" : "";
+  const bareAt = layerOf(T);
+  // The layer "lower" is measured from: the start name's; with the ruling party unknown, the highest layer naming the country at all.
+  const named = [T, ...gs.map((g) => `${T}_${g}`)].map(layerOf).filter((i) => i !== -1);
+  const refAt = rp && shownKey ? layerOf(shownKey) : (named.length ? Math.min(...named) : -1);
+  const notLower = (k) => { const i = layerOf(k); return i !== -1 && (refAt === -1 || i <= refAt); };
+  const groupKeys = prefer.map((g) => `${T}_${g}`);
+  const oldGroup = OLD.filter((g) => gs.includes(g)).map((g) => `${T}_${g}`).find(notLower) || "";
+  let labelKey = "";
+  // #a-renamed-ideology-keeps-the-name — the game can still show the bare name's layer: a group no layer names shows the bare name,
+  // and one named on the bare name's layer, or under it, shows that name
+  const bareLayerShown = bareAt !== -1 && gs.some((g) => { const i = layerOf(`${T}_${g}`); return i === -1 || i >= bareAt; });
+  if (notLower(T) || bareLayerShown) labelKey = T;   // the bare name: not a lower layer's, or one the game still shows
+  else if (bareAt !== -1 && rp && shownKey) labelKey = shownKey;   // the bare name is a lower layer's the game never shows: the start name
+  else labelKey = oldGroup || (rp ? shownKey : "") || groupKeys.find(notLower) || shownKey || groupKeys.find((k) => layerOf(k) !== -1) || "";
+  const label = (labelKey && text(labelKey)) || T;
+  const shown = shownKey ? text(shownKey) : "";
+  const names = [];
+  const add = (s) => { if (s && s !== label && !names.includes(s)) names.push(s); };
+  add(shown);
+  for (const g of gs) { const k = `${T}_${g}`; if (layerOf(k) !== -1) add(text(k)); else if (bareAt !== -1) add(text(T)); }
+  if (cos && cos !== T) for (const g of gs) { const k = `${cos}_${g}`; if (layerOf(k) !== -1) add(text(k)); else if (layerOf(cos) !== -1) add(text(cos)); }
+  // …and the other texts of a key whose text is one of its names: its layer's files give it two, and the game shows one of them
+  const As = Array.isArray(alternates) ? alternates : [];
+  const altsOf = (k) => { const i = layerOf(k); const m = i === -1 ? null : As[i]; const xs = m && typeof m.get === "function" ? m.get(k) : null; return Array.isArray(xs) ? xs : []; };
+  const nameKeys = [T, ...gs.map((g) => `${T}_${g}`)].concat(cos && cos !== T ? [cos, ...gs.map((g) => `${cos}_${g}`)] : []);
+  for (const k of nameKeys) {
+    const xs = altsOf(k);
+    if (!xs.length) continue;
+    const own = text(k);
+    if (own !== label && !names.includes(own)) continue;   // a key whose own text is no name of it: neither are its others
+    for (const v of xs) add(plainCountryName(resolveLocValue(look, v)));
+  }
+  return { label, shown, names };
+}
+const treeCopyListWords = (xs, n = 6) => (xs.length > n ? `${xs.slice(0, n).join(", ")} and ${xs.length - n} more` : (xs.length > 1 ? `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}` : xs.join("")));
+
+// ⛔ #a-lower-layer-file-is-viewed-not-adopted — why a tree file cannot be saved from the focus page, in a modder's words; "" when it can.
+const FOCUS_READONLY_BASE = "base game file (⚙ Allow editing vanilla game files is off)";
+function focusFileReadOnlyReason(abs) {
+  if (!abs) return "";
+  try { assertPathNotInGameRoot(abs); } catch (_) { return FOCUS_READONLY_BASE; }
+  return "";
+}
+// …and the third reason, for a tree file of a mod the working mod depends on that is neither of those (a local base mod): a change
+// there changes that mod, and the focus page offers the modder a copy of their own instead. Given by buildFocusTreeList, which
+// knows the working mod; /api/save still writes the file it is given (the file picker's contract, #inherited-tree-unlabelled).
+function focusReadOnlyDependencyReason(modName) {
+  return `${modName ? `In ${modName}, the mod yours depends on.` : "In a mod yours depends on."} Your changes belong in your own mod: use your own copy.`;
+}
+
+// The parse of every tree /api/focus/tree-list and /api/focus/tree-for-country read (kept while every file it read is the same),
+// and the allow_branch index of a mod's script files (re-checked at most every ALLOW_BRANCH_INDEX_TRUST_MS, and at once after
+// any write of Nova's into one of its layers). dropFocusTreeCaches() lets a writer of trees drop both.
+const _focusTreeScanCache = new Map();
+const _allowBranchIndexCache = new Map();
+const ALLOW_BRANCH_INDEX_TRUST_MS = 15000;
+// …and the split's (#a-country-gets-its-own-tree): every id and tree id in a mod's layers, and which languages name a tree's focuses.
+const _treeCopyLayerCache = new Map();
+const _treeCopyLocScanCache = new Map();
+function dropFocusTreeCaches() {
+  _focusTreeScanCache.clear();
+  _allowBranchIndexCache.clear();
+  _treeCopyLayerCache.clear();
+  _treeCopyLocScanCache.clear();
+}
+// ⛔ #a-focus-cache-keeps-every-mod — EACH OF THE FOUR KEEPS THE LAST FOCUS_CACHE_MODS MODS IT WAS ASKED ABOUT, AND NO MORE. They
+// were never cut, only cleared by a tree write, so every mod a modder opened in a session stayed in memory with its whole index:
+// measured after a full GC (node --expose-gc, one tree list, one judged shared-tree list and one split preview per mod), 969 MB
+// over Millennium Dawn, Old World Blues and the base game, 368 MB of it in these four; seven big mods reached 1.7 GB, and 3.3 GB
+// in a server that was not collected. The least recently used goes first: a hit moves its mod to the end (focusCacheGet). With
+// the bound and keptString below, the same requests ended at 618 MB, 17 MB of it in these four (the rest is held elsewhere: the
+// country catalogue, the localisation maps…). test-a-focus-cache-keeps-two-mods.js.
+const FOCUS_CACHE_MODS = 2;
+function focusCacheGet(map, key) {
+  if (!map.has(key)) return undefined;
+  const v = map.get(key);
+  map.delete(key);
+  map.set(key, v);
+  return v;
+}
+function focusCacheSet(map, key, value) {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > FOCUS_CACHE_MODS) map.delete(map.keys().next().value);
+}
+/** What the four caches hold now, oldest first (for tests: #a-focus-cache-keeps-every-mod). */
+function focusTreeCacheKeys() {
+  return { scan: [..._focusTreeScanCache.keys()], allowBranch: [..._allowBranchIndexCache.keys()], layers: [..._treeCopyLayerCache.keys()], locNames: [..._treeCopyLocScanCache.keys()] };
+}
+// ⛔ #a-focus-cache-keeps-every-mod — …AND WHAT THEY KEEP IS THE NAMES, NOT THE FILES THE NAMES WERE CUT FROM. V8 keeps a slice of 13
+// characters or more (a regex capture, a trim, a split) as a view into the string it was cut from, so a Set of 200 ids cut from
+// a 47 MB text kept all 47 MB alive (measured, node 24). The ids, rules and names these caches keep were each such a view, so
+// they kept every national_focus, script and localisation file they were read from. keptString() is a copy of its own: the
+// concatenation is flattened into a new string when it is sliced, and the parent can go (measured: +0 MB for the same 200 ids).
+const keptString = (s) => (typeof s === "string" && s.length >= 13 ? (" " + s).slice(1) : s);
 
 // ===== Continuous focus palettes (common/continuous_focus/*.txt) ================================
 // Continuous focuses are NOT part of national_focus trees — they live in their own palette files and
@@ -4585,6 +6705,21 @@ function trailingPdxNote(lineTail) {
   return "";
 }
 
+// #idea-picture-trailing-blank — THE ONE READER OF AN IDEA'S `picture = …` LINE, for the routes that hand the token
+// to a page or copy its picture.
+//
+// Three routes had a pattern of their own, and edit-payload's (the same one public/ideas.js used twice) wanted the end
+// of the line straight after the token: `picture = ger_mefo_bills ` with a trailing blank matched nothing, the Spirit
+// maker fell back to GFX_idea_<id>, and a no-edit Save wrote `picture = <id>`, a sprite that does not exist. 259 idea
+// lines in the base game end that way, 230 in Road to 56. The other two read `\s*$`, which took the blank but not a
+// note after the token (150 such notes across the installed corpora). This one takes both, and a quoted token; the
+// page's IDEA_PICTURE_LINE_RE is the same pattern.
+const IDEA_PICTURE_LINE_RE = /^\s*picture\s*=\s*"?([A-Za-z0-9_\.:-]+)"?[ \t]*(?:#.*)?$/m;
+function ideaPictureTokenOf(blockText) {
+  const m = IDEA_PICTURE_LINE_RE.exec(String(blockText || ""));
+  return m ? String(m[1] || "").trim() : "";
+}
+
 function mergePictureIntoIdeaBlock(blockText, pictureToken) {
   let pic = String(pictureToken || "").trim();
   if (pic.startsWith("GFX_idea_")) pic = pic.substring(9);
@@ -4594,8 +6729,13 @@ function mergePictureIntoIdeaBlock(blockText, pictureToken) {
     // Keep the line's OWN indentation. `^\s*` also matches newlines, so the old form could start the
     // match on an earlier blank line and pull the picture up onto it, and the fixed "\t" replacement
     // re-indented a three-tab line to one. #spirit-modifier-newlines
-    return bt.replace(/^([ \t]*)picture[ \t]*=[ \t]*([^\r\n]*)/m,
-      (_all, indent, tail) => `${indent}picture = ${pic}${trailingPdxNote(tail)}`); // #idea-scalar-note-deleted
+    return bt.replace(/^([ \t]*)picture[ \t]*=[ \t]*([^\r\n]*)/m, (all, indent, tail) => {
+      // #idea-picture-trailing-blank — the same picture is not a change: the line stays exactly as the author wrote it,
+      // its blanks and quotes included, so a no-edit save leaves it alone.
+      const had = /^"([^"\r\n]*)"/.exec(tail) || /^([^\s#{}"]+)/.exec(tail);
+      if (had && had[1].trim() === pic) return all;
+      return `${indent}picture = ${pic}${trailingPdxNote(tail)}`; // #idea-scalar-note-deleted
+    });
   }
   const m = bt.match(/^\s*([A-Za-z0-9_]+)\s*=\s*\{/m);
   if (m && m.index !== undefined) {
@@ -5136,19 +7276,29 @@ function mergeEditModeModifierIntoIdeaBlock(blockText, selectedEffectsRaw) {
   return out;
 }
 
+// Returns true when it took a line out of the file (and so wrote it), false when it left the file alone.
 function removeIdeaLocalizationLines(locAbs, ideaId) {
-  if (!fs.existsSync(locAbs)) return;
-  // Repair the header on read for parity with every other loc writer — a headerless/BOM-less file gets
-  // fixed here rather than perpetuated (writeUtf8BomFile re-adds the BOM below).
-  let locTxt = ensureOrRepairLocalizationHeader(readLocalizationTextForWrite(locAbs));
+  if (!fs.existsSync(locAbs)) return false;
+  // ⛔ #a-loc-remover-gave-a-translation-an-english-header — THE BODY OF removeExactKeyLocalizationLines, which already
+  // learnt all of this (#loc-remove-gave-a-translation-an-english-header, #loc-remove-touched-the-line-above). This one
+  // ran every file through ensureOrRepairLocalizationHeader, which knows only `l_english:`, so deleting or renaming a
+  // spirit put `l_english:` above the own header of each translation that named it (Millennium Dawn's Nepal spirits:
+  // all nine). It then collapsed every run of blank lines in the file, and wrote the file whether or not a line had
+  // gone. Now: the header and every other line are left as they are, the key's line goes with its own line break,
+  // and a file nothing was taken out of is not written (no backup either). Read through the decode guard, so a file
+  // that is not UTF-8 is skipped rather than refused (#legacy-loc-strip-clobber).
+  const txt = readLocalizationTextForStrip(locAbs);
+  if (txt === null) return false;
   // HOI4 loc version number is OPTIONAL: `KEY:0 "..."`, `KEY:2 "..."`, `KEY: "..."` and `KEY:"..."` are all
   // valid and game-loaded (vanilla + MD ship the version-less form by the million). Match any of them so a
   // hand-edited / inherited name line isn't orphaned on delete (was hardcoded `:0`, missing every other form).
-  const nameRe = locLineRegExp(ideaId, "gm");
-  const descRe = locLineRegExp(`${ideaId}_desc`, "gm");
-  locTxt = locTxt.replace(nameRe, "");
-  locTxt = locTxt.replace(descRe, "");
-  writeUtf8BomFile(locAbs, locTxt.replace(/\n{3,}/g, "\n\n").replace(/\n+$/, "\n")); // same trailing collapse as the event/exact-key strippers
+  const keyRe = new RegExp(`^[ \\t]*${escapeRegExpForIdeaScan(ideaId)}(?:_desc)?:\\d*[ \\t]*".*"[ \\t]*(?:#[^\\n]*)?$(?:\\r?\\n)?`, "gm");
+  const body = txt.replace(/^﻿/, ""); // writeUtf8BomFile puts the BOM back
+  let cleaned = body.replace(keyRe, "");
+  if (cleaned === body) return false;
+  if (!/\n$/.test(body)) cleaned = cleaned.replace(/\r?\n$/, "");
+  writeUtf8BomFile(locAbs, cleaned);
+  return true;
 }
 
 // Remove every localization key for a deleted event (<eventId>.t / .d / .a / … — title, desc, options)
@@ -5209,13 +7359,27 @@ function removeEventLocalizationLines(modRoot, eventId, keepKeys) {
       if (txt === null) continue;
       if (!probe.test(txt)) continue;
       // Version number is OPTIONAL in HOI4 loc (`KEY:0 "..."`, `KEY:2 "..."`, `KEY: "..."`, `KEY:"..."`), so
-      // match `:\d*\s*` — a version-less event key (hand-edited, or in MD's own style) was probed as present
+      // match `:\d*` — a version-less event key (hand-edited, or in MD's own style) was probed as present
       // yet left behind by the old `:\d+\s+`, orphaning it while the delete reported success.
-      const keyRe = new RegExp(`^\\s*(${esc}\\.[A-Za-z0-9_]+):\\d*\\s*".*"[ \\t]*(?:#[^\\n]*)?$`, "gm");
+      //
+      // ⛔ #a-loc-remover-gave-a-translation-an-english-header — THE BODY OF removeExactKeyLocalizationLines BELOW, which
+      // learnt this in 1.0.7 (#loc-remove-gave-a-translation-an-english-header, #loc-remove-touched-the-line-above) while
+      // this sibling kept the old one. It ran every file it changed through ensureOrRepairLocalizationHeader, which knows
+      // only `l_english:`, so each translation holding one of the event's keys came back opening with `l_english:` above
+      // its own `l_french:` (Millennium Dawn's Nepal events: all nine translations, on a Save, a delete or a rename).
+      // `^\s*` under the m flag also starts between the `\r` and `\n` of a CRLF line break and took blank lines with it,
+      // and the file-wide `\n{3,}` collapse then left lone carriage returns where a blank line had been (The Road to 56's
+      // ADR_l_english.yml: ` #events\r\r\r\r\r\n`). Now each key's line goes with its own line break and nothing else in
+      // the file changes: the header, the line endings, the blank lines.
+      const keyRe = new RegExp(`^[ \\t]*(${esc}\\.[A-Za-z0-9_]+):\\d*[ \\t]*".*"[ \\t]*(?:#[^\\n]*)?$(?:\\r?\\n)?`, "gm");
+      const body = txt.replace(/^﻿/, ""); // writeUtf8BomFile puts the BOM back
       // …but keep any key something ELSE still points at. #event-loc-shared-key
-      const cleaned = ensureOrRepairLocalizationHeader(txt)
-        .replace(keyRe, (line, key) => (keep.has(key) ? line : ""))
-        .replace(/\n{3,}/g, "\n\n").replace(/\n+$/, "\n"); // trailing collapse: a delete otherwise left one extra EOF newline per create→delete cycle
+      let cleaned = body.replace(keyRe, (line, key) => (keep.has(key) ? line : ""));
+      // ⛔ #a-no-edit-save-writes-nothing — a file this takes no line out of is left alone. Every event Save runs this sweep,
+      // and it rewrote each .yml holding one of the event's keys even when every key was kept: a Save that changed nothing
+      // rewrote the mod's localisation and kept a backup of it, pushing an older backup of real work out of the pool.
+      if (cleaned === body) continue;
+      if (!/\n$/.test(body)) cleaned = cleaned.replace(/\r?\n$/, "");
       try { writeUtf8BomFile(p, cleaned); changed.push(p); } catch (_) {}
     }
   };
@@ -5284,10 +7448,80 @@ function removeExactKeyLocalizationLines(modRoot, baseKey) {
   return changed;
 }
 
+// #mio-rename-rebuilds-the-company — MOVE localisation keys to new names: every language, each line where it stands, with its
+// indent, version digit, text and trailing note; only the key changes. A file that already defines the new key loses the old line
+// instead (with its own line break, as removeExactKeyLocalizationLines takes it), so the move never makes a second definition.
+// ⛔ #a-rename-moves-its-localisation — …and the event, decision, spirit and character renames move theirs the same way.
+// `copy: true` keeps the old line and puts the new one right below it, in the file's own line ending, for a key something else
+// still names; a file that already defines the new key is then left as it is.
+//
+// ⛔ #a-rename-takes-one-backup-per-file — ALL OF A RENAME'S KEYS IN ONE PASS. This moved one key per call, and a rename moves
+// several (an event's title, description and every option; a decision's, character's, spirit's or company's name and _desc), so
+// each .yml was rewritten once per key, each time with a backup: renaming nepal.1 in a copy of Millennium Dawn's Nepal events took
+// 42 backups, four of each of its ten language files, and Nova keeps only its newest 200. `pairs` is [{ from, to, copy }], applied
+// in order to each file's text with the same line pattern and the same "already defines the new key" test, asked of the text as
+// the pairs before it left it, so the bytes are those of the single moves one after another; each changed file is written once.
+// Returns the files written.
+function moveModLocKeys(modRoot, pairs) {
+  const todo = (Array.isArray(pairs) ? pairs : [])
+    .map((p) => ({ from: String((p && p.from) || ""), to: String((p && p.to) || ""), copy: !!(p && p.copy) }))
+    .filter((p) => p.from && p.to && p.from !== p.to);
+  const locRoot = path.join(modRoot, "localisation");
+  if (!todo.length || !fs.existsSync(locRoot)) return [];
+  for (const t of todo) t.lineRe = new RegExp(`^([ \\t]*)${escapeRegExpForIdeaScan(t.from)}(:\\d*[ \\t]*".*"[ \\t]*(?:#[^\\n]*)?)$(\\r?\\n)?`, "gm");
+  const changed = [];
+  const walk = (dir) => {
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return; }
+    for (const ent of entries) {
+      const p = path.join(dir, ent.name);
+      if (ent.isDirectory()) { walk(p); continue; }
+      if (!/\.yml$/i.test(ent.name)) continue;
+      const txt = readLocalizationTextForStrip(p);
+      if (txt === null) continue;
+      let body = txt.replace(/^﻿/, ""); // writeUtf8BomFile puts the BOM back
+      let moved = false;
+      for (const t of todo) {
+        if (!body.includes(t.from)) continue;
+        const hasTo = locLineRegExp(t.to).test(body);
+        t.lineRe.lastIndex = 0;
+        const eol = body.indexOf("\r\n") !== -1 ? "\r\n" : "\n";
+        const next = body.replace(t.lineRe, (m, indent, rest, nl) => {
+          if (hasTo) return t.copy ? m : "";
+          const line = `${indent}${t.to}${rest}`;
+          return t.copy ? `${m}${nl ? "" : eol}${line}${nl || ""}` : `${line}${nl || ""}`;
+        });
+        if (next === body) continue;
+        // …as the next single move read it back: writeUtf8BomFile takes one leading BOM off what it is handed.
+        body = next.replace(/^﻿/, "");
+        moved = true;
+      }
+      if (!moved) continue;
+      try { writeUtf8BomFile(p, body); changed.push(p); } catch (_) {}
+    }
+  };
+  walk(locRoot);
+  if (changed.length) { try { bumpLocalizationWriteEpoch(); } catch (_) {} }
+  return changed;
+}
+
+// Where each `<ideaId> = {` that deleteIdeaDefinitionFromIdeasFile removes sits in `text`: its own pattern, the id's position.
+// The delete takes EVERY one, so a file holding two is refused before anything is written (#one-id-twice-in-one-file).
+function ideaBlocksTheDeleteRemoves(text, ideaId) {
+  const src = String(text == null ? "" : text);
+  const re = new RegExp(`(^|\\n)(\\s*)${escapeRegExpForIdeaScan(ideaId)}\\s*=\\s*\\{`, "g");
+  const out = [];
+  let m;
+  while ((m = re.exec(src))) out.push(m.index + (m[1] ? m[1].length : 0) + (m[2] ? m[2].length : 0));
+  return out;
+}
+
 function deleteIdeaDefinitionFromIdeasFile(activeRoot, relativeFile, ideaId, targetLocalizationPathRaw, sourceRoot = "", keepLocalization = false) {
   let abs = "";
+  let ideaRoot = "";
   try {
     const root = sourceRoot ? resolveAllowedModDirectory(sourceRoot) : activeRoot;
+    ideaRoot = root;
     abs = resolveCommonIdeasTxtUnderActiveRoot(root, relativeFile);
   } catch (err) {
     const e = new Error(err && err.message ? err.message : "Invalid target idea path.");
@@ -5322,6 +7556,14 @@ function deleteIdeaDefinitionFromIdeasFile(activeRoot, relativeFile, ideaId, tar
       sampleIdeaIds: existingBlocks.slice(0, 16).map((it) => it.ideaId),
     };
     throw e;
+  }
+  // ⛔ #one-id-twice-in-one-file — the removal below takes EVERY block under this id, so in a file defining it twice the copy
+  // the spirit list never showed went with it (the list shows the first). That file is left as it is. A rename's or a move's
+  // cleanup asks this before its write (/api/ideas/upsert-definition); here it holds for the Delete button.
+  {
+    const twice = idDefinedMoreThanOnceError(`The spirit ${ideaId}`, path.relative(ideaRoot, abs).replace(/\\/g, "/"), existing,
+      ideaBlocksTheDeleteRemoves(existing, ideaId), "deleted");
+    if (twice) { twice.reason = "idea_defined_more_than_once"; throw twice; }
   }
   let rebuilt = existing;
   const re = new RegExp(`(^|\\n)(\\s*)${escapeRegExpForIdeaScan(ideaId)}\\s*=\\s*\\{`, "g");
@@ -5423,13 +7665,18 @@ function deleteIdeaDefinitionFromIdeasFile(activeRoot, relativeFile, ideaId, tar
         else if (e.name.toLowerCase().endsWith(".yml")) locFiles.push(p);
       }
     })(locRoot);
+    // Each file on its own: one that cannot be written must not stop the others being cleaned. The file named back is one
+    // a line really came out of (#a-loc-remover-gave-a-translation-an-english-header — the remover now says so).
     for (const lp of locFiles) {
       let txt = ""; try { txt = fs.readFileSync(lp, "utf8"); } catch (_) { continue; }
-      if (probe.test(txt)) { removeIdeaLocalizationLines(lp, ideaId); if (!targetLocPath) targetLocPath = lp; }
+      if (!probe.test(txt)) continue;
+      let took = false;
+      try { took = removeIdeaLocalizationLines(lp, ideaId); } catch (_) { took = false; }
+      if (took && !targetLocPath) targetLocPath = lp;
     }
     if (targetLocalizationPathRaw) {
       const tp = resolveLocalizationPath(String(targetLocalizationPathRaw).trim(), activeRoot);
-      if (fs.existsSync(tp)) { removeIdeaLocalizationLines(tp, ideaId); if (!targetLocPath) targetLocPath = tp; }
+      if (fs.existsSync(tp)) { let took = false; try { took = removeIdeaLocalizationLines(tp, ideaId); } catch (_) {} if (took && !targetLocPath) targetLocPath = tp; }
     }
   } catch (_e) { /* loc cleanup is best-effort */ }
   try {
@@ -5866,7 +8113,10 @@ function upsertIdeaDefinitionInIdeasFile(
   formSections = null,
   // The id the SOURCE knows this spirit by. Differs from ideaId only on a rename, and without it the
   // seed below looks for a name the source has never heard of. #spirit-rename-seeds-from-the-new-id
-  sourceIdeaId = ""
+  sourceIdeaId = "",
+  // Run once the spirit is written and before its English text is: a rename moves its localisation here, so a save
+  // refused before the write moves nothing. #a-refused-rename-moves-nothing
+  afterDefinitionWrite = null
 ) {
   const abs = resolveCommonIdeasTxtUnderActiveRoot(activeRoot, relativeFile);
   let existing = "";
@@ -5927,6 +8177,24 @@ function upsertIdeaDefinitionInIdeasFile(
     throw new Error("Cannot edit: spirit not found in the selected idea file or source root.");
   }
   
+  // ⛔ #a-country-spirit-save-keeps-its-traits — A RENAME OF A SPIRIT THIS FILE HOLDS IS AN EDIT OF IT UNDER A NEW ID.
+  //
+  // The Spirits page sends a rename as a create (it looks the NEW id up and finds none), with no sourceRoot when the
+  // spirit is the mod's own, so this built the new block from the form alone: everything the form has no box for was
+  // gone — a country spirit's traits (the base game's SWE_gustaf_v_idea, whose trait is its whole effect), and any
+  // spirit's targeted_modifier, ai_will_do, on_remove. The block being renamed is the seed, and it is merged the way an
+  // edit merges, so the form's sections still replace what they show and an emptied box still clears.
+  const renameSeedId = String(sourceIdeaId || "").trim();
+  const renamingInFile = modeNorm === "create" && !hadIdea && !String(sourceRoot || "").trim()
+    && !!renameSeedId && renameSeedId !== ideaId && blockMap.has(renameSeedId);
+  if (renamingInFile) {
+    const seed = String(blockMap.get(renameSeedId));
+    const retitled = seed.replace(
+      new RegExp("^(\\s*)" + escapeRegExpForIdeaScan(renameSeedId) + "(\\s*=\\s*\\{)"), (_m, lead, tail) => lead + ideaId + tail);
+    // Only a block that now opens with the new id; one that did not would be written under the old id and then deleted.
+    if (retitled !== seed) blockMap.set(ideaId, retitled);
+  }
+
   const hasIdeaNow = blockMap.has(ideaId);
   const isPlainStringPayload = Array.isArray(selectedEffectsRaw) && selectedEffectsRaw.length > 0 && typeof selectedEffectsRaw[0] === "string";
 
@@ -5937,16 +8205,24 @@ function upsertIdeaDefinitionInIdeasFile(
     hasSelectedEffects = safeEffects.length > 0;
   }
 
-  // Country national spirits never carry cost/ledger/traits — those are hireable
-  // advisor/designer concepts. Force them empty so we can't emit a contradictory
-  // block even if the client sends stale values from hidden fields.
+  // ⛔ #a-country-spirit-save-keeps-its-traits — the form has no cost, ledger or traits box for a country spirit, so
+  // whatever the request says about them is not the modder's: those three are left out of the keys this save owns,
+  // and what the block already says stays as it is. This forced them EMPTY, on the premise that "country national
+  // spirits never carry cost/ledger/traits" — and an empty key is a deletion (mergeKeysIntoIdeaBlock). The premise is
+  // false: the base game gives SWE_gustaf_v_idea no modifier at all, its `traits = { SWE_former_autocrat }` IS its
+  // effect, and george_v, ENG_george_vi and HOL_wilhelmina carry `traits = { popular_figurehead }` (+15% stability).
+  // Opening one and pressing Save, or renaming it, deleted the line. Country spirits with traits: base game 4,
+  // Road to 56 74, Rise of Nations 23 (and 9 with a cost), New Ways 6, Old World Blues 2. A stale value from a hidden
+  // box still cannot be written, which is what the forcing was for; a spirit made from scratch gets none, as before.
   const isCountrySpirit = String(category || "country").trim() === "country";
-  const keysToMerge = preserveIdeaAtVarKeys(blockMap.get(ideaId), existing, {
-    cost: isCountrySpirit ? "" : (cost || ""),
-    removal_cost: removalCost || "",
-    ledger: isCountrySpirit ? "" : (ledger || ""),
-    traits: isCountrySpirit ? "" : (traits || "")
-  });
+  const keysToMerge = preserveIdeaAtVarKeys(blockMap.get(ideaId), existing, isCountrySpirit
+    ? { removal_cost: removalCost || "" }
+    : {
+      cost: cost || "",
+      removal_cost: removalCost || "",
+      ledger: ledger || "",
+      traits: traits || "",
+    });
 
   // Whether this block is one Nova composed from nothing (so its layout is ours to normalise) or the mod's
   // own block merged into (so it is not).
@@ -5968,7 +8244,7 @@ function upsertIdeaDefinitionInIdeasFile(
       // clearOwnedSections: this is an EXISTING block, so an omitted form section means the user emptied that
       // box and the old one has to go. #cleared-box-does-not-clear
       block = mergePlainStringEffectsIntoIdeaBlock(block, selectedEffectsRaw, true, formSections);
-    } else if (modeNorm === "edit" && Array.isArray(selectedEffectsRaw) && !selectedEffectsRaw.length) {
+    } else if ((modeNorm === "edit" || renamingInFile) && Array.isArray(selectedEffectsRaw) && !selectedEffectsRaw.length) {
       // Every box emptied at once. isPlainStringPayload needs a first element to recognise the shape, so an
       // empty array used to fall through to the structured-modifier merge — which clears `modifier` and
       // leaves `available`, `allowed`, `visible` and `on_add` standing. An empty array from this editor is
@@ -6181,7 +8457,12 @@ function upsertIdeaDefinitionInIdeasFile(
   // turned 21 of Road to 56's switzerland.txt lines into lone LF, a diff of 21 lines the modder did not
   // touch. Normalise to the file's OWN ending here, at the one place that writes it.
   if (/\r\n/.test(String(existing || ""))) finalRebuilt = finalRebuilt.replace(/\r?\n/g, "\r\n");
-  safeModWrite(abs, finalRebuilt, "spirit-save"); // backup-then-atomic (recoverable)
+  // ⛔ #a-no-edit-save-writes-nothing — only text that differs from the file is written, as the event and decision writers
+  // do: a Save that changed nothing pushed an older backup of real work out of the pool. The catalog is still cleared
+  // below either way; clearing costs only a rebuild.
+  if (!fs.existsSync(abs) || matchExistingLineEndings(abs, finalRebuilt) !== existing) {
+    safeModWrite(abs, finalRebuilt, "spirit-save"); // backup-then-atomic (recoverable)
+  }
   // #idea-write-without-cache-clear — /api/ideas/catalog is served from an in-memory Map with a 24-hour TTL
   // and, unlike the disk cache it fronts, NO fingerprint check. So every writer of common/ideas has to clear
   // it by hand, and each one that forgets makes freshly written content invisible to every spirit/idea picker
@@ -6191,6 +8472,16 @@ function upsertIdeaDefinitionInIdeasFile(
   // caller cannot repeat the omission. Clearing a cache only ever costs a rebuild, so it is safe to do
   // unconditionally on a write that has already succeeded.
   try { clearIdeasCatalogCache(); } catch (_) {}
+  // ⛔ #a-refused-rename-moves-nothing — the spirit is on disk now, so a rename's localisation follows it HERE: after this
+  // write and before the English text below, which then finds the moved lines and leaves them be. The route used to move
+  // them before calling this function, and every refusal above (an unbalanced brace typed into a box, a file whose braces
+  // do not add up, a write that failed) then answered "Save failed" over files it had already changed: renaming a copy of
+  // Millennium Dawn's NEP_National_Unity_Campaign with one stray `{` rewrote all ten MD_nepal_events files, kept a backup
+  // of each, and left the spirit showing raw keys in every language. The event, decision and character renames already
+  // moved theirs after their own write.
+  if (typeof afterDefinitionWrite === "function") {
+    try { afterDefinitionWrite(); } catch (_) { /* never fail a save for loc tidying: the spirit is written */ }
+  }
 
   const defaultLocPath = targetLocalizationPathRaw
     ? resolveLocalizationPath(String(targetLocalizationPathRaw).trim(), activeRoot)
@@ -6234,8 +8525,10 @@ function upsertIdeaDefinitionInIdeasFile(
     } catch (_) {}
     return ideaId;
   })();
-  const nameHome = findModLocalizationFileDefiningKey(activeRoot, locKey) || defaultLocPath;
-  const descHome = findModLocalizationFileDefiningKey(activeRoot, `${locKey}_desc`) || defaultLocPath;
+  const nameOwnedAt = findModLocalizationFileDefiningKey(activeRoot, locKey);
+  const descOwnedAt = findModLocalizationFileDefiningKey(activeRoot, `${locKey}_desc`);
+  const nameHome = nameOwnedAt || defaultLocPath;
+  const descHome = descOwnedAt || defaultLocPath;
   // asLiteralReplacement, or a dollar sign in the name or description acts as a regex backreference and
   // rewrites the file (#literal-loc-replacement). The earlier sweep matched `.replace(re, line)` and so
   // missed every site that names its variable something else — this one and the characters writer both.
@@ -6248,18 +8541,45 @@ function upsertIdeaDefinitionInIdeasFile(
   const writeLocKeyInPlace = (absPath, key, value) => {
     fs.mkdirSync(path.dirname(absPath), { recursive: true });
     if (!fs.existsSync(absPath)) writeUtf8BomFile(absPath, "l_english:\n");
-    let txt = ensureOrRepairLocalizationHeader(readLocalizationTextForWrite(absPath));
-    const re = locLineRegExp(key);
-    const line = `${key}:0 "${value}"`;
-    txt = re.test(txt) ? txt.replace(re, (_m, _p, trail) => line + (trail || "")) : `${txt.replace(/\s*$/, "")}\n${line}\n`;
+    const onDisk = readLocalizationTextForWrite(absPath);
+    let txt = ensureOrRepairLocalizationHeader(onDisk);
+    const inPlace = setLocLineValue(txt, key, value); // #loc-writer-keeps-the-line — `value` is escaped already
+    txt = inPlace !== null ? inPlace : `${txt.replace(/\s*$/, "")}\n${key}:0 "${value}"\n`;
+    // ⛔ #a-no-edit-save-writes-nothing — only a line that changes is written. A spirit whose name the mod defines had both
+    // its lines rewritten on every Save, the same text back, and a backup kept each time: two older backups of real work
+    // pushed out of the pool by a Save that changed nothing. Compared as writeUtf8BomFile would write it: with the BOM,
+    // in the file's own line endings.
+    if (matchExistingLineEndings(absPath, `\uFEFF${txt.replace(/^\uFEFF/, "")}`) === onDisk) return;
     writeUtf8BomFile(absPath, txt);
   };
-  writeLocKeyInPlace(nameHome, locKey, nameVal); // #spirit-loc-ignores-the-name-redirect
+  // #spirit-name-shows-id-over-inherited-loc — A KEY THE MOD DOES NOT DEFINE IS LEFT TO THE LAYERS BELOW
+  // unless the box says something they do not. A spirit copied in from the base game (france.txt is the usual
+  // override) has its name in the base game's loc, not the mod's; the editor showed the id in the name box,
+  // and Save wrote `FRA_dirigisme:0 "FRA_dirigisme"` into the mod, a second definition of the key with no
+  // defined winner. So for a key the mod does not own, nothing is written when the box holds the key or the
+  // id (what the editor shows when it has no name) or exactly what the layers below already say. A key the mod
+  // DOES own is written as before: the box is showing the mod's own text, and changing it back to the base
+  // game's wording is an edit.
+  // The two keys only, never the whole layered map: a loc write ends that map's cache, so building it here re-parsed every
+  // .yml of the base game and the dependencies on the Save after any other (#spirit-open-rebuilds-the-whole-loc-map).
+  let belowLoc = null;
+  const belowText = (bucket, key) => {
+    if (belowLoc === null) { try { belowLoc = layeredLocValuesFor(activeRoot, [locKey, `${locKey}_desc`]) || {}; } catch (_) { belowLoc = {}; } }
+    const v = (belowLoc[bucket] || {})[key];
+    return typeof v === "string" ? v : null;
+  };
+  const sameLocText = (a, b) => b !== null && String(a == null ? "" : a).replace(/\r\n?/g, "\n").trim() === b.replace(/\r\n?/g, "\n").trim();
+  const typedName = String(name != null ? name : ideaId).trim();
+  const nameAddsNothing = !nameOwnedAt && (typedName === locKey || typedName === ideaId || sameLocText(typedName, belowText("names", locKey)));
+  if (!nameAddsNothing) writeLocKeyInPlace(nameHome, locKey, nameVal); // #spirit-loc-ignores-the-name-redirect
   // #spirit-save-blanks-inherited-desc — same rule as #import-blanks-desc, on the save path. An explicit
   // `<id>_desc:0 ""` is not a no-op: it BLANKS the description in game, and since the mod loads last it beats
   // the one a dependency defines. So an empty box means "leave it alone" when the mod does not own the key
   // yet — and still means "clear it" when the mod does, because then the box is showing the mod's own text.
-  if (descVal !== "" || findModLocalizationFileDefiningKey(activeRoot, `${locKey}_desc`)) {
+  // …and since the editor now SHOWS the description the layers below give (#spirit-name-shows-id-over-inherited-loc),
+  // that same text coming back unchanged is "leave it alone" too.
+  const descAddsNothing = !descOwnedAt && (descVal === "" || sameLocText(desc, belowText("descriptions", `${locKey}_desc`)));
+  if (!descAddsNothing) {
     writeLocKeyInPlace(descHome, `${locKey}_desc`, descVal);
   }
   const targetLocPath = nameHome;
@@ -6492,7 +8812,13 @@ const MOD_INDEX_SCAN_DIRS = [
 // purpose is a ~300ms start. A readdir of the same tree is 33ms, and the only thing the index asks of it is
 // whether a flag file EXISTS for a tag (countryFlagExists → the country_no_flag rule), so the name list is a
 // complete signal. Editing a flag's PIXELS cannot change the index; adding or removing one can, and does.
-const MOD_INDEX_NAME_ONLY_DIRS = [["gfx", "flags"]];
+// ⛔ #mod-index-fingerprint-blind-dirs — …AND WHAT THE PAYLOAD READS BEYOND buildModIndex. computeModIndexPayload's backup_copy_in_mod
+// row (#a-backup-copy-left-in-the-mod) lists the copies an older Nova left in map/ and its old region folder, and Remove country's
+// archives in .nova/removed_countries/ (common/countries and history/countries are walked above). Which of them EXIST is the row; a size
+// changes only its MB figure, so names are a complete signal here too. Without these, a copy moved out of the mod by hand, as the row
+// tells the modder to do, was listed again on every relaunch, from the disk copy, until a fingerprinted file changed (review of b1).
+// Measured 2026-11-28, read only: 261 to 601 names in map/ across the base game and four Workshop maps, 1 to 2 ms to list.
+const MOD_INDEX_NAME_ONLY_DIRS = [["gfx", "flags"], ["map"], [".nova", "removed_countries"]];
 // Bump when the RULES change, not just when a mod's files do. The fingerprint below is built purely from the
 // mod's own content, so a user who had already run Mod Health kept being served the previous verdict from disk
 // until they happened to edit a file — a newly added rule would simply never fire for them.
@@ -6511,11 +8837,17 @@ const MOD_INDEX_NAME_ONLY_DIRS = [["gfx", "flags"]];
 // the mod changed, while Mod Health, which always rescans, said otherwise; and the next rule change would have done the same.
 // mod-index.js holds every rule, so a hash of it moves the key whenever any rule does; the label still names what changed for a
 // reader, and covers a change in this file's own payload code.
+// v7 = the counts take in the rows computeModIndexPayload adds after buildModIndex (#the-counts-missed-the-servers-own-rows). A copy
+//      saved before counted a mod whose only problem is an unresolved dependency as having none, and Home's cold start took it back.
+// v8 = the backup copies an older Nova left inside the mod are a row of their own (#a-backup-copy-left-in-the-mod). A copy saved
+//      before has no such row, and counted a mod holding them as having one problem fewer.
+// v9 = a dependency counts as found only where the pages read it, and a mod a dependency depends on that descriptor.mod does not
+//      list is a row of its own (#a-dependency-in-other-capitals-was-called-resolved, #an-addon-of-an-addon-reads-the-mod-under-it).
 function modIndexRulesVersion(rulesSource) {
-  return "rules-v6:" + crypto.createHash("sha1").update(rulesSource).digest("hex").slice(0, 16);
+  return "rules-v9:" + crypto.createHash("sha1").update(rulesSource).digest("hex").slice(0, 16);
 }
 const MOD_INDEX_RULES_VERSION = (() => {
-  try { return modIndexRulesVersion(fs.readFileSync(path.join(__dirname, "mod-index.js"))); } catch (_) { return "rules-v6"; }
+  try { return modIndexRulesVersion(fs.readFileSync(path.join(__dirname, "mod-index.js"))); } catch (_) { return "rules-v9"; }
 })();
 function modIndexFingerprint(modRoot, rulesVersion = MOD_INDEX_RULES_VERSION) {
   const parts = [rulesVersion];
@@ -6542,6 +8874,11 @@ function modIndexFingerprint(modRoot, rulesVersion = MOD_INDEX_RULES_VERSION) {
   // rare, low-impact (they'd only shift a few cross-mod ref warnings), and self-heal on the next edit.
   try { for (const d of resolveModDependencyRoots(modRoot) || []) parts.push(`dep:${String(d).toLowerCase()}`); } catch (_) {}
   try { const gr = resolveHoi4GameRoot(); if (gr) parts.push(`game:${String(gr).toLowerCase()}`); } catch (_) {}
+  // #a-dependency-in-other-capitals-was-called-resolved — and the descriptor itself, by its contents: what it declares decides
+  // which mods are read, and Mod Health's dependency rows are about it. Correcting a dependency's name as the row asks changed
+  // no file walked above, and the dependency set just above is matched without case, so Home's cold start took back the row
+  // the correction had answered.
+  try { parts.push("descriptor:" + crypto.createHash("sha1").update(fs.readFileSync(path.join(modRoot, "descriptor.mod"))).digest("hex")); } catch (_) {}
   return crypto.createHash("sha1").update(parts.join("\n")).digest("hex");
 }
 function modIndexDiskPath(modRoot) {
@@ -6549,8 +8886,9 @@ function modIndexDiskPath(modRoot) {
 }
 function readModIndexDisk(modRoot, fingerprint) {
   try {
-    const cached = JSON.parse(fs.readFileSync(modIndexDiskPath(modRoot), "utf8"));
-    if (cached && cached.fingerprint === fingerprint && cached.payload) return cached.payload;
+    const diskPath = modIndexDiskPath(modRoot);
+    const cached = JSON.parse(fs.readFileSync(diskPath, "utf8"));
+    if (cached && cached.fingerprint === fingerprint && cached.payload) { noteIconCacheHit(diskPath); return cached.payload; } // #the-cache-forgot-what-it-uses
   } catch (_) {}
   return null;
 }
@@ -6604,10 +8942,10 @@ function ensureOfficerCorpsSpiritGlow(modRoot, category) {
   const REL = path.join("interface", "countryofficercorpview.gui");
 
   // The gui the GAME will actually use for this mod: first root that has one wins.
-  let effective = "";
+  let effective = "", effectiveFrom = "";
   for (const r of roots) {
     const p = path.join(r, REL);
-    if (fs.existsSync(p)) { try { effective = fs.readFileSync(p, "utf8"); } catch (_) {} break; }
+    if (fs.existsSync(p)) { try { effective = fs.readFileSync(p, "utf8"); effectiveFrom = p; } catch (_) {} break; }
   }
   if (!effective) return out;
   out.checked = true;
@@ -6616,6 +8954,13 @@ function ensureOfficerCorpsSpiritGlow(modRoot, category) {
   if (new RegExp(`name\\s*=\\s*"${cat}_glow"`).test(effective)) return out;
 
   const modGuiPath = path.join(modRoot, REL);
+  // ⛔ #a-copy-needs-the-mod-it-is-copied-over — a mod with no gui of its own gets a COPY of the one below, glow added. The base game's,
+  // in an add-on whose base mod Nova cannot see, would replace that mod's whole officer-corps screen in game (Millennium Dawn ships its
+  // own, glow included). Not written, and `refused` says why: the spirit itself is saved all the same.
+  if (!fs.existsSync(modGuiPath)) {
+    try { refuseCopyFromBelow(modRoot, effectiveFrom, REL); }
+    catch (e) { if (e && e.refused) { out.refused = e.message; return out; } throw e; }
+  }
   let text = fs.existsSync(modGuiPath) ? fs.readFileSync(modGuiPath, "utf8") : effective;
   if (!bracesAreBalanced(text)) return out; // never edit a file that is already broken
 
@@ -6801,6 +9146,11 @@ function readLocalizationTextForWrite(absPath) {
   return text;
 }
 
+// What Mod Health's localisation fixes tell a modder whose .yml is not UTF-8. They said "the “Add the BOM” fix converts it", and
+// that fix converts UTF-16 only: a Windows-1252 file it refuses, rightly, because guessing the encoding would mangle the text
+// another way (#bom-fix-destroys-text). So the advice is the editor, and the button only for the one encoding it can convert.
+const LEGACY_LOC_FILE_ADVICE = "Re-save it as UTF-8 with BOM in your editor first (if it is UTF-16, the “Add the BOM” fix converts it for you)";
+
 // Pre-flight for a save that will write localisation AFTER writing script: resolve the files those keys live
 // in and check each one decodes, so an undecodable file refuses the save before anything is written rather
 // than half-way through it. #legacy-encoded-loc-clobbered
@@ -6864,6 +9214,35 @@ function assertLocalizationFilesAreWritable(modRoot, keys, fallbackFiles) {
       }
     }
   }
+}
+
+// ⛔ #one-id-twice-in-one-file — A FILE THAT DEFINES ONE ID TWICE IS NOT WRITTEN BY THAT ID.
+//
+// A modder copies an event, a decision or a character in a text editor to start a new one, and the copy still has the old id.
+// The page lists both cards, and every writer finds its block by the id: the event writer replaced or removed EVERY block holding
+// it, the decision and character writers took the FIRST whichever card was open, and the spirit delete and the company rename
+// took the copy nobody opened. Measured on a scratch mod (events/dup.txt, two `id = dup.1` blocks): a Save with no edit on the
+// second card wrote its option over the first's (`add_political_power = 11` gone, and the title text "First block" with it), a
+// rename to dup.5 removed both and wrote one, a delete took both, and each answered "Successfully saved" or "Deleted". The
+// country-history writer already declines to edit a block a country declares twice (#ambiguous-country-block). These writers now
+// count the blocks with the id before their first write, with the reader they write with, and when a file has more than one they
+// write nothing and say where each one is. A file that defines the id once is written exactly as before.
+// `offsets` are where each block starts in `text`; returns the Error to throw, or null when there are fewer than two.
+function idDefinedMoreThanOnceError(label, relFile, text, offsets, nothingWas) {
+  const at = (offsets || []).filter((o) => Number.isInteger(o) && o >= 0).sort((a, b) => a - b);
+  if (at.length < 2) return null;
+  const src = String(text == null ? "" : text);
+  const lines = at.map((o) => {
+    let n = 1;
+    for (let i = 0; i < o && i < src.length; i++) if (src.charCodeAt(i) === 10) n++;
+    return n;
+  });
+  const times = lines.length === 2 ? "twice" : `${lines.length} times`;
+  const list = `${lines.slice(0, -1).join(", ")} and ${lines[lines.length - 1]}`;
+  return new Error(
+    `${label} is defined ${times} in ${relFile}, at lines ${list}. Nova will not guess which one you mean, so nothing was ` +
+    `${nothingWas}. Give one of them a new id by hand, in a text editor, then try again.`
+  );
 }
 
 // Refuse an operation up front when a file it MUST rewrite cannot be written. #half-applied-write
@@ -6967,8 +9346,11 @@ function assertStartupItemId(itemId, itemType) {
 // `reason` files the backup: a map edit's belongs in the map pool (a reason starting "map-"), not the pool of 200 every maker's
 // single-file saves share. It was always "localisation", so a rename in a ten-language world spent ten of those 200 on one
 // click (review of e1f3586, finding 2). Callers that pass none keep the old pool.
+// Gives back safeModWrite's backup path ("" when the file was new), so a caller can name the one copy it took instead of
+// taking a second (#a-card-fix-decoded-a-legacy-localisation-file).
 function writeUtf8BomFile(targetPath, content, reason = "localisation") {
   const text = String(content || "").replace(/^\uFEFF/, "");
+  let backupPath = "";
   // #half-applied-write \u2014 this used a bare writeFileSync, so a locked or read-only localisation file surfaced
   // Node's raw error to the user: "EPERM: operation not permitted, open 'C:\\u2026'". Only ONE maker pre-flights
   // its localisation files, so for every other one this was the whole error message \u2014 and by then the script
@@ -6981,7 +9363,7 @@ function writeUtf8BomFile(targetPath, content, reason = "localisation") {
     // an interrupted write left it short with no .bak to recover from. Delegating inherits the byte-copy
     // backup, the atomic temp-and-rename, the transient-lock retry and the game-root guard — and makes the
     // two halves of one save behave the same way, which is the actual fix.
-    safeModWrite(targetPath, `\uFEFF${text}`, reason);
+    backupPath = safeModWrite(targetPath, `\uFEFF${text}`, reason);
   } catch (err) {
     if (err && (err.code === "EPERM" || err.code === "EACCES" || err.code === "EBUSY")) {
       throw new Error(
@@ -6998,6 +9380,7 @@ function writeUtf8BomFile(targetPath, content, reason = "localisation") {
   // health, which includes the missing_localization checks a loc write can resolve).
   if (/localisation|localization/i.test(String(targetPath))) bumpLocalizationWriteEpoch();
   invalidateModIndexCache();
+  return backupPath;
 }
 
 /**
@@ -7023,6 +9406,10 @@ function scanLocalizationIntegrity(modRoot) {
   };
   // HOI4 uses British "localisation"; tolerate an American "localization" folder too.
   for (const sub of ["localisation", "localization"]) walk(path.join(modRoot, sub));
+  // #a-rename-that-makes-two-texts-compete — the files the game skips by their name, weighed against the ones it loads; read only when
+  // this meets one, since every other file needs just its first 4 KB.
+  let misnamed = null;
+  const misnamedInfo = (rel) => (misnamed || (misnamed = scanMisnamedLocFiles(modRoot))).get(rel);
   for (const f of files) {
     out.scanned++;
     let buf;
@@ -7047,8 +9434,19 @@ function scanLocalizationIntegrity(modRoot) {
       out.problems.push({ file: rel, severity: "error", issue: "no_header",
         message: `${rel} has no "l_<language>:" header (its first non-comment line is "${firstReal.slice(0, 30)}") — HOI4 ignores the ENTIRE file, so every key shows as raw text in-game. Make the first non-comment line e.g. "l_english:".` });
     } else if (!hasBom) {
+      // ⛔ #the-crash-card-and-the-list-disagreed-about-the-bom — ONE PAGE, ONE ANSWER. This said "most HOI4 setups still read it"
+      // while Mod Health's own list, a few rows below, said of the same file "HOI4 won't read it" (mod-index.js loc_missing_bom,
+      // and RULE_HELP: "the game ignores the entire file"). The list is the one with the fix button, so this says what it says and
+      // points at it. test-loc-integrity.js holds the two to the same sentence, read off the list's message.
+      // ⛔ #a-misnamed-loc-file-is-not-loaded — and of a file the game skips because of its NAME it says what the list says, word for
+      // word: a BOM alone does not make the game read that one, the list offers no "Add the BOM" for it, and renaming it is the fix
+      // unless that would make its keys compete (#a-rename-that-makes-two-texts-compete; test-a-misnamed-loc-file-is-not-loaded.js).
+      const byName = locFileNotLoadedByName(rel, text, (n) => fs.existsSync(path.join(path.dirname(f), n)));
+      const unloaded = byName ? (misnamedInfo(rel) || byName) : null;
       out.problems.push({ file: rel, severity: "warning", issue: "no_bom",
-        message: `${rel} is missing the UTF-8 byte-order mark — most HOI4 setups still read it, but accented/non-ASCII characters can corrupt and some configs ignore the file. Re-save it as UTF-8 with BOM.` });
+        message: unloaded
+          ? locFileNotLoadedBomMessage(rel, unloaded)
+          : `${rel} is not saved as UTF-8 with a BOM. HOI4 won't read it, so every name in it shows as its raw key in-game. Re-save it as UTF-8 with BOM — Mod Health's list below has a one-click “Add the BOM” for it.` });
     }
   }
   return out;
@@ -7291,8 +9689,9 @@ function unescapeLocalizationValue(value) {
  *
  * An existing key is REPLACED in place rather than appended: HOI4 keeps only the last of a duplicated key,
  * so appending would leave dead lines behind (mod-index's loc_duplicate_key rule flags precisely that).
- * The replacement goes through asLiteralReplacement because a `$` in a name is a regex backreference —
- * the bug that once corrupted loc files at ten separate sites.
+ * The replacement goes through setLocLineValue, which keeps the line's prefix and comment and builds it by slicing,
+ * never as a replacement string, because a `$` in a name is a regex backreference — the bug that once corrupted
+ * loc files at ten separate sites (#loc-writer-keeps-the-line).
  *
  * Goes through safeModWrite, so the file is backed up before it changes and the write stays atomic.
  */
@@ -7312,9 +9711,9 @@ function upsertLocalizationLines(locAbs, entries, reason = "localisation", lang 
     ? (lang === "english" ? ensureOrRepairLocalizationHeader(readLocalizationTextForWrite(locAbs)) : withHeader(readLocalizationTextForWrite(locAbs)))
     : `${header}\n`;
   for (const { key, value } of rows) {
-    const line = ` ${key}:0 "${escapeLocalizationValue(value)}"`;
-    const re = locLineRegExp(String(key));
-    txt = re.test(txt) ? txt.replace(re, (_m, _p, trail) => line + (trail || "")) : `${txt.replace(/\s*$/, "")}\n${line}\n`;
+    const escaped = escapeLocalizationValue(value);
+    const inPlace = setLocLineValue(txt, String(key), escaped); // #loc-writer-keeps-the-line
+    txt = inPlace !== null ? inPlace : `${txt.replace(/\s*$/, "")}\n ${key}:0 "${escaped}"\n`;
   }
   safeModWrite(locAbs, `﻿${txt.replace(/^﻿/, "")}`, reason);
   bumpLocalizationWriteEpoch();
@@ -7410,7 +9809,8 @@ function setLocalizationKeyInPlace(modRoot, key, value, overrideFileName, option
   // upgrades it: its hand-rolled value pattern stopped at the first inner quote, and vanilla ships values
   // containing unescaped ones, so 6,926 lines it still could not match now match. See locLineRegExp.
   const keyRe = locLineRegExp(String(key));
-  const quoted = `"${escapeLocalizationValue(value)}"`;
+  const escaped = escapeLocalizationValue(value);
+  const quoted = `"${escaped}"`;
   const locDir = path.join(modRoot, "localisation");
 
   const englishFiles = [];
@@ -7435,8 +9835,8 @@ function setLocalizationKeyInPlace(modRoot, key, value, overrideFileName, option
       // mod, so we rewrite THAT file rather than the override. It is the path a real mod actually takes, and
       // it was the one still reading with "utf8" and handing the U+FFFD-laden string to writeUtf8BomFile.
       let txt = readLocalizationTextForWrite(f);
-      const next = txt.replace(keyRe, (m, prefix, trail) => `${prefix}${quoted}${trail}`);
-      if (next !== txt) { writeUtf8BomFile(f, next); written.push(f); }
+      const next = setLocLineValue(txt, key, escaped); // #loc-writer-keeps-the-line — the copy the game keeps
+      if (next !== null && next !== txt) { writeUtf8BomFile(f, next); written.push(f); }
     }
     return { written, created: false };
   }
@@ -7451,9 +9851,8 @@ function setLocalizationKeyInPlace(modRoot, key, value, overrideFileName, option
   let txt = fs.existsSync(overrideFile)
     ? ensureOrRepairLocalizationHeader(readLocalizationTextForWrite(overrideFile))
     : "l_english:\n";
-  txt = keyRe.test(txt)
-    ? txt.replace(keyRe, (m, prefix, trail) => `${prefix}${quoted}${trail}`)
-    : `${txt.replace(/\s*$/, "")}\n ${key}:0 ${quoted}\n`;
+  const inPlace = setLocLineValue(txt, key, escaped);
+  txt = inPlace !== null ? inPlace : `${txt.replace(/\s*$/, "")}\n ${key}:0 ${quoted}\n`;
   writeUtf8BomFile(overrideFile, txt);
   return { written: [overrideFile], created: true };
 }
@@ -7564,6 +9963,11 @@ function regionNamePlan({ modRoot, gameRoot, dependencyRoots = [], regionsNamed,
       for (const r of rows) {
         const now = vals.has(r.key) ? vals.get(r.key) : null;
         if (now === r.value) continue;
+        // ⛔ #a-name-nova-never-wrote-is-not-out-of-date (WTS-4) — …OF THE NAMES NOVA ALREADY WROTE. A key with no line in Nova's file for this
+        // language and none in its English or its record (englishBefore holds both) was never written: `missing` counts it once. Counted
+        // here too, it was stale in every language — on a mod with no names file at all the dialog said "1,480 region names Nova wrote are
+        // out of date — a state they are named after was renamed, or a language missed a write" (148 × 10), of names Nova had never written.
+        if (now == null && !englishBefore.has(r.key)) continue;
         const before = englishBefore.get(r.key);
         const wrote = copies[lang] && copies[lang][r.key] != null ? String(copies[lang][r.key]) : before;
         if (lang === "english" || now == null || now === wrote || (!r.stays && r.value !== before)) stale++;
@@ -8875,15 +11279,34 @@ function registerTechIconSprites(modRoot, techIconMap) {
     return "";
   };
   const sprites = [];
-  let skipped = 0;
+  // Why each tech was left out, counted apart, so Fix Tech Icons can say which (#a-lowercased-tech-icon-is-never-registered).
+  let skippedOwn = 0, skippedNoPicture = 0, skippedUnresolved = 0;
   for (const [techId, iconKey] of Object.entries(techIconMap)) {
     if (!/^[A-Za-z0-9_]+$/.test(String(techId))) continue;
+    // Don't alias a tech to its own GFX_<tech>_medium — that's the name the game already looks up (and the
+    // default placeholder key), not a picked icon.
+    //
+    // #a-lowercased-tech-icon-is-never-registered — its own name EXACTLY, as written. HOI4 matches sprite names
+    // case-sensitively, and this test did not: upload-gfx lowercases the name it makes, so a picture uploaded for
+    // `Vgt_Mixed_Case` is GFX_vgt_mixed_case_medium, which this took for the tech's own name. GFX_Vgt_Mixed_Case_medium
+    // was never registered, the game drew the placeholder, and Fix Tech Icons said "No tech icons to register yet"
+    // (Millennium Dawn ships mixed-case ids such as Anti_Air_0).
+    //
+    // #a-tech-without-a-picture-is-not-its-own-picture — its own name is ALSO what Research stores for a tech that was
+    // never given a picture: the form fills the icon box with GFX_<id>_medium and the save keeps it in
+    // editor_tech_icons.json. Such a tech has a picture of its own only when some file declares that sprite (an
+    // upload for an all-lower-case id, the mod's or the game's own .gfx); counted as its own without one, Fix Tech
+    // Icons told a modder who had picked nothing that the tech was already named by its own sprite.
+    if (["_small", "_medium", "_large"].some((suf) => String(iconKey) === `GFX_${techId}${suf}`)) {
+      if (resolveTex(iconKey)) skippedOwn++; else skippedNoPicture++;
+      continue;
+    }
     const tex = resolveTex(iconKey);
-    // Don't alias a tech to its own GFX_<tech>_medium (self-reference / unresolved) — that's the
-    // default placeholder key, not a real picked icon.
-    if (!tex || new RegExp(`^gfx_${techId}_(small|medium|large)$`, "i").test(String(iconKey))) { skipped++; continue; }
+    if (!tex) { skippedUnresolved++; continue; }
     for (const suf of ["_medium", "_small", "_large"]) sprites.push({ name: `GFX_${techId}${suf}`, tex });
   }
+  const skipped = skippedOwn + skippedNoPicture + skippedUnresolved;
+  const why = { skippedOwn, skippedNoPicture, skippedUnresolved };
   const dir = path.join(modRoot, "interface");
   const file = path.join(dir, "nova_tech_icons.gfx");
   // Nova only owns the file NOVA WROTE. The header below is that ownership record — a file at this
@@ -8895,21 +11318,21 @@ function registerTechIconSprites(modRoot, techIconMap) {
     try { return fs.readFileSync(file, "utf8").includes("Auto-generated by Nova"); } catch (_) { return false; }
   };
   const foreign = fs.existsSync(file) && !isNovaManaged();
-  if (foreign) return { registered: 0, skipped, foreignFile: true };
+  if (foreign) return { registered: 0, skipped, ...why, foreignFile: true };
   if (!sprites.length) {
     // Tidy up only when there is genuinely nothing to register. If the map HAS entries but none of
     // them resolved to a texture (cold sprite cache, icon living in a dependency that didn't load),
     // keep the previous file: stale registrations beat silently losing every one of them.
     const nothingAssigned = !Object.keys(techIconMap).length;
     if (nothingAssigned) { try { if (fs.existsSync(file)) fs.unlinkSync(file); } catch (_) {} }
-    return { registered: 0, skipped, keptUnresolved: !nothingAssigned };
+    return { registered: 0, skipped, ...why, keptUnresolved: !nothingAssigned };
   }
   fs.mkdirSync(dir, { recursive: true });
   const body = sprites.map((s) => `\tspriteType = {\n\t\tname = "${s.name}"\n\t\ttexturefile = "${s.tex}"\n\t}`).join("\n");
   const content = `${MANAGED_HEADER}\nspriteTypes = {\n${body}\n}\n`;
   if (!bracesAreBalanced(content)) throw new Error("Refusing to write nova_tech_icons.gfx: braces unbalanced.");
   safeModWrite(file, content, "tech-icon-sprites"); // #raw-write-skips-the-lock-retry
-  return { registered: sprites.length / 3, skipped };
+  return { registered: sprites.length / 3, skipped, ...why };
 }
 
 // ─── Custom research folder (tab) scaffolding ───────────────────────────────────
@@ -9154,6 +11577,20 @@ function describeBraceImbalanceText(text) {
 
 function bracesAreBalanced(text) {
   return describeBraceImbalance(text) === null;
+}
+
+// #a-history-one-brace-short-refuses-every-military-write — DID THIS EDIT LEAVE THE BRACES WORSE THAN IT FOUND THEM?
+//
+// The judge the land OOB save has used since #the-brace-guard-refuses-paradoxs-own-file, for a writer that edits a file it
+// did not write: balanced is best, then a block left open (fewer is better), and an extra closing brace is worse than any
+// number left open. A file Paradox ships a brace short stays editable — Clausewitz closes open blocks at EOF, and the base
+// game's Norway history leaves its `1939.1.1 = {` open — while an edit that opens or closes one too many is still refused.
+function braceImbalanceSeverity(text) {
+  const u = describeBraceImbalance(text);
+  return !u ? 0 : u.kind === "extra" ? 1000 + u.count : u.count;
+}
+function braceEditMadeItWorse(before, after) {
+  return braceImbalanceSeverity(after) > braceImbalanceSeverity(before);
 }
 
 /** Given the index of a '{', return the index of its matching '}' (or -1). */
@@ -10294,8 +12731,8 @@ function renameTechGridboxInGui(modRoot, oldId, newId) {
     // #addon-copies-vanillas-gui — this path materialises a copy too, so it refuses the same way. It is
     // reached by a RENAME, where the damage would be especially confusing: renaming one technology would
     // silently replace the base mod's whole research screen with the base game's.
-    const { roots: baseRoots, missingBaseMods } = baseGuiSourceRoots(modRoot, gameRoot);
-    if (missingBaseMods.length) throw baseModMissingError(missingBaseMods, "this mod's research screen");
+    const { roots: baseRoots, missingBaseMods, missingUnder } = baseGuiSourceRoots(modRoot, gameRoot);
+    if (missingBaseMods.length) throw baseModMissingError(missingBaseMods, "this mod's research screen", missingUnder);
     let baseGui = "";
     for (const r of baseRoots) {
       const c = path.join(r, "interface", "countrytechtreeview.gui");
@@ -10344,7 +12781,8 @@ function addGridboxesForNewTechs(modRoot, folderKey, newIds) {
     } else {
       let gameRootForPick = "";
       try { gameRootForPick = resolveHoi4GameRoot(); } catch (_) { gameRootForPick = ""; }
-      const roots = [...resolveDependencyRootsForAssets(modRoot), gameRootForPick].filter(Boolean);
+      // #an-addon-of-an-addon-reads-the-mod-under-it — the roots the copy below reads, so the file picked is the one it copies.
+      const roots = baseGuiSourceRoots(modRoot, gameRootForPick).roots;
       outer: for (const r of roots) {
         for (const n of GUI_CANDIDATES) {
           const c = path.join(r, "interface", n);
@@ -10368,8 +12806,8 @@ function addGridboxesForNewTechs(modRoot, folderKey, newIds) {
     try { gameRoot = resolveHoi4GameRoot(); } catch (_) { gameRoot = ""; }
     // #addon-copies-vanillas-gui — refuse rather than base an add-on's research screen on vanilla's when
     // the base mod it declares is not installed.
-    const { roots: baseRoots, missingBaseMods } = baseGuiSourceRoots(modRoot, gameRoot);
-    if (missingBaseMods.length) throw baseModMissingError(missingBaseMods, `this mod's ${guiName}`);
+    const { roots: baseRoots, missingBaseMods, missingUnder } = baseGuiSourceRoots(modRoot, gameRoot);
+    if (missingBaseMods.length) throw baseModMissingError(missingBaseMods, `this mod's ${guiName}`, missingUnder);
     let baseGui = "";
     for (const r of baseRoots) {
       const c = path.join(r, "interface", guiName);
@@ -10377,7 +12815,6 @@ function addGridboxesForNewTechs(modRoot, folderKey, newIds) {
     }
     if (!baseGui) return { changed: false, added: 0, reason: `no base ${guiName} to copy` };
     text = fs.readFileSync(baseGui, "utf8");
-    fs.mkdirSync(path.dirname(modGuiPath), { recursive: true });
   }
   if (!bracesAreBalanced(text)) throw new Error("countrytechtreeview.gui is not brace-balanced before edit; aborting.");
 
@@ -10460,6 +12897,8 @@ function addGridboxesForNewTechs(modRoot, folderKey, newIds) {
   if (updated === text) return { changed: false, added: 0 };
   assertFolderGridboxesUnique(updated, folderKey);
   if (!bracesAreBalanced(updated)) throw new Error("Refusing to write: countrytechtreeview.gui would become brace-unbalanced.");
+  // #an-edit-that-writes-no-research-screen-makes-no-folder — made for this write, not before the returns above, which write nothing.
+  fs.mkdirSync(path.dirname(modGuiPath), { recursive: true });
   writeTechTreeGuiBackedUp(modGuiPath, updated);
   return { changed: true, added: missing.length, folder: folderKey };
 }
@@ -10641,8 +13080,13 @@ function injectGridboxesIntoFolderContainer(guiText, folderKey, gridboxBlock) {
  * the tech icons never render. We clone an existing item template (e.g. MD's infantry one) and
  * rename it. Idempotent: skips a template that already exists. Cloning keeps it visually consistent
  * with the base mod and avoids hand-authoring a fragile GUI block.
+ *
+ * `opts.heal === false` turns the self-heal below off: a template that exists is then left exactly as it is, complete or
+ * not, and only a missing one is cloned. ⛔ #an-icon-edit-redraws-a-base-tab — the self-heal is for a template NOVA cloned;
+ * run on a base tab it threw away the base layer's own template and drew every tech in that tab with another tab's.
  */
-function ensureFolderItemTemplates(guiText, folderKey) {
+function ensureFolderItemTemplates(guiText, folderKey, opts) {
+  const heal = !(opts && opts.heal === false);
   let text = guiText;
   for (const small of [false, true]) {
     const dst = small ? `techtree_${folderKey}_small_item` : `techtree_${folderKey}_item`;
@@ -10669,6 +13113,7 @@ function ensureFolderItemTemplates(guiText, folderKey) {
     // improve); otherwise (missing, or incomplete while a complete source exists) (re)create it.
     const existing = findGuiBlockByName(text, dst);
     if (existing) {
+      if (!heal) continue;
       const existingComplete = /sub_technology_slot_0/.test(text.slice(existing.open, existing.close + 1));
       if (existingComplete || !completeName) continue;
       const exKw = text.lastIndexOf("containerWindowType", existing.open);
@@ -10958,15 +13403,31 @@ function syncAllCustomFolderGridboxes(modRoot) {
 // so writing a minimal `{ ledger = army }` for one silently drops everything else it carried: vanilla's
 // mtgnavalfolder loses `available = { has_dlc = "Man the Guns" }` and its navy ledger, industry_folder loses
 // its civilian ledger, and the doctrine folders would lose `doctrine = yes`. Copy the real block instead.
+// ⛔ #a-base-folder-block-the-game-does-not-load — only a technology_tags file the game LOADS beneath the mod. HOI4 replaces a
+// common/ file wholesale at the same relative path, and a replace_path line unloads the folder: Old World Blues ships its own
+// 00_technology.txt, so vanilla's infantry_folder does not exist under it. Counting vanilla's unloaded block as "a lower layer
+// defines this folder" made a tab an Old World Blues add-on CREATES as "Infantry" look like an override of it, and an override
+// that changes nothing is not written — the new tab would have been declared nowhere.
 function findBaseTechnologyFolderBlock(modRoot, folderKey) {
   const roots = [];
   try { for (const r of (resolveDependencyRootsForAssets(modRoot) || [])) if (r && r !== modRoot) roots.push(r); } catch (_) {}
   try { const g = resolveHoi4GameRoot(); if (g) roots.push(g); } catch (_) {}
+  const keyOf = (p) => path.resolve(String(p)).toLowerCase();
+  let loading = null; // the roots whose common/technology_tags the game reads at all (replace_path)
+  try { loading = new Set((getActiveRoots(modRoot, "common/technology_tags") || []).map(keyOf)); } catch (_) { loading = null; }
+  // The first of mod → dependencies → base game that ships a file NAME owns it, as the Research page's folder list reads them.
+  const owner = new Map();
+  for (const root of [modRoot, ...roots]) {
+    if (!root || (loading && !loading.has(keyOf(root)))) continue;
+    let names = [];
+    try { names = fs.readdirSync(path.join(root, "common", "technology_tags")).filter((f) => f.toLowerCase().endsWith(".txt")); } catch (_) { continue; }
+    for (const f of names) if (!owner.has(f.toLowerCase())) owner.set(f.toLowerCase(), keyOf(root));
+  }
   const esc = String(folderKey).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   for (const root of roots) {
     const dir = path.join(root, "common", "technology_tags");
     let files = [];
-    try { files = fs.readdirSync(dir).filter((f) => f.toLowerCase().endsWith(".txt")); } catch (_) { continue; }
+    try { files = fs.readdirSync(dir).filter((f) => f.toLowerCase().endsWith(".txt") && owner.get(f.toLowerCase()) === keyOf(root)); } catch (_) { continue; }
     for (const f of files) {
       let text = "";
       try { text = fs.readFileSync(path.join(dir, f), "utf8"); } catch (_) { continue; }
@@ -10987,9 +13448,54 @@ function findBaseTechnologyFolderBlock(modRoot, folderKey) {
   return "";
 }
 
+/** The body of the technology_folders entry the MOD ITSELF declares for `folderKey` in one of its own technology_tags files other
+ *  than Nova's zz_nova_custom_folders.txt (the first, by file name), or null when none does — read the way
+ *  findBaseTechnologyFolderBlock reads a layer below. #an-icon-edit-declares-a-base-folder-again */
+function modOwnTechnologyFolderBlock(modRoot, folderKey) {
+  const dir = path.join(modRoot, "common", "technology_tags");
+  let files = [];
+  try { files = fs.readdirSync(dir).filter((f) => f.toLowerCase().endsWith(".txt") && f.toLowerCase() !== "zz_nova_custom_folders.txt").sort(); } catch (_) { return null; }
+  const esc = String(folderKey).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  for (const f of files) {
+    let text = "";
+    try { text = fs.readFileSync(path.join(dir, f), "utf8"); } catch (_) { continue; }
+    const clean = text.replace(/#.*$/gm, "");
+    const tfIdx = clean.search(/technology_folders\s*=\s*\{/);
+    if (tfIdx === -1) continue;
+    const open = clean.indexOf("{", tfIdx);
+    const close = matchBraceForward(clean, open);
+    const inner = clean.slice(open + 1, close === -1 ? clean.length : close);
+    const m = new RegExp(`(?:^|[\\s{])${esc}\\s*=\\s*\\{`).exec(inner);
+    if (!m) continue;
+    const o2 = inner.indexOf("{", m.index);
+    const c2 = matchBraceForward(inner, o2);
+    if (o2 === -1 || c2 === -1) continue;
+    return inner.slice(o2 + 1, c2);
+  }
+  return null;
+}
+
+/** The `ledger = X` a technology_folders entry's body declares at its own depth (not inside `available = { … }`), lowercased;
+ *  "" when it declares none. Comments and quoted strings are masked first. */
+function topLevelLedgerOf(body) {
+  const src = String(body || "");
+  const mask = maskPdxNonCode(src);
+  // The match stops at the `=`: blanks after it in the MASK may be a blanked quoted value, so skip them in the original — a line
+  // break too, since Paradox script lets the value sit on the next line (readTechnologyFolderMeta reads it with \s* as well).
+  const re = /\bledger\s*=/g;
+  let m;
+  while ((m = re.exec(mask))) {
+    let depth = 0;
+    for (let i = 0; i < m.index; i++) { if (mask[i] === "{") depth++; else if (mask[i] === "}") depth--; }
+    if (depth !== 0) continue;
+    const v = /^\s*"?([A-Za-z_]+)"?/.exec(src.slice(m.index + m[0].length));
+    return v ? v[1].toLowerCase() : "";
+  }
+  return "";
+}
+
 function upsertTechnologyFolderDef(modRoot, folderKey, ledger) {
   const dir = path.join(modRoot, "common", "technology_tags");
-  fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, "zz_nova_custom_folders.txt");
   let text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
   if (!/technology_folders\s*=\s*\{/.test(text)) text = "technology_folders = {\n}\n";
@@ -11068,9 +13574,17 @@ function upsertTechnologyFolderDef(modRoot, folderKey, ledger) {
   // folder definition at all — rewrote mtgnavalfolder as `{ ledger = army }`, turning its ledger from navy
   // to army and dropping `available = { has_dlc = "Man the Guns" }` entirely.
   const baseBody = findBaseTechnologyFolderBlock(modRoot, folderKey);
+  // ⛔ #an-icon-edit-declares-a-base-folder-again — an entry that changes nothing is not written. Edit Tab sends no ledger when
+  // only the icon or the name changed, and the folder is already declared — by a layer below, or by the mod itself in a file of
+  // its own — so copying its block into zz_nova_custom_folders.txt declared it a second time to change nothing (and for the mod's
+  // own folder wrote `{ ledger = army }`, the dialog's default, whatever the mod says). Measured against the declaration the game
+  // uses now: the mod's own when it has one, which may say another ledger than the layer below.
+  const wanted = ["army", "navy", "air", "civilian"].includes(ledger) ? ledger : "";
+  const ownBody = modOwnTechnologyFolderBlock(modRoot, folderKey);
+  const declared = ownBody !== null ? ownBody : (baseBody || null);
+  if (declared !== null && (!wanted || wanted === topLevelLedgerOf(declared))) return false;
   let entry;
   if (baseBody) {
-    const wanted = ["army", "navy", "air", "civilian"].includes(ledger) ? ledger : "";
     let body = baseBody.replace(/\s+$/, "");
     if (wanted) {
       body = /\bledger\s*=\s*[A-Za-z_]+/.test(body)
@@ -11085,6 +13599,7 @@ function upsertTechnologyFolderDef(modRoot, folderKey, ledger) {
   const insertAt = text.lastIndexOf("}");
   text = text.slice(0, insertAt) + entry + text.slice(insertAt);
   if (!bracesAreBalanced(text)) throw new Error("Refusing to write technology folder definition: braces unbalanced.");
+  fs.mkdirSync(dir, { recursive: true }); // only now: an edit that declares nothing leaves no empty folder behind either
   safeModWrite(file, text, "tech-folder-def"); // #raw-write-skips-the-lock-retry
   return true;
 }
@@ -11095,6 +13610,52 @@ function upsertTechnologyFolderDef(modRoot, folderKey, ledger) {
  * its underscores. Uses the supplied display name, or derives a title-cased one from the key (stripping a
  * trailing `_folder`). Upsert: replaces an existing entry, else appends. BOM-led. Returns true on write.
  */
+/**
+ * ⛔ #a-research-name-loses-to-a-replace-folder — DOES A LAYER BELOW NAME THIS KEY FROM A `replace` FOLDER?
+ *
+ * A .yml under a `replace` folder wins over every file outside one (the wiki's documented override; isInLocalizationReplaceDir).
+ * Millennium Dawn names 6 of its 15 research tabs there and Old World Blues 15 of 19, with 19 of OWB's section labels, so a
+ * rename an add-on wrote into an ordinary file lost in game to the base mod's line, while the Research page showed the new name.
+ * The state-name writers already write into the mod's own localisation/<lang>/replace/ for this reason (novaNameFilesOf); the
+ * research writers never adopted it. English, the dependencies' and the base game's files, any `replace` folder under their
+ * localisation/ (Old World Blues keeps its own straight under localisation/replace/).
+ */
+function locKeyDefinedInReplaceBelow(modRoot, key) {
+  const k = String(key || "");
+  if (!modRoot || !k) return false;
+  let roots = [];
+  try { roots = [...(resolveDependencyRootsForAssets(modRoot) || []), resolveHoi4GameRoot()].filter((r) => r && r !== modRoot); } catch (_) { return false; }
+  const re = locLineRegExp(k);
+  const needle = Buffer.from(`${k}:`, "utf8");
+  for (const root of roots) {
+    let files = [];
+    try { files = collectEnglishLocalizationYmlFilesUnderMod(root); } catch (_) { continue; }
+    for (const f of files) {
+      if (!isInLocalizationReplaceDir(path.relative(root, f))) continue;
+      let buf;
+      try { buf = fs.readFileSync(f); } catch (_) { continue; }
+      if (buf.indexOf(needle) === -1) continue;
+      if (re.test(buf.toString("utf8"))) return true;
+    }
+  }
+  return false;
+}
+
+/** The name the layers give a research tab now, as the Research page shows it (gui-layout's folderNames: the layered value, a
+ *  `$key$` reference followed a few hops) — the name Edit Tab's dialog was filled with. null when nothing names the key. */
+function layeredFolderName(modRoot, folderKey) {
+  const look = (k) => { try { return (layeredLocValuesFor(modRoot, [k]).names || {})[k]; } catch (_) { return undefined; } };
+  let v = look(folderKey);
+  for (let hop = 0; hop < 4; hop++) {
+    const m = typeof v === "string" && /^\$([A-Za-z0-9_]+)\$$/.exec(v.trim());
+    if (!m) break;
+    const next = look(m[1]);
+    if (next === undefined) break;
+    v = next;
+  }
+  return typeof v === "string" && v.trim() ? v : null;
+}
+
 function upsertCustomFolderNameLoc(modRoot, folderKey, displayName) {
   const display = (displayName && String(displayName).trim()) ||
     folderKey.replace(/_folder$/, "").replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
@@ -11104,8 +13665,20 @@ function upsertCustomFolderNameLoc(modRoot, folderKey, displayName) {
   // whose key the mod already defines in its own .yml appended a second definition here and left the old name
   // in place, so the tab kept its previous name after a save that reported success. Base-game tabs are
   // unaffected: the lookup only sees THIS mod's files, so naming a vanilla folder still lands in the file below.
-  const file = findModLocalizationFileDefiningKey(modRoot, folderKey)
-    || path.join(dir, "nova_custom_folders_l_english.yml");
+  const NOVA_FILE = "nova_custom_folders_l_english.yml";
+  const novaOrdinary = path.join(dir, NOVA_FILE);
+  const own = findModLocalizationFileDefiningKey(modRoot, folderKey);
+  let file = own || novaOrdinary;
+  // ⛔ #a-research-name-loses-to-a-replace-folder — where a layer below names the tab from a replace folder, the mod's name goes
+  // into the mod's own localisation/english/replace/ (unless the mod already names it in a replace folder, which is edited where
+  // it is). A line an earlier Nova wrote into its ordinary file for this key moves with it; a line the modder wrote is theirs and
+  // stays. Two replace folders naming one key have no measured winner, but outside one the mod's name certainly loses.
+  let movedFrom = "";
+  if (!(own && isInLocalizationReplaceDir(path.relative(modRoot, own))) && locKeyDefinedInReplaceBelow(modRoot, folderKey)) {
+    file = path.join(dir, "replace", NOVA_FILE);
+    if (own && path.resolve(own).toLowerCase() === path.resolve(novaOrdinary).toLowerCase()) movedFrom = own;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+  }
   // #legacy-encoded-loc-clobbered — read through the guard like every other loc writer.
   let txt = fs.existsSync(file) ? readLocalizationTextForWrite(file) : "";
   if (!/l_english\s*:/.test(txt)) txt = "﻿l_english:\n" + txt;
@@ -11120,13 +13693,17 @@ function upsertCustomFolderNameLoc(modRoot, folderKey, displayName) {
   // `.*` greedy, not `[^"]*`: once values are properly escaped a name can legitimately contain \" , and a
   // negated-class match would fail to find the existing line and append a SECOND definition of the same key
   // on the next save. Every other writer in this file uses the greedy form for the same reason.
-  const re = new RegExp(`^([ \\t]*${escapeRegExpForIdeaScan(folderKey)}\\s*:\\d*\\s+)".*"([ \\t]*(?:#[^\\n]*)?)$`, "m");
-  txt = re.test(txt) ? txt.replace(re, (_m, _p, trail) => line + (trail || "")) : txt.replace(/\n*$/, "\n") + line + "\n";
+  // #loc-writer-keeps-the-line — through the shared line writer, which keeps the line's indent and version digit
+  // (`\tmy_folder:1 "Old Tab"` came back as ` my_folder:0 "New Tab"`), and the matcher findModLocalizationFileDefiningKey
+  // just used to pick this file.
+  const inPlace = setLocLineValue(txt, folderKey, esc);
+  txt = inPlace !== null ? inPlace : txt.replace(/\n*$/, "\n") + line + "\n";
   // Write through writeUtf8BomFile (not raw fs.writeFileSync) so the localization-write EPOCH is bumped —
   // otherwise getLocalizationMap's 30s TTL fast-path keeps serving a cache with no entry for this folder, and
   // the research tab shows the derived-from-key name instead of the one just entered until the TTL expires. It
   // also normalizes the BOM (the manual ﻿ prepend above becomes the single canonical leading BOM).
   writeUtf8BomFile(file, txt);
+  if (movedFrom) forgetLocKeysInFile(movedFrom, [folderKey], "localisation");
   return true;
 }
 
@@ -11193,9 +13770,9 @@ function removeCustomFolderFromTechTreeGui(modRoot, folderKey) {
  * Register GFX_<folderKey>_tab -> the uploaded .dds, in a mod .gfx. If no icon was provided,
  * reuse a vanilla folder-tab sprite so the tab is still visible/clickable. Returns the sprite key.
  */
-function ensureResearchTabSprite(modRoot, folderKey, ddsRelPath) {
+function ensureResearchTabSprite(modRoot, folderKey, ddsRelPath, spriteName) {
   if (!ddsRelPath) return "GFX_infantry_folder_tab"; // safe visible default
-  const spriteKey = `GFX_${folderKey}_tab`;
+  const spriteKey = spriteName || `GFX_${folderKey}_tab`;
   const dir = path.join(modRoot, "interface");
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, "nova_custom_research.gfx");
@@ -11224,6 +13801,82 @@ function ensureResearchTabSprite(modRoot, folderKey, ddsRelPath) {
     safeModWrite(file, text, "research-tab-sprite"); // #raw-write-skips-the-lock-retry
   }
   return spriteKey;
+}
+
+/**
+ * The sprite a research tab's button draws: the quadTextureSprite of the `<folderKey>_tab` buttonType inside folder_tabs, read
+ * at that button's own depth with comments masked. { sprite, start, end } — start/end span the value as written, quotes
+ * included — or null when the strip has no such button or the button names no sprite.
+ */
+function researchTabButtonSprite(guiText, folderKey) {
+  const text = String(guiText || "");
+  const tabs = findGuiBlockByName(text, "folder_tabs");
+  if (!tabs) return null;
+  const body = text.slice(tabs.open, tabs.close + 1);
+  const mask = maskPdxNonCode(body);
+  const want = `${folderKey}_tab`;
+  // A key at the button's own depth: located in the mask (a commented or quoted lookalike is blank there), its value read from
+  // the original at the same offset, since the mask blanks quoted values too.
+  const ownKey = (open, close, key) => {
+    const re = new RegExp(`\\b${key}[ \\t]*=`, "g");
+    re.lastIndex = open;
+    let k;
+    while ((k = re.exec(mask)) && k.index < close) {
+      let depth = 0;
+      for (let i = open + 1; i < k.index; i++) { if (mask[i] === "{") depth++; else if (mask[i] === "}") depth--; }
+      if (depth !== 0) continue;
+      let s = k.index + k[0].length;
+      while (s < close && (body[s] === " " || body[s] === "\t")) s++;
+      if (body[s] === '"') {
+        const q = body.indexOf('"', s + 1);
+        if (q === -1 || q > close) return null;
+        return { value: body.slice(s + 1, q), start: s, end: q + 1 };
+      }
+      const m = /^[A-Za-z0-9_.\-]+/.exec(body.slice(s, close));
+      return m ? { value: m[0], start: s, end: s + m[0].length } : null;
+    }
+    return null;
+  };
+  const re = /buttonType[ \t]*=[ \t]*\{/g;
+  let m;
+  while ((m = re.exec(mask))) {
+    const open = mask.indexOf("{", m.index);
+    const close = matchBraceForward(mask, open);
+    if (close === -1) return null;
+    re.lastIndex = close;
+    const nm = ownKey(open, close, "name");
+    if (!nm || nm.value !== want) continue;
+    const sp = ownKey(open, close, "quadTextureSprite");
+    if (!sp) return null;
+    return { sprite: sp.value, start: tabs.open + sp.start, end: tabs.open + sp.end };
+  }
+  return null;
+}
+
+/** `guiText` with the `<folderKey>_tab` button pointed at `spriteKey` — its quadTextureSprite value only, written as it was
+ *  (quoted or bare). Unchanged when there is no such button, it names no sprite, or it already draws `spriteKey`. */
+function pointResearchTabButtonAt(guiText, folderKey, spriteKey) {
+  const at = researchTabButtonSprite(guiText, folderKey);
+  if (!at || at.sprite === spriteKey) return guiText;
+  const quoted = guiText[at.start] === '"';
+  return guiText.slice(0, at.start) + (quoted ? `"${spriteKey}"` : spriteKey) + guiText.slice(at.end);
+}
+
+/**
+ * The name a new tab icon is registered under. #a-new-tab-icon-never-reaches-the-button
+ *
+ * GFX_<folder>_tab, as always, wherever the tab's button already draws that sprite or does not exist yet. A button that draws
+ * another sprite is pointed at the new one (injectCustomFolderIntoTechTreeGui), and for a folder a layer below defines the name
+ * pointed at is GFX_<folder>_tab_nova: the layers below may already define GFX_<folder>_tab for something else — Millennium
+ * Dawn's Vehicles button draws GFX_vehicle_folder_tab while its GFX_armour_folder_tab is the No Step Back armour tab's art — and
+ * which of two definitions of one sprite name the game draws is not established. Pointing a button at a name that two files
+ * define could show the other tab's picture. A tab Nova made keeps GFX_<folder>_tab: no layer below names a folder it never had.
+ */
+function researchTabIconSpriteName(guiText, modRoot, folderKey) {
+  const own = `GFX_${folderKey}_tab`;
+  const at = guiText ? researchTabButtonSprite(guiText, folderKey) : null;
+  if (!at || at.sprite === own || at.sprite === `${own}_nova`) return at ? at.sprite : own;
+  return getNovaCreatedTechFolders(modRoot).includes(folderKey) ? own : `${own}_nova`;
 }
 
 /**
@@ -11427,31 +14080,32 @@ function reorderResearchTabsInGui(guiText, order) {
  * container and tab button — idempotently and only if the result stays brace-balanced.
  * Returns true if it modified the file, false if everything was already present.
  */
-function injectCustomFolderIntoTechTreeGui(modRoot, gameRoot, folderKey, spriteKey) {
-  const modGuiPath = path.join(modRoot, "interface", "countrytechtreeview.gui");
-  fs.mkdirSync(path.dirname(modGuiPath), { recursive: true });
-  let text;
-  if (fs.existsSync(modGuiPath)) {
-    text = fs.readFileSync(modGuiPath, "utf8");
-  } else {
-    // Base the copy on the DEPENDENCY's GUI (e.g. Millennium Dawn) if the active mod declares one,
-    // else vanilla. Copying vanilla's research GUI into an add-on would OVERRIDE the base mod's
-    // entire (heavily customized) research screen — every base-mod tech would then lose its grid
-    // box. So prefer the dependency's countrytechtreeview.gui, which already has all its folders.
-    // …and REFUSE rather than fall through to vanilla when the declared base mod is not installed
-    // (#addon-copies-vanillas-gui) — that fall-through did the exact damage this comment describes.
-    const { roots: baseRoots, missingBaseMods } = baseGuiSourceRoots(modRoot, gameRoot);
-    if (missingBaseMods.length) throw baseModMissingError(missingBaseMods, "this mod's research screen");
-    let baseGui = "";
-    for (const r of baseRoots) {
-      const candidate = path.join(r, "interface", "countrytechtreeview.gui");
-      if (fs.existsSync(candidate)) { baseGui = candidate; break; }
-    }
-    if (!baseGui) {
-      throw new Error(`Could not find a base countrytechtreeview.gui (from the mod's dependency or vanilla) to copy. ${gameFolderRetryHint()}`);
-    }
-    text = fs.readFileSync(baseGui, "utf8");
+// The research screen a mod with no countrytechtreeview.gui of its own is given a copy of, or the refusal. Base the copy on the
+// DEPENDENCY's GUI (e.g. Millennium Dawn) if the mod declares one, else vanilla: copying vanilla's research GUI into an add-on
+// would OVERRIDE the base mod's entire (heavily customized) research screen, and every base-mod tech would lose its grid box.
+// …and REFUSE rather than fall through to vanilla when the declared base mod is not installed (#addon-copies-vanillas-gui) —
+// that fall-through did the exact damage described here.
+// ⛔ #a-refused-research-tab-writes-nothing — create-custom-folder asks this BEFORE its first write. It used to learn of the
+// refusal only here, after it had written the tab's technology_folders entry and made the interface folder, so a refused
+// new tab still left a zz_nova_custom_folders.txt and an empty interface/ behind in the mod.
+function techTreeGuiToCopy(modRoot, gameRoot) {
+  const { roots: baseRoots, missingBaseMods, missingUnder } = baseGuiSourceRoots(modRoot, gameRoot);
+  if (missingBaseMods.length) throw baseModMissingError(missingBaseMods, "this mod's research screen", missingUnder);
+  for (const r of baseRoots) {
+    const candidate = path.join(r, "interface", "countrytechtreeview.gui");
+    if (fs.existsSync(candidate)) return candidate;
   }
+  throw new Error(`Could not find a base countrytechtreeview.gui (from the mod's dependency or vanilla) to copy. ${gameFolderRetryHint()}`);
+}
+
+// `opts.pointButton` — the request carried a new tab icon (create-custom-folder's tabDdsPath). An existing tab button is then
+// pointed at `spriteKey`: its quadTextureSprite VALUE changes and nothing else in the button does.
+// ⛔ #a-new-tab-icon-never-reaches-the-button — step 2 below only ever wrote a sprite into a button it was CREATING, so Edit Tab's
+// icon on a tab that already had a button (a tab made without an icon draws GFX_infantry_folder_tab; vanilla's Engineering
+// tab draws GFX_techtree_engineering_tab) registered a sprite nothing referenced and answered "the icon was written".
+function injectCustomFolderIntoTechTreeGui(modRoot, gameRoot, folderKey, spriteKey, opts) {
+  const modGuiPath = path.join(modRoot, "interface", "countrytechtreeview.gui");
+  let text = fs.existsSync(modGuiPath) ? fs.readFileSync(modGuiPath, "utf8") : fs.readFileSync(techTreeGuiToCopy(modRoot, gameRoot), "utf8");
   if (!bracesAreBalanced(text)) {
     throw new Error("countrytechtreeview.gui is not brace-balanced before edit; aborting to avoid corrupting the research screen.");
   }
@@ -11483,16 +14137,31 @@ function injectCustomFolderIntoTechTreeGui(modRoot, gameRoot, folderKey, spriteK
     const nextX = (xs.length ? Math.max(...xs) : RESEARCH_TAB_X0) + step;
     const button = buildResearchFolderTabButton(folderKey, spriteKey, nextX);
     text = text.slice(0, folderTabs.close) + button + "\n\t\t\t" + text.slice(folderTabs.close);
+  } else if (opts && opts.pointButton && spriteKey) {
+    text = pointResearchTabButtonAt(text, folderKey, spriteKey);
   }
 
   // 3. Node-renderer item template(s) — without `techtree_<folder>_item` MD logs
   //    "Undefined GUI_TYPE … will most likely crash" and tech icons never draw.
-  text = ensureFolderItemTemplates(text, folderKey);
+  // ⛔ #an-icon-edit-redraws-a-base-tab — ONLY A TAB NOVA MADE HAS ITS TEMPLATES MADE OR MENDED HERE. This ran for every folder,
+  // and its self-heal drops a template that lacks sub_technology_slot_0 and clones another tab's in its place. Base layers ship
+  // such templates on purpose (vanilla 4 of its 12 tabs, Millennium Dawn 7 of 15), so an icon-only Edit Tab on vanilla's
+  // Engineering redrew every tech in that tab with the infantry template, 183x84 at -56,-7 instead of 204x72 at 0,5. A folder
+  // some layer defines keeps every template it has: the missing small one of vanilla's Engineering and Industry is not missing
+  // either, a folder with no small item draws every tech wide. Only a folder with no template at all gets them cloned (a tab
+  // the GUI draws with nothing logs "Undefined GUI_TYPE … will most likely crash").
+  const novaMade = getNovaCreatedTechFolders(modRoot).includes(folderKey);
+  const hasTemplate = !!findGuiBlockByName(text, `techtree_${folderKey}_item`) || !!findGuiBlockByName(text, `techtree_${folderKey}_small_item`);
+  if (novaMade || !hasTemplate) text = ensureFolderItemTemplates(text, folderKey, { heal: novaMade });
 
   if (text === before) return false;
   if (!bracesAreBalanced(text)) {
     throw new Error("Refusing to write: countrytechtreeview.gui would become brace-unbalanced.");
   }
+  // ⛔ #an-edit-that-writes-no-research-screen-makes-no-folder — the folder is made here, for the write that needs it. It was made at
+  // the top, before the "nothing changed" return above, so an Edit Tab that changed only a base tab's ledger, in a mod with no
+  // research screen of its own, left an empty interface/ in the mod.
+  fs.mkdirSync(path.dirname(modGuiPath), { recursive: true });
   writeTechTreeGuiBackedUp(modGuiPath, text);
   return true;
 }
@@ -11624,7 +14293,15 @@ function deriveOwnerRootFromGfxPath(gfxFilePath) {
   return path.normalize(gfxFilePath.slice(0, idx));
 }
 
-function resolveTexturefilePath(texturePath, gfxFilePath, includeDlcs = false) {
+// ⛔ #the-sprite-map-asked-for-its-roots-per-texture — WHERE TO LOOK IS ASKED ONCE PER .gfx FILE, NOT ONCE PER TEXTURE.
+//
+// `assetRoots` is the getAssetRoots(null) that parseSpriteMapFromFile asks once for the file it is reading. It used to be
+// asked here, for every texture: hoi4.exe looked for twice, and the game's dlc\ and integrated_dlc\ folders listed again.
+// Measured 2026-11-27 on the base game, a cold sprite-map build made 62,544 readdirSync and took 11 to 15 s, holding the
+// event loop up to 2.6 s at a stretch; after a switch to Millennium Dawn, 22 s. The server runs in Electron's main process,
+// so the window froze with it. Asked once per file, the same build lists those folders a few hundred times and writes the
+// same map. Left out (any other caller), it is asked here as before.
+function resolveTexturefilePath(texturePath, gfxFilePath, includeDlcs = false, assetRoots = null) {
   const normalized = normalizeTexturePath(texturePath);
   const extensionsToTry = ["", ".dds", ".tga", ".png"];
   // Resolve against the OWNER package first (the mod that ships this .gfx), so a mod's own
@@ -11634,7 +14311,7 @@ function resolveTexturefilePath(texturePath, gfxFilePath, includeDlcs = false) {
   const ownerRoot = deriveOwnerRootFromGfxPath(gfxFilePath);
   const searchRoots = [];
   if (ownerRoot) searchRoots.push(ownerRoot);
-  for (const r of getAssetRoots(null)) { if (r && !searchRoots.includes(r)) searchRoots.push(r); }
+  for (const r of (assetRoots || getAssetRoots(null))) { if (r && !searchRoots.includes(r)) searchRoots.push(r); }
   for (const root of searchRoots) {
     const candidate = path.resolve(root, normalized);
     for (const ext of extensionsToTry) {
@@ -11690,6 +14367,10 @@ function parseSpriteMapFromFile(filePath, includeDlcs = false) {
   // frameAnimatedSpriteType, maskedShieldType and progressbarType were never even considered.
   const spriteRegex = /\b(?:sprite|corneredTileSprite|frameAnimatedSprite|maskedShield|progressbar)Type\s*=\s*\{/gi;
   let block;
+  // #the-sprite-map-asked-for-its-roots-per-texture — asked at this file's first texture, then kept for the rest of it. This
+  // parse is synchronous, so the active mod, the game folder and its DLC list cannot change between two of its textures; the
+  // builders call it once per file, so a DLC folder that appears between two files or two builds is still seen.
+  let assetRoots = null;
   while ((block = spriteRegex.exec(text)) !== null) {
     const open = text.indexOf("{", block.index);
     const close = matchBraceForward(text, open);
@@ -11701,7 +14382,7 @@ function parseSpriteMapFromFile(filePath, includeDlcs = false) {
     if (!nameMatch || !textureMatch) continue;
     const spriteName = nameMatch[1].trim();
     const texturePath = (textureMatch[1] || textureMatch[2] || "").trim();
-    const resolvedPath = resolveTexturefilePath(texturePath, filePath, includeDlcs);
+    const resolvedPath = resolveTexturefilePath(texturePath, filePath, includeDlcs, assetRoots || (assetRoots = getAssetRoots(null)));
     if (!resolvedPath) continue;
     const lc = spriteName.toLowerCase();
     map[lc] = resolvedPath;
@@ -12258,8 +14939,8 @@ function extractOnDiskOptionAiChance(fileContent, eventFullId) {
   const src = String(fileContent || "");
   for (const blk of eventBlocksInText(src)) {
     const block = blk.block;
-    const idM = block.match(/\bid\s*=\s*([A-Za-z0-9_.]+)/);
-    if (!idM || idM[1] !== eventFullId) continue;
+    // The block's OWN id: a fire effect above the id line names another event. #an-event-is-named-by-its-own-id
+    if (ownEventIdOfBlock(src.slice(blk.start, blk.end + 1)) !== eventFullId) continue;
 
     for (const st of splitTopLevelPdxStatements(block)) {
       if (st.key !== "option") continue;
@@ -12337,8 +15018,9 @@ function extractPreservedEventBody(fileContent, eventFullId) {
   // Comment- and string-safe, and top-level only. #event-preserve-aborts-on-comment-brace
   for (const blk of eventBlocksInText(src)) {
     const block = blk.block;
-    const idM = block.match(/\bid\s*=\s*([A-Za-z0-9_.]+)/);
-    if (!idM || idM[1] !== eventFullId) continue;
+    // The block's OWN id, as the writer finds it: reading .701's block for a Save of .702 spliced .701's lines into it.
+    // #an-event-is-named-by-its-own-id
+    if (ownEventIdOfBlock(src.slice(blk.start, blk.end + 1)) !== eventFullId) continue;
 
     const res = { found: true, lines: [], hasRichMtth: false, mtthInner: { lead: [], trail: "", tail: [] }, descStatements: [], titleStatements: [], titleKey: "", descKey: "", keyComments: {}, keyTrailComments: {}, optionComments: {}, optionDetached: {}, optionHead: {}, optionNameTrail: {}, optionNameLead: {}, optionAiLead: {}, optionTriggerLead: {}, headComment: "", tailComment: [], keyHead: {}, keySpelling: {}, keyFalsyOnDisk: {}, keyDetached: {}, keyCommentNth: {}, keyDetachedNth: {}, keyTrailNth: {}, keyHeadNth: {} };
     const descRaw = [];
@@ -12772,22 +15454,29 @@ const _CHAR_MANAGED_GENERAL = new Set(["traits", "skill", "attack_skill", "defen
  * makes an advisor permanently unhireable, lost `original_tag = HUN` so Hungary could no longer take him at
  * all, and lost his entire ai_will_do. All on a save that changed nothing.
  */
+// ⛔ #a-character-save-that-changes-nothing-writes-nothing — found and counted on a copy with comments and strings blanked
+// (maskPdxNonCode keeps every offset), so a commented-out block is not the block. Road to 56's CAT_josep_irla keeps a
+// second advisor commented out below the live one, `#	advisor={ … #	}`; asked for the LAST advisor, this took the
+// comment, and a Save that changed nothing rebuilt the live advisor from it: its allowed, available, do_effect and
+// ai_will_do were gone and the commented lines were moved inside it.
 function _matchNamedBlock(text, key, opts) {
+  const src = String(text == null ? "" : text);
+  const code = maskPdxNonCode(src);
   const re = new RegExp(`(?:^|[\\n\\s])${_escapeForBlockRe(key)}\\s*=\\s*\\{`, "g");
   const starts = [];
   let m;
-  while ((m = re.exec(text)) !== null) {
+  while ((m = re.exec(code)) !== null) {
     starts.push(m.index);
     re.lastIndex = m.index + m[0].length;
   }
   if (!starts.length) return null;
   const from = (opts && opts.last) ? starts[starts.length - 1] : starts[0];
-  const open = text.indexOf("{", from);
+  const open = code.indexOf("{", from);
   if (open === -1) return null;
   let d = 0;
-  for (let i = open; i < text.length; i++) {
-    if (text[i] === "{") d++;
-    else if (text[i] === "}") { d--; if (d === 0) return { open, close: i, inner: text.substring(open + 1, i) }; }
+  for (let i = open; i < code.length; i++) {
+    if (code[i] === "{") d++;
+    else if (code[i] === "}") { d--; if (d === 0) return { open, close: i, inner: src.substring(open + 1, i) }; }
   }
   return null;
 }
@@ -12816,15 +15505,60 @@ function _injectIntoNamedBlock(text, key, lines, indentTabs) {
 // name, portraits, then roles. A plain text comparison therefore failed on almost every real character, so the
 // rebuild won and the comments went with it. Nesting is normalised recursively, since role blocks are reordered
 // too, and a trait list is treated the same way (trait order carries no meaning).
+//
+// ⛔ #a-character-save-that-changes-nothing-writes-nothing — and as the READER reads it, in two more places, or a Save
+// that changed nothing still took the rebuild:
+//   • a portrait category given twice. The reader folds `army = { large = … } army = { small = … }` into one
+//     category, the last of a repeated key winning (charSubBlockMerged), and the serializer writes it back as one
+//     block — so the original never compared equal. 418 characters ship that shape (base game 25, Millennium Dawn 174,
+//     Old World Blues 3, Road to 56 38, Rise of Nations 178), and an unedited Save of Karl Dönitz rewrote his portraits
+//     and dropped the `small` the second block overrides. Folded here the same way, both sides.
+//   • a number with a fraction of zeros. The serializer writes the integer the form holds (`cost = 75`) for the
+//     author's `cost = 75.000`, the same number; 53 characters ship one (base game 24, Road to 56 17, Rise of Nations 12).
+//   • a role that gives the same key twice. The reader takes the last (#duplicate-role-key) and the serializer writes
+//     that one alone; 24 characters do it (base game 8 — AST_cederic_hicks' `cost = 150.000` … `cost = 100` — Old World
+//     Blues 5, Road to 56 3, Rise of Nations 8).
 function sameCharacterScript(a, b, token) {
-  const canonVal = (v) => {
+  const ROLE_KEYS = new Set(["country_leader", "advisor", "corps_commander", "field_marshal", "navy_leader"]);
+  const foldRepeatedScalars = (sts) => {
+    const lastAt = new Map();
+    sts.forEach((st, i) => { if (!String(st.value == null ? "" : st.value).trim().startsWith("{")) lastAt.set(String(st.key || "").toLowerCase(), i); });
+    return sts.filter((st, i) => String(st.value == null ? "" : st.value).trim().startsWith("{") || lastAt.get(String(st.key || "").toLowerCase()) === i);
+  };
+  const foldRepeatedCategories = (sts) => {
+    const out = [];
+    const at = new Map();
+    for (const st of sts) {
+      const v = String(st.value == null ? "" : st.value).trim();
+      if (!v.startsWith("{")) { out.push(st); continue; }
+      const k = String(st.key || "").toLowerCase();
+      let inner = [];
+      try { inner = splitTopLevelPdxStatements(v.slice(1, -1)); } catch (_) { inner = []; }
+      if (!at.has(k)) { at.set(k, out.length); out.push({ key: st.key, parts: inner }); }
+      else out[at.get(k)].parts.push(...inner);
+    }
+    return out.map((st) => {
+      if (!st.parts) return st;
+      const byKey = new Map();
+      for (const p of st.parts) byKey.set(String(p.key || "").toLowerCase(), p);
+      return { key: st.key, value: "{" + [...byKey.values()].map((p) => p.text).join("\n") + "}" };
+    });
+  };
+  const canonVal = (v, key) => {
     const t = String(v == null ? "" : v).trim();
-    if (!t.startsWith("{")) return t.replace(/^"|"$/g, "").replace(/\s+/g, " ");
+    if (!t.startsWith("{")) {
+      // Trimmed inside the quotes too: every box on the form is trimmed, so Millennium Dawn's `name = " Kim Seon-ho"`
+      // can only come back without its space, and that is no edit.
+      const s = t.replace(/^"|"$/g, "").replace(/\s+/g, " ").trim();
+      return /^-?\d+\.\d+$/.test(s) && Number.isFinite(Number(s)) ? String(Number(s)) : s;
+    }
     const inner = t.slice(1, -1);
     let sts = [];
     try { sts = splitTopLevelPdxStatements(inner); } catch (_) { sts = []; }
     if (!sts.length) return "{" + inner.replace(/\s+/g, " ").trim() + "}";
-    return "{" + sts.map((st) => st.key + "=" + canonVal(st.value)).sort().join(";") + "}";
+    if (String(key || "").toLowerCase() === "portraits") sts = foldRepeatedCategories(sts);
+    if (ROLE_KEYS.has(String(key || "").toLowerCase())) sts = foldRepeatedScalars(sts);
+    return "{" + sts.map((st) => st.key + "=" + canonVal(st.value, st.key)).sort().join(";") + "}";
   };
   // An EMPTY block says nothing, so `traits = { }` and no traits key at all are the same script. The
   // serializer omits an empty one, which made every character that ships `traits = { }` — ETH_haile_selassie_
@@ -12839,7 +15573,19 @@ function sameCharacterScript(a, b, token) {
     const re = new RegExp(`(?:^|\\n)[ \\t]*name[ \\t]*=[ \\t]*"?${escapeRegExpForIdeaScan(token)}"?[ \\t]*(?=\\r?\\n|$)`, "g");
     return String(s || "").replace(re, "\n");
   };
-  const canon = (s) => dropEmptyBlocks(canonVal("{" + stripRedundantName(String(s || "").replace(/#[^\n]*/g, " ")) + "}"));
+  // …and `gender = male` at the character's own level, which is what the game assumes without one
+  // (#a-character-save-that-changes-nothing-writes-nothing). The form's gender box holds "female" or nothing, so the
+  // serializer never writes it; the base game says it 24 times (Chinese advisors such as CHI_mao_renfeng) and Road to 56
+  // 21 times, and each of those characters took the rebuild on a Save that changed nothing.
+  const canon = (s) => {
+    const body = stripRedundantName(String(s || "").replace(/#[^\n]*/g, " "));
+    let sts = [];
+    try { sts = splitTopLevelPdxStatements(body); } catch (_) { sts = []; }
+    const kept = sts.filter((st) => !(String(st.key || "").toLowerCase() === "gender"
+      && String(st.value == null ? "" : st.value).trim().replace(/^"|"$/g, "").toLowerCase() === "male"));
+    const text = kept.length === sts.length ? body : kept.map((st) => st.text).join("\n");
+    return dropEmptyBlocks(canonVal("{" + text + "}"));
+  };
   return canon(a) === canon(b);
 }
 
@@ -13453,15 +16199,136 @@ function mergePreservedEquipmentBlock(newBlock, oldInner, dropKeys) {
         return true;
       })
       .flatMap((st) => [...leadingComment(oldInner, st.start), st.text]);
-    if (!keep.length) return merged;
+    // #equipment-save-drops-same-line-notes — …and the note at the END of a line, which neither carry above
+    // reaches: `year = 1950 # intro` is re-emitted by the serializer as a bare `year = 1950`, and a carried
+    // statement's text stops at its value, so `lend_lease_cost = 3 # keep` lost its note either way. Millennium
+    // Dawn's editable land equipment carries about 31 of them (`defense = 6 #+1` in MD_artillery.txt), all
+    // dropped by an edit to any other stat of the same weapon. reattachTrailingComments is the character writer's: each note goes back on the
+    // line that now holds the same key, and a note whose key is gone is dropped rather than guessed at.
+    const withNotes = (text) => { try { return reattachTrailingComments(text, oldInner); } catch (_e) { return text; } };
+    if (!keep.length) return withNotes(merged);
     const lastClose = merged.lastIndexOf("}");
-    if (lastClose === -1) return merged;
+    if (lastClose === -1) return withNotes(merged);
     const inject = keep.map((l) => reindentPdxStatement(l, 2)).join("\n") + "\n";
     const lineStart = merged.lastIndexOf("\n", lastClose - 1);
     const at = lineStart === -1 ? lastClose : lineStart + 1;
-    return merged.slice(0, at) + inject + merged.slice(at);
+    return withNotes(merged.slice(0, at) + inject + merged.slice(at));
   } catch (_e) {
     return newBlock;
+  }
+}
+
+// #an-equipment-edit-changes-only-its-own-lines — SPLICE THE CHANGED STATEMENTS INTO THE BLOCK ON DISK, DON'T REBUILD IT.
+//
+// mergePreservedEquipmentBlock is faithful to the block's CONTENT but not to its text: the serializer's keys come first
+// in its own order, every kept statement is appended after them, blank lines go, and a same-line note is re-spaced. So
+// typing one new production cost for the base game's fighter_equipment_1 moved most of its lines and dropped its 4 blank
+// lines — an edit of one value showing up as a rewrite of the weapon.
+//
+// Given the old block's inner text and the merged block, this returns the OLD inner text with only the statements that
+// differ rewritten: a changed scalar gets its new value in place (spacing, same-line note and position kept), a changed
+// block statement is replaced whole, a new key is added as one line at the end, and a key the merge dropped loses its
+// line. Statements the merge did not change — a key the block repeats included, which the model cannot hold (20 of the
+// base game's 308 equipment blocks repeat a key) — are left exactly as written. Comments and blank lines are never touched.
+//
+// It returns null when the change is not that simple (a key that repeats AND changed), and when the result does not
+// say, key for key, exactly what the merged block says — the caller then writes the merged block, as it always did.
+function spliceEquipmentBlockEdits(oldInner, mergedBlock) {
+  try {
+    const open = mergedBlock.indexOf("{");
+    const close = mergedBlock.lastIndexOf("}");
+    if (open === -1 || close <= open) return null;
+    const newInner = mergedBlock.slice(open + 1, close);
+    // A statement's code, comments out and whitespace collapsed. Strings are kept: a quoted value is a value.
+    const code = (text) => {
+      let out = "", inStr = false;
+      for (let i = 0; i < text.length; i++) {
+        const c = text[i];
+        if (inStr) { out += c; if (c === "\"") inStr = false; continue; }
+        if (c === "\"") { inStr = true; out += c; continue; }
+        if (c === "#") { while (i < text.length && text[i] !== "\n") i++; out += " "; continue; }
+        out += c;
+      }
+      return out.replace(/\s+/g, " ").trim();
+    };
+    const byKey = (inner) => {
+      const m = new Map();
+      for (const st of splitTopLevelPdxStatements(inner)) {
+        if (!m.has(st.key)) m.set(st.key, []);
+        m.get(st.key).push(st);
+      }
+      return m;
+    };
+    const sameCodes = (a, b) => {
+      const A = new Set(a.map((st) => code(st.text))), B = new Set(b.map((st) => code(st.text)));
+      return A.size === B.size && [...A].every((x) => B.has(x));
+    };
+    const olds = byKey(oldInner), news = byKey(newInner);
+    const edits = [];   // { start, end, text } against oldInner
+    const adds = [];    // statement texts to add
+    const keptAsWritten = new Set(); // a repeated key the model could only hold once, and did not change
+    for (const key of new Set([...olds.keys(), ...news.keys()])) {
+      const o = olds.get(key) || [], n = news.get(key) || [];
+      if (o.length && n.length && sameCodes(o, n)) continue;
+      // The model holds a key once, so a key the block repeats comes back as ONE statement: the copy the catalogue read —
+      // the first for a stat the editor owns (getStat takes the first), the last for any other (topLevelScalarStats keeps
+      // the last). That copy coming back unchanged is not an edit: leave every copy where the author put it. Any other
+      // value is an edit, even one that equals another copy (Rise of Nations' mtg_submarine_hull_4 gives reliability = 0.5
+      // and then 0.70): not that simple, so null below, and the caller's merged block carries the edit.
+      const readCopy = o.length > 1 ? (_EQUIP_MANAGED.has(key) ? o[0] : o[o.length - 1]) : null;
+      if (readCopy && n.length === 1 && code(readCopy.text) === code(n[0].text)) { keptAsWritten.add(key); continue; }
+      if (o.length > 1 || n.length > 1) return null;
+      if (o.length === 1 && n.length === 1) {
+        const a = o[0], b = n[0];
+        const isBlock = (st) => /^\s*\{/.test(st.value);
+        if (!isBlock(a) && !isBlock(b) && a.op === b.op) edits.push({ start: a.end - a.value.length, end: a.end, text: b.value });
+        else edits.push({ start: a.start, end: a.end, text: b.text });
+      } else if (o.length === 1) {
+        const a = o[0];
+        const ls = oldInner.lastIndexOf("\n", a.start - 1) + 1;
+        let le = oldInner.indexOf("\n", a.end);
+        if (le === -1) le = oldInner.length;
+        const rest = (oldInner.slice(ls, a.start) + oldInner.slice(a.end, le)).trim();
+        if (!rest || rest.startsWith("#")) edits.push({ start: ls, end: Math.min(oldInner.length, le + 1), text: "" });
+        else edits.push({ start: a.start, end: oldInner[a.end] === " " ? a.end + 1 : a.end, text: "" });
+      } else {
+        adds.push(n[0].text);
+      }
+    }
+    if (!edits.length && !adds.length) return oldInner;
+    edits.sort((x, y) => y.start - x.start);
+    for (let i = 1; i < edits.length; i++) if (edits[i].end > edits[i - 1].start) return null; // overlapping: give up
+    let out = oldInner;
+    for (const e of edits) out = out.slice(0, e.start) + e.text + out.slice(e.end);
+    if (adds.length) {
+      // #an-added-stat-goes-below-the-last-statement — the new line goes after the block's last STATEMENT (and the comment on
+      // its own line), not after its last non-blank character: a block that ends in a comment line — the base game's
+      // armored_car_equipment_1 ends in `#recon = 2`, ten of its blocks do, eighteen in Rise of Nations — had the new stat land
+      // under that comment, which then read as its caption. A block with no statement left falls back to its last character.
+      const stmts = splitTopLevelPdxStatements(out);
+      let last = stmts.length ? stmts[stmts.length - 1].end - 1 : out.length - 1;
+      while (last >= 0 && /\s/.test(out[last])) last--;
+      if (last < 0) return null;
+      const nl = out.indexOf("\n", last);
+      if (nl === -1) {
+        out = out.slice(0, last + 1) + adds.map((t) => " " + t).join("") + out.slice(last + 1);
+      } else {
+        const lineStart = out.lastIndexOf("\n", last) + 1;
+        const indent = (/^[ \t]*/.exec(out.slice(lineStart)) || [""])[0] || "\t\t";
+        const at = out[nl - 1] === "\r" ? nl - 1 : nl;
+        out = out.slice(0, at) + adds.map((t) => "\n" + indent + t).join("") + out.slice(at);
+      }
+    }
+    // Say exactly what the merged block says, key for key, or do not use it.
+    const got = byKey(out);
+    if (got.size !== news.size) return null;
+    for (const [key, n] of news) {
+      const g = got.get(key);
+      if (!g || !sameCodes(g, keptAsWritten.has(key) ? olds.get(key) : n)) return null;
+    }
+    return out;
+  } catch (_e) {
+    return null;
   }
 }
 
@@ -13503,6 +16370,7 @@ function getBaseModTechnologies(dependencyRoots) {
 // merge it BELOW the active mod's own interface. Fixes "?" focus/idea icons in add-ons. Persisted to
 // disk + fingerprinted like the static (vanilla) map, so it's a one-time cost per dependency set.
 function getDependencySpriteMap(depRoots, includeDlcs = false) {
+  includeDlcs = false; // #includeDlcs-builds-the-same-map: the flag changes nothing in the map (see getSpriteTextureMap)
   if (!Array.isArray(depRoots) || depRoots.length === 0) return {};
   const depKey = `${includeDlcs}|${depRoots.join("|")}`;
   if (_depSpriteMapCache.has(depKey)) return _depSpriteMapCache.get(depKey);
@@ -13539,7 +16407,7 @@ function getDependencySpriteMap(depRoots, includeDlcs = false) {
       // Nova) would otherwise hit and call restoreSpriteNames(undefined), leaving spriteOriginalCaseMap empty
       // → "?" icons. Missing here forces the fresh parse below that repopulates names. Belt-and-suspenders
       // with the v2 version bump above.
-      if (cached && cached.fingerprint === fpHash && cached.map && cached.names) { map = cached.map; restoreSpriteNames(cached.names); }
+      if (cached && cached.fingerprint === fpHash && cached.map && cached.names) { map = cached.map; restoreSpriteNames(cached.names); noteIconCacheHit(persistPath); }
     }
   } catch (_) {}
   if (!map) {
@@ -13551,7 +16419,17 @@ function getDependencySpriteMap(depRoots, includeDlcs = false) {
   return map;
 }
 
+// ⛔ #includeDlcs-builds-the-same-map — includeDlcs CHANGES NOTHING IN THE MAP, SO BOTH ANSWERS ARE ONE BUILD.
+//
+// The flag reaches resolveTexturefilePath, and nothing there reads it: the DLC folders are among getAssetRoots' roots
+// either way. Every other use of it was a cache key or a fingerprint, so includeDlcs=true built the same map a second
+// time under a key of its own: /api/ideas/sprite-url (event, idea and decision pictures), the portrait picker,
+// /api/mod/warm-sprites and the startup warm's last atlas step each paid a second cold build, and held a second copy.
+// Measured 2026-11-28 on the installed base game and nine installed mods, two of them add-ons: all 22 true/false pairs
+// of static, mod and dependency maps held the same sprites, in the same order, with the same files and names.
+// So every builder answers both from the includeDlcs=false map: its keys, fingerprints and disk files, which stay valid.
 function getSpriteTextureMap(includeDlcs = false, modRoot = null) {
+  includeDlcs = false; // #includeDlcs-builds-the-same-map
   const root = (modRoot && typeof modRoot === "string") ? modRoot : getActiveRoot();
   const assetRoots = getAssetRoots(root);
   const cacheKey = `${root}|${includeDlcs}|${assetRoots.join("|")}`;
@@ -13595,7 +16473,7 @@ function getSpriteTextureMap(includeDlcs = false, modRoot = null) {
       persistPath = path.join(ICON_CACHE_DIR, `spritemap_static_${crypto.createHash("sha1").update(staticRootsKey).digest("hex")}.json`);
       if (fs.existsSync(persistPath)) {
         const cached = JSON.parse(fs.readFileSync(persistPath, "utf8"));
-        if (cached && cached.fingerprint === fp && cached.map) { staticMap = cached.map; restoreSpriteNames(cached.names); }
+        if (cached && cached.fingerprint === fp && cached.map) { staticMap = cached.map; restoreSpriteNames(cached.names); noteIconCacheHit(persistPath); }
       }
     } catch (_) { /* fall through to a fresh scan */ }
 
@@ -13634,7 +16512,7 @@ function getSpriteTextureMap(includeDlcs = false, modRoot = null) {
         modPersistPath = path.join(ICON_CACHE_DIR, `spritemap_mod_${crypto.createHash("sha1").update(`${root}|${includeDlcs}`).digest("hex")}.json`);
         if (fs.existsSync(modPersistPath)) {
           const cached = JSON.parse(fs.readFileSync(modPersistPath, "utf8"));
-          if (cached && cached.fingerprint === modFpHash && cached.map) { modMap = cached.map; loadedModMap = true; restoreSpriteNames(cached.names); }
+          if (cached && cached.fingerprint === modFpHash && cached.map) { modMap = cached.map; loadedModMap = true; restoreSpriteNames(cached.names); noteIconCacheHit(modPersistPath); }
         }
       } catch (_) {}
       if (!loadedModMap) {
@@ -13664,6 +16542,7 @@ function getSpriteTextureMap(includeDlcs = false, modRoot = null) {
  */
 const _spriteAsyncInflight = new Map();
 function getSpriteTextureMapAsync(includeDlcs = false, modRoot = null, onFileProgress = null) {
+  includeDlcs = false; // #includeDlcs-builds-the-same-map: one build, and one in-flight promise, for both answers
   // In-flight dedupe: a cold Events-tab load fires BOTH warm-sprites and sprite-url, which would
   // otherwise build the (multi-second) map twice. Share one build per cacheKey.
   const root = (modRoot && typeof modRoot === "string") ? modRoot : getActiveRoot();
@@ -13677,6 +16556,7 @@ function getSpriteTextureMapAsync(includeDlcs = false, modRoot = null, onFilePro
   return built;
 }
 async function _getSpriteTextureMapAsyncImpl(includeDlcs = false, modRoot = null, onFileProgress = null) {
+  includeDlcs = false; // #includeDlcs-builds-the-same-map
   const root = (modRoot && typeof modRoot === "string") ? modRoot : getActiveRoot();
   const assetRoots = getAssetRoots(root);
   const cacheKey = `${root}|${includeDlcs}|${assetRoots.join("|")}`;
@@ -13722,7 +16602,7 @@ async function _getSpriteTextureMapAsyncImpl(includeDlcs = false, modRoot = null
       try {
         await fs.promises.access(persistPath);
         const cached = JSON.parse(await fs.promises.readFile(persistPath, "utf8"));
-        if (cached && cached.fingerprint === fp && cached.map) { staticMap = cached.map; restoreSpriteNames(cached.names); }
+        if (cached && cached.fingerprint === fp && cached.map) { staticMap = cached.map; restoreSpriteNames(cached.names); noteIconCacheHit(persistPath); }
       } catch (_) {}
     } catch (_) {}
     if (!staticMap) {
@@ -13775,7 +16655,7 @@ async function _getSpriteTextureMapAsyncImpl(includeDlcs = false, modRoot = null
         // 5209 both do; this async-mod branch was the sole omission). Skipping it leaves spriteOriginalCaseMap
         // empty on a warm-cache launch, so a mod sprite like GFX_focus_DEN_national_unity is served lowercased
         // to the picker and renders "?" on the focus node (case-sensitive lookup in HOI4).
-        if (cached && cached.fingerprint === modFpHash && cached.map) { modMap = cached.map; loadedModMap = true; restoreSpriteNames(cached.names); }
+        if (cached && cached.fingerprint === modFpHash && cached.map) { modMap = cached.map; loadedModMap = true; restoreSpriteNames(cached.names); noteIconCacheHit(modPersistPath); }
       } catch (_) {}
       if (!loadedModMap) {
         // Yield between batches too — a content mod can have a large interface/ folder.
@@ -14139,6 +17019,7 @@ function getCachedSearchIconIndex(modRoot = null) {
         if (restored.length > 0) {
           const entry = buildIconSearchIndex(restored, cachedData.truncated, now);
           globalIconFileCacheMap.set(cacheKey, entry);
+          noteIconCacheHit(persistentCachePath); // #the-cache-forgot-what-it-uses
           return entry;
         }
       }
@@ -14330,16 +17211,19 @@ function ensureIconCacheDir() {
 // Keep the on-disk cache (locmap_*/spritemap_*/*catalog_*/converted .png) bounded. Each per-mod
 // localization map is ~50 MB, and they were written per (mod, fingerprint) and NEVER deleted — so
 // switching mods over time piled up multi-GB of stale maps (observed: 466 files / ~5.8 GB). Prune
-// on startup: drop anything not touched recently, then, if still over the size cap, delete
-// oldest-first. The cache is self-healing — anything still needed is rebuilt on next use. The active
-// mod's files are freshly written, so they're the newest and always survive.
-const ICON_CACHE_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000; // 14 days untouched -> stale
+// on startup: drop anything not used for about two weeks (a hit moves an entry's time at most once a day, so one used in
+// the last 13 days always survives), then, if still over the size cap, delete the least recently used first. An entry's modified time is its last use: every validated hit moves it
+// (noteIconCacheHit, at most once a day), so what the modder works with survives however long ago it
+// was made, and only what nothing has read for 14 days goes. The cache is self-healing — anything
+// still needed is rebuilt on next use.
+const ICON_CACHE_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000; // 14 days unused -> stale (a hit moves the time: noteIconCacheHit)
 // The real bloat was stale 50 MB localization maps piling up (the age prune above handles those).
 // This byte cap is only a runaway-growth backstop, so it must be GENEROUS — a mega-mod like
 // Millennium Dawn has many thousands of unique focus/tech/idea icons (one country's focus tree
 // alone has ~745). A tight cap (was 600 MB) evicted ACTIVE icons and made big trees re-convert them
 // every session ("pictures don't fully load"). 3 GB comfortably holds a large mod's working set
-// while still capping indefinite growth; the 14-day prune keeps genuinely stale files in check.
+// while still capping indefinite growth; over it, the least recently used entries go first (a time a
+// hit moved), and the 14-day prune keeps files nothing uses in check.
 const ICON_CACHE_MAX_BYTES = 3 * 1024 * 1024 * 1024;    // hard cap ~3 GB (backstop only)
 function pruneIconCache() {
   try {
@@ -14370,6 +17254,35 @@ function pruneIconCache() {
       }
     }
   } catch (_) { /* best-effort */ }
+}
+
+// ⛔ #the-cache-forgot-what-it-uses — AN ENTRY IS KEPT BY ITS LAST USE, NOT BY THE DAY IT WAS MADE.
+//
+// pruneIconCache judges every entry by its modified time, and nothing moved that time but the write that made it: a picture
+// converted once and shown every day since was deleted fourteen days after it was converted, and so was the localisation map
+// every launch reads first. The owner saw Nova "lose its cache after a while". Measured on their machine: 3,478 entries
+// (196 MB) written on four days only, and a session that read 738 of the older ones moved none of their times.
+//
+// So a caller notes every hit it has VALIDATED here — after its checks have passed, never on a miss and never before the
+// check, or an entry about to be rebuilt would be kept for nothing. One stat per hit, and at most one metadata write per entry
+// per day: an entry younger than that is left as it is.
+// ⛔ …and never an entry whose time is one of its files' times (`fileTimes`, the ones the caller validated it against):
+// savedInTheTickOf reads that equality as the trace of an answer saved in the clock tick of a write after it, and a time moved
+// to now would erase the trace, so the next launch would take the stale answer back. Best-effort: a picture being served can
+// be busy on Windows, and a touch that fails costs no more than a rebuild after fourteen days.
+const ICON_CACHE_TOUCH_EVERY_MS = 24 * 60 * 60 * 1000;
+function noteIconCacheHit(p, fileTimes) {
+  try {
+    const st = fs.statSync(p);
+    // An EMPTY entry is a write killed half way, never an answer: leave its time alone and let the prune take it.
+    if (!st.size) return;
+    const at = st.mtimeMs;
+    const now = Date.now();
+    if (now - at < ICON_CACHE_TOUCH_EVERY_MS) return;
+    if (Array.isArray(fileTimes) && fileTimes.some((t) => t === at)) return;
+    const d = new Date(now);
+    fs.utimesSync(p, d, d);
+  } catch (_) { /* best-effort: see above */ }
 }
 
 function getDdsCacheFilePath(ddsPath) {
@@ -14453,6 +17366,7 @@ function tryConvertDdsToPngPath(ddsPath) {
   const cachePath = getDdsCacheFilePath(ddsPath);
   if (!cachePath) return { ok: false, reason: "bad-source" };
   if (fs.existsSync(cachePath)) {
+    noteIconCacheHit(cachePath); // #the-cache-forgot-what-it-uses
     return { ok: true, path: cachePath, source: "cache" };
   }
   // ⚡ In-process conversion (Electron nativeImage) FIRST when available: it's a fast native call, while
@@ -14545,7 +17459,7 @@ async function tryConvertDdsToPngPathAsync(ddsPath) {
   ensureIconCacheDir();
   const cachePath = getDdsCacheFilePath(ddsPath);
   if (!cachePath) return { ok: false, reason: "bad-source" };
-  if (fs.existsSync(cachePath)) return { ok: true, path: cachePath, source: "cache" };
+  if (fs.existsSync(cachePath)) { noteIconCacheHit(cachePath); return { ok: true, path: cachePath, source: "cache" }; } // #the-cache-forgot-what-it-uses
   if (canConvertDdsInProcess()) {
     try {
       const buf = tryConvertDdsToPngBuffer(ddsPath);
@@ -14554,7 +17468,7 @@ async function tryConvertDdsToPngPathAsync(ddsPath) {
   }
   await _ddsAcquire();
   try {
-    if (fs.existsSync(cachePath)) return { ok: true, path: cachePath, source: "cache" }; // converted while queued
+    if (fs.existsSync(cachePath)) { noteIconCacheHit(cachePath); return { ok: true, path: cachePath, source: "cache" }; } // converted while queued
     const r = await runExternalDdsConverterAsync(ddsPath, cachePath);
     if (r.ok && fs.existsSync(cachePath)) return { ok: true, path: cachePath, source: r.tool };
     return { ok: false, reason: "converter-failed" };
@@ -14590,7 +17504,7 @@ function matchLocalizationQuotedLine(line) {
   return null;
 }
 
-function parseLocalizationFile(filePath) {
+function parseLocalizationFile(filePath, opts) {
   let content = "";
   try {
     content = fs.readFileSync(filePath, "utf8");
@@ -14599,6 +17513,11 @@ function parseLocalizationFile(filePath) {
   }
   const names = {};
   const descriptions = {};
+  // ⛔ #a-name-defined-twice-is-found-by-both — …and a key this ONE file gives twice: opts.others asks for the texts it gave before
+  // the one kept (the last), as a Map of key -> [text]. Rise of Nations' countries_l_english.yml names RUS_communism "Russian SFSR"
+  // and then "Union of Soviet Socialist Republics" — 9 country name keys in 4 countries, measured 2026-12-01 (none on the base game,
+  // Millennium Dawn, Old World Blues or Novum Vexillum). Every other caller gets { names, descriptions }, as before.
+  const others = opts && opts.others ? new Map() : null;
   const lines = content.split(/\r?\n/);
   // A `"` closes the value only when it is NOT escaped — i.e. preceded by an EVEN number of backslashes.
   // `\"` (one backslash) is an escaped quote; `\\"` (two) is an escaped backslash followed by a REAL close
@@ -14638,14 +17557,14 @@ function parseLocalizationFile(filePath) {
       continue;
     }
     let value = "";
-    // Find the CLOSING quote on this line (first unescaped `"` after the opening quote). If present
-    // it's a single-line value and anything after it — e.g. a trailing `#truck` comment in
-    // `KEY: "ZIL-131" #truck` — is ignored. Only treat it as multi-line when there's no closing
-    // quote on the line (previously a trailing comment made it greedily swallow the next line).
-    let closeQuote = -1;
-    for (let k = openQuote + 1; k < line.length; k++) {
-      if (line[k] === '"' && isUnescapedQuote(line, k)) { closeQuote = k; break; }
-    }
+    // Find the CLOSING quote on this line. If present it's a single-line value and anything after it — e.g. a
+    // trailing `#truck` comment in `KEY: "ZIL-131" #truck` — is ignored. Only treat it as multi-line when there's
+    // no closing quote on the line (previously a trailing comment made it greedily swallow the next line).
+    // ⛔ #loc-value-ends-at-the-last-quote — and the closing quote is the LAST one followed only by blanks or a
+    // comment, not the first unescaped one: the base game writes `Our "friends" in …` with the inner quotes bare,
+    // and stopping at the first cut 446 of its values short, which a Save then wrote into the mod. The rule is
+    // mod-index's locValueCloseQuote, the one every reader asks.
+    const closeQuote = locValueCloseQuote(line, openQuote);
     if (closeQuote !== -1) {
       value = line.slice(openQuote + 1, closeQuote);
       i += 1;
@@ -14674,9 +17593,19 @@ function parseLocalizationFile(filePath) {
     // value (i.e. virtually all loc), so display and existing round-trips are unchanged.
     value = unescapeLocalizationValue(value);
     if (key.endsWith("_desc")) descriptions[key] = value;
-    else names[key] = value;
+    else {
+      if (others) {
+        const was = names[key];
+        if (was !== undefined && was !== value && Object.prototype.hasOwnProperty.call(names, key)) {
+          const xs = others.get(key) || [];
+          if (!xs.includes(was)) xs.push(was);
+          others.set(key, xs);
+        }
+      }
+      names[key] = value;
+    }
   }
-  return { names, descriptions };
+  return others ? { names, descriptions, others } : { names, descriptions };
 }
 
 /** Remove name + _desc lines for a focus id (handles broken multi-line entries and duplicates). */
@@ -14795,6 +17724,9 @@ function resolveLocValue(lookup, value, depth = 0) {
 }
 
 const countryLocCache = new Map(); // root -> { timestamp: number, names: object }
+/** ⛔ #a-name-defined-twice-is-found-by-both — the other texts one root's ordinary files give a country name key (getCountryLocNames'
+ *  names object -> Map of key -> [text]), beside the one kept. */
+const countryLocAlternates = new WeakMap();
 
 // #country-name-stale-forever — `fresh` SKIPS THE TTL, and the one real caller always passes it.
 //
@@ -14837,6 +17769,7 @@ function getCountryLocNames(root, opts) {
   if (cached && stamp && cached.fingerprint === stamp) return cached.names;
 
   const names = {};
+  const alternates = new Map();
   // Vanilla has thousands of loc files, so there we only scan ones whose name signals
   // country content (fast path). A user's MOD dir is small, and custom country names get
   // written to arbitrarily-named files (e.g. the New Country wizard writes
@@ -14862,11 +17795,45 @@ function getCountryLocNames(root, opts) {
       // anyway — but by accident of traversal order, which is not a thing to rely on. Say it out loud.
       // #loc-replace-folder-loses-to-alphabet
       sortLocFilesReplaceLast(files).forEach((file) => {
-        const parsed = parseLocalizationFile(file);
-        if (parsed && parsed.names) Object.assign(names, parsed.names);
+        const parsed = parseLocalizationFile(file, { others: true });
+        if (!parsed || !parsed.names) return;
+        // ⛔ #a-name-defined-twice-is-found-by-both — A COUNTRY NAME KEY THIS ROOT'S FILES GIVE TWO TEXTS. The game shows one of them
+        // (the engine keeps the first it loads, a replace/ file aside: tiger-lib's localization.rs), and the last is the one kept
+        // here, as every reader of Nova's keeps it. Rise of Nations names WLL_democratic "Walloon Republic" in
+        // RON_Belgium_l_english.yml and "Kingdom of Wallonia" in countries_l_english.yml — 39 such keys in 15 countries, measured
+        // 2026-11-30 (none on the base game, Millennium Dawn or Old World Blues; one on Novum Vexillum) — so the other text is kept
+        // beside it, for the focus page's search to find the country by whichever the game shows. A replace/ file's text is the one
+        // shown: it takes the others away. (One Object.keys loop that copies and compares: on Millennium Dawn's 232,716 keys it took
+        // 32-37 ms where Object.assign alone, into a growing object, took 59-66 ms — measured 2026-11-30.)
+        const replace = isLocReplaceFile(file);
+        const pn = parsed.names;
+        const ks = Object.keys(pn);
+        for (let i = 0; i < ks.length; i++) {
+          const k = ks[i], v = pn[k];
+          if (replace) alternates.delete(k);
+          else {
+            const was = names[k];
+            if (was !== undefined && was !== v && /^[A-Za-z0-9]{3}(?:_|$)/.test(k)) {
+              const xs = alternates.get(k) || [];
+              if (!xs.includes(was)) xs.push(was);
+              alternates.set(k, xs);
+            }
+          }
+          names[k] = v;
+        }
+        // …and a key this file gives twice itself (parsed.others): the texts before the one kept are its other texts too
+        if (!replace && parsed.others) {
+          for (const [k, os] of parsed.others) {
+            if (!/^[A-Za-z0-9]{3}(?:_|$)/.test(k)) continue;
+            const xs = alternates.get(k) || [];
+            for (const o of os) if (o !== names[k] && !xs.includes(o)) xs.push(o);
+            if (xs.length) alternates.set(k, xs);
+          }
+        }
       });
     } catch (_e) { /* ignore */ }
   });
+  countryLocAlternates.set(names, alternates);
   countryLocCache.set(root, { timestamp: now, epoch: localizationWriteEpoch, fingerprint: stamp, names });
   return names;
 }
@@ -14959,6 +17926,25 @@ const sortLocFilesReplaceLast = (files) => {
   return plain.sort().concat(replaced.sort());
 };
 
+// ⛔ #english-text-sitting-in-localisation-is-read — THE ENGLISH FILES SITTING DIRECTLY IN localisation/ (or localization/).
+// The game reads a .yml anywhere under localisation/ and takes the language from the file name, but
+// getEnglishLocalizationDirCandidates drops the parent folder once localisation/english/ exists, so both collectors below read
+// those files only while that folder did not: on a copy of Easybuff (Workshop 2976702549, English in
+// localisation/Easybuf_l_english.yml), one event Save made the folder, and from then on the Events list lost its titles, the
+// Spirit maker showed `more_org` for "Max Organization", and every save wrote a second definition beside the mod's own. The
+// candidates stay as they are, because one of their callers walks every folder they name with no language filter. Not
+// recursive: the folders below are the candidates' own. Absolute paths spelt as the collectors' own walk spells them.
+function englishLocalizationFilesDirectlyInLocalisationRoot(modRoot) {
+  const r = path.resolve(modRoot || getActiveRoot());
+  const out = [];
+  for (const dir of [path.join(r, "localisation"), path.join(r, "localization")]) {
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { continue; }
+    for (const e of entries) if (e.isFile() && e.name.toLowerCase().endsWith("_l_english.yml")) out.push(path.join(dir, e.name));
+  }
+  return out;
+}
+
 async function collectEnglishLocalizationYmlFilesUnderModAsync(modRoot) {
   const seen = new Set();
   const out = [];
@@ -14984,6 +17970,11 @@ async function collectEnglishLocalizationYmlFilesUnderModAsync(modRoot) {
           out.push(file);
         }
       });
+  }
+  // #english-text-sitting-in-localisation-is-read
+  for (const file of englishLocalizationFilesDirectlyInLocalisationRoot(modRoot)) {
+    const key = file.toLowerCase();
+    if (!seen.has(key)) { seen.add(key); out.push(file); }
   }
   return sortLocFilesReplaceLast(out);
 }
@@ -15012,6 +18003,11 @@ function collectEnglishLocalizationYmlFilesUnderMod(modRoot) {
         }
       });
   });
+  // #english-text-sitting-in-localisation-is-read
+  for (const file of englishLocalizationFilesDirectlyInLocalisationRoot(modRoot)) {
+    const key = file.toLowerCase();
+    if (!seen.has(key)) { seen.add(key); out.push(file); }
+  }
   return sortLocFilesReplaceLast(out);
 }
 
@@ -15102,6 +18098,7 @@ function getLocalizationMap(passedModRoot = null) {
         && (writesToken || !savedInTheTickOf(persistentCachePath, modTimes))) {
         globalLocMapMemoryCache = cachedData.map;
         globalLocMapMemoryFingerprint = memoryFingerprint;
+        noteIconCacheHit(persistentCachePath, modTimes); // #the-cache-forgot-what-it-uses (its times: savedInTheTickOf's trace stays)
         return rememberLocMap(globalLocMapMemoryCache);
       }
     } catch (_) {}
@@ -15130,6 +18127,46 @@ function getLocalizationMap(passedModRoot = null) {
   globalLocMapMemoryCache = mapResult;
   globalLocMapMemoryFingerprint = memoryFingerprint;
   return rememberLocMap(mapResult);
+}
+
+/** ⛔ #spirit-open-rebuilds-the-whole-loc-map — WHAT getLocalizationMap(modRoot) ANSWERS FOR A FEW KEYS, WITHOUT BUILDING IT.
+ *  The Spirit maker asks two keys of the layered loc (the name and description the layers below give a spirit): when it
+ *  opens one whose own root lacks either, and when a Save decides whether a box only repeats them. Asking the whole map
+ *  meant re-parsing every English .yml of the base game, the dependencies and the mod after each Save that wrote a loc
+ *  line, because a loc write ends that map's cache: 2.0 s on a Millennium Dawn add-on and 0.65 s on a mod over the base
+ *  game, on the Electron main thread, at the open that follows every such Save (release-1.0.8: 8 ms). This reads the same
+ *  files in the same order (the base game's, the dependencies', then the mod's, replace/ last in each, as getLocalizationMap
+ *  lists them), searches each one's bytes for `<key>:`, and parses with the same parser only a file that holds it, latest
+ *  first, so a later file wins exactly as the map's merge lets it. Measured on the same add-on: 35 to 66 ms for the open
+ *  after a Save, the base game's and Millennium Dawn's 42 MB of English loc searched each time, and no cache to lose. */
+function layeredLocValuesFor(passedModRoot, keys) {
+  const out = { names: {}, descriptions: {} };
+  const want = [...new Set((keys || []).map((k) => String(k || "")).filter(Boolean))];
+  if (!want.length) return out;
+  const modRoot = (passedModRoot && typeof passedModRoot === "string") ? passedModRoot : getActiveRoot();
+  const gameRoot = resolveHoi4GameRoot();
+  const vanillaFiles = cachedVanillaLocFiles || collectEnglishLocalizationYmlFilesUnderMod(gameRoot);
+  let depRoots = [];
+  try { depRoots = (modRoot && modRoot !== gameRoot) ? resolveDependencyRootsForAssets(modRoot) : []; } catch (_) { depRoots = []; }
+  let depFiles = (cachedDepLocFiles && cachedDepLocKey === depRoots.join("|")) ? cachedDepLocFiles : null;
+  if (!depFiles) {
+    depFiles = [];
+    for (const dr of depRoots) { try { depFiles.push(...collectEnglishLocalizationYmlFilesUnderMod(dr)); } catch (_) {} }
+  }
+  const files = [...vanillaFiles, ...depFiles, ...collectEnglishLocalizationYmlFilesUnderMod(modRoot)];
+  const needles = want.map((k) => Buffer.from(`${k}:`, "utf8")); // a key is written `KEY:0 "…"` or `KEY: "…"`
+  const pending = new Set(want);
+  for (let i = files.length - 1; i >= 0 && pending.size; i--) {
+    let bytes;
+    try { bytes = fs.readFileSync(files[i]); } catch (_) { continue; }
+    if (!needles.some((n) => bytes.indexOf(n) !== -1)) continue;
+    const parsed = parseLocalizationFile(files[i]);
+    for (const k of [...pending]) {
+      const bucket = k.endsWith("_desc") ? "descriptions" : "names";
+      if (Object.prototype.hasOwnProperty.call(parsed[bucket], k)) { out[bucket][k] = parsed[bucket][k]; pending.delete(k); }
+    }
+  }
+  return out;
 }
 
 async function warmLocalizationMapAsync(allFiles, persistentCachePath, currentFingerprint) {
@@ -15280,7 +18317,6 @@ const WORLD_RUN_TEXT = {
   noMod: "Select a mod first.",
   noConfirm: "🌍 Generate a world writes only from its confirm: this request did not say confirm: true. Nothing was written.",
   gameRoot: "🌍 Generate a world never writes into the base game. Pick your mod first. Nothing was written.",
-  workshop: (p) => `This mod is a Steam Workshop download (${p}). Steam puts its files back whenever its author updates it, so a world built into it would be lost — and it is the author's to rebuild, not yours. Make a mod of your own (🏠 Home → ＋ New mod), then generate the world there. Nothing was written.`,
   // ⛔ #a-world-owner-is-a-country — the example tags are the catalog's own (mapData.exampleCountryTags): "(GER, ENG, …)" was typed in,
   // and named two countries Hearts of Minecraft does not have (review cr1, WC-2)
   // (…and "let each state go to the country that held its ground" only where that can give one an owner: plan.inherit, below)
@@ -15457,14 +18493,12 @@ function installWorldRun(app, { countryTagsOf = null } = {}) {
     // the shared guard's own words, and a code naming WHICH of its rules refused (asked in its order): it throws for a folder that
     // is gone and for a copy the game does not load as well as for the game itself
     try { checkActiveRootNotGameRoot(modRoot); } catch (e) {
-      const code = !fs.existsSync(modRoot) ? "missing-folder" : copyTheGameDoesNotLoadAt(modRoot, true) ? "not-loaded"
-        : isUnderAnyRoot(modRoot, workshopContentRoots()) ? "workshop" : "game-root";
-      // (the shared guard refuses a Workshop download too now, #nova-wrote-into-a-workshop-download: the run keeps its own words for it)
-      return refuse(code, code === "workshop" ? WORLD_RUN_TEXT.workshop(modRoot) : e.message);
+      const code = !fs.existsSync(modRoot) ? "missing-folder" : copyTheGameDoesNotLoadAt(modRoot, true) ? "not-loaded" : "game-root";
+      return refuse(code, e.message);
     }
     const gameRoot = resolveHoi4GameRoot();
     if (gameRoot && sameFolderSpelling(modRoot, gameRoot)) return refuse("game-root", WORLD_RUN_TEXT.gameRoot);
-    if (isUnderAnyRoot(modRoot, workshopContentRoots())) return refuse("workshop", WORLD_RUN_TEXT.workshop(modRoot));
+    // (a Steam Workshop download the modder picked is theirs to build on: #a-workshop-download-is-the-users-to-edit)
     // ⛔ #a-world-is-not-built-on-a-base-mod-that-is-not-there (#addon-copies-vanillas-gui, adopted) — "declares no base mod" and
     // "declares one that is not installed" are not the same answer: for the second, step 1 would copy the BASE GAME's province map
     // into an add-on built on another mod's world, and the confirm would say "from the base game". Stricter than baseGuiSourceRoots
@@ -15641,6 +18675,7 @@ function resetGameFolderCaches() {
   cachedDepLocFiles = null; cachedDepLocFingerprintParts = null; cachedDepLocKey = null;
   locMapTtlCaches.clear(); _modIndexCache.clear(); modOwnLocKeyCache.clear(); _baseModTechCache.clear();
   globalIconFileCacheMap.clear(); countryLocCache.clear();
+  dropFocusTreeCaches();   // the focus page's four: the tree lists' parse, the allow_branch index, the layers' ids, the names' languages
   _hoi4UserDirMemo = undefined;   // launcherUserDir reads the game's launcher-settings.json (gameDataPath): the guard asks again
   mapData.clearCachesForAGameChange();
   require("./mod-index.js").clearCachesForAGameChange();
@@ -15675,12 +18710,15 @@ function gameFolderReport() {
       ? `There is no ${HOI4_GAME_EXE} in the folder you chose, ${GAME_FOLDER_CHOICE}, any more.`
       : `The folder you chose, ${GAME_FOLDER_CHOICE}, is not there any more.`;
   }
+  // ⛔ #a-network-game-folder-freezes-nova — a saved choice set aside at startup: said, and named as the choice so Home offers Clear
+  const setAside = !GAME_FOLDER_CHOICE && GAME_FOLDER_CHOICE_SET_ASIDE;
+  if (setAside) choiceProblem = setAside.why;
   const det = _systemGameFolderDetection || GAME_FOLDER_DETECTION || { candidates: [] };
   const looked = found ? [] : (det.candidates || []).filter((c) => !c.valid).slice(0, 12).map((c) => ({ path: c.path, where: c.where, reason: c.reason }));
   let workshop = "";
   if (found) { try { workshop = getSteamHoi4WorkshopContentRootForVerify() || ""; } catch (_) { workshop = ""; } }
   return { ok: true, found, path: found ? inUse : "", source: from.source, where: from.where, how: from.how, version,
-    choice: GAME_FOLDER_CHOICE, choiceProblem, workshop, looked };
+    choice: setAside ? setAside.path : GAME_FOLDER_CHOICE, choiceProblem, workshop, looked };
 }
 /** A pasted folder address as Nova reads it: outer quotes and spaces off ("Copy as path" adds quotes), and hoi4.exe's own
  *  address taken as the folder it is in. */
@@ -15725,6 +18763,7 @@ function setGameFolderChoice(raw, opts) {
   const saveError = saveGameFolderChoice(chosen);
   const before = resolveHoi4GameRoot();
   GAME_FOLDER_CHOICE = chosen;
+  GAME_FOLDER_CHOICE_SET_ASIDE = null;   // #a-network-game-folder-freezes-nova — the saved choice set aside at startup is replaced
   // applyGameFolderDetection asks resolveHoi4GameRoot what is in use now, and a change drops every cache that read the old game
   // and moves GAME_ROOT and WORKSHOP_ROOT (noteGameRootServed) — the one place a change is acted on, whatever made it
   applyGameFolderDetection(detectGameFolderOnThisMachine({ choice: chosen }));
@@ -15893,6 +18932,67 @@ function createApp() {
     };
     const was = safeWrite.useSaveRun(run);
     try { next(); } finally { safeWrite.useSaveRun(was); }
+  });
+
+  // ⛔ #a-copy-needs-the-mod-it-is-copied-over (LB-1, OC-1) — EVERY MAP WRITE OF A MOD WHOSE BASE MOD NOVA CANNOT SEE RUNS UNDER THE
+  // COPY GUARD (copyInGuardFor, safe-write.js beginCopyInGuard): a write that would copy the base game's file into the mod is refused, and
+  // what the request had written before it is put back, so the answer is the refusal and the mod is as it was. Inside the Save run above,
+  // so its answer reaches the run as the page gets it. Synchronous, like the run: every map route's handler is. Not for the writes that put
+  // the mod's own files back (Restore baseline, Restore country), nor for the world run, which refuses such a mod before it starts.
+  const COPY_GUARD_SKIPS = new Set(["/api/map/restore-baseline", "/api/map/restore-country", "/api/map/save-baseline", "/api/map/prepare-world",
+    "/api/map/world-run", "/api/map/world-run/seen", "/api/map/seas-cut-off"]);
+  // One answer per Save: asking which base mods resolve reads every installed mod's descriptor, a few milliseconds a request on an add-on
+  // (6-10 ms measured with 23 installed), and a Save sends one request per change. Kept by the Save's own id and the mod it writes to.
+  // ⛔ #a-stopped-save-is-still-the-same-save — …and dropped when that Save stops: refused, or answered anything else that is not ok. The
+  // page sends the rest under the SAME id (public/map.js keeps a stopped Save's id until its queue is empty) once the modder has done
+  // what the answer asks — for a refusal, corrected the name or installed the mod. Kept past the refusal, the memo answered that Save
+  // with the guard of before, the same refusal and the same "did you mean", until the page was reloaded; kept past any other stop, it
+  // did the same to a Save whose base mod's name was corrected before it was sent again.
+  const copyGuardBySave = new Map();   // X-Nova-Map-Save id -> { key, opts }, the newest last
+  app.use((req, res, next) => {
+    const p = String(req.path || "").toLowerCase().replace(/\/+$/, "");
+    if (req.method !== "POST" || !p.startsWith("/api/map/") || COPY_GUARD_SKIPS.has(p)) return next();
+    let modRoot = "";
+    try { modRoot = (req.body && req.body.modPath ? String(req.body.modPath) : "").trim() || getActiveRoot(); } catch (_) { modRoot = ""; }
+    if (!modRoot || modRoot === DEV_ROOT) return next();
+    const saveId = String(req.get("x-nova-map-save") || ""), key = path.resolve(modRoot).toLowerCase();
+    const memo = /^[A-Za-z0-9_-]{8,80}$/.test(saveId) ? copyGuardBySave.get(saveId) : null;
+    let opts = null;
+    if (memo && memo.key === key) opts = memo.opts;
+    else {
+      try { opts = copyInGuardFor(modRoot); } catch (_) { opts = null; }
+      if (/^[A-Za-z0-9_-]{8,80}$/.test(saveId)) {
+        copyGuardBySave.delete(saveId);
+        copyGuardBySave.set(saveId, { key, opts });
+        while (copyGuardBySave.size > 32) copyGuardBySave.delete(copyGuardBySave.keys().next().value);
+      }
+    }
+    if (!opts) return next();
+    const g = safeWrite.beginCopyInGuard(opts);
+    const settle = () => {
+      const refused = safeWrite.copyInGuardRefused(g);
+      if (!refused) return null;
+      copyGuardBySave.delete(saveId);   // the Save's next request asks again (#a-stopped-save-is-still-the-same-save, above)
+      const back = safeWrite.rollBackCopyInGuard(g);
+      try { mapData.clearMapLayerCache(); } catch (_) { /* the layer caches see the writes' stamps anyway */ }
+      return { refused, back };
+    };
+    const json = res.json.bind(res);
+    res.json = (body) => {
+      const s = settle();
+      if (!s) {
+        if (!body || !body.ok) copyGuardBySave.delete(saveId);   // any other answer that stops the Save (#a-stopped-save-is-still-the-same-save)
+        return json(body);
+      }
+      let error = String(s.refused.message || s.refused);
+      if (s.back.failed.length) {
+        error = error.replace(/\s*Nothing was written\.$/, "") + ` Nova could not put back ${joinAnd(s.back.failed.map((f) => path.relative(modRoot, f.file).split(path.sep).join("/")))} `
+          + `as ${s.back.failed.length > 1 ? "they were" : "it was"} before this change (${s.back.failed[0].why}); Nova's backups hold the earlier copy.`;
+      }
+      res.status(400);
+      return json({ ok: false, refused: "missing-base-mod", error, ...(s.back.restored.length || s.back.removed.length ? { putBack: s.back.restored.length + s.back.removed.length } : {}) });
+    };
+    try { next(); } finally { try { settle(); } catch (_) { /* an answer already given said what it could */ } safeWrite.endCopyInGuard(g); }
   });
 
   // Per-request timing. Also keeps an in-memory ring buffer of the SLOWEST recent requests so
@@ -16742,7 +19842,13 @@ ${vocabBlock}${techCatRule}`;
         // in a 91px slot with no pressed state. The upload is composed into both frames below.
         tab: [91, 61],
       };
-      const [tw, th] = ICON_TARGET_DIMS[type] || [64, 64];
+      // ⛔ #a-small-portrait-written-large — a character's SMALL portrait (its Civilian Small or Army Small slot, which HOI4 draws as
+      // the advisor icon) was written at the large size, 156x210. The advisor entry draws it at native size with no scale in a
+      // 74px-tall row, so it came out about 2.4x too wide and 3x too tall. The base game's small portraits are 65x67 (3,498 of the
+      // 3,510 a character names that resolve to a texture; Millennium Dawn's 38x51, 2,643 of 2,677, fit the same row). The
+      // Characters page says which slot with `slot`; the type, and so the file and sprite names, stay "character".
+      const smallPortrait = type === "character" && String((req.body && req.body.slot) || "") === "small";
+      const [tw, th] = smallPortrait ? [65, 67] : (ICON_TARGET_DIMS[type] || [64, 64]);
       try {
         (new Set(["event"]).has(type) ? image.cover({ w: tw, h: th }) : image.contain({ w: tw, h: th }));
       } catch (_) {
@@ -16863,10 +19969,10 @@ ${vocabBlock}${techCatRule}`;
     }
   });
 
-  function modifyEventInFile(fileContent, eventFullId, newEventBlock) {
-    let result = fileContent;
-    let found = false;
-    
+  // Every top-level event block of a file whose own id is `eventFullId`, in file order: { start, end, blockText }. The scan
+  // modifyEventInFile writes by, and the count that refuses a file defining the id twice (#one-id-twice-in-one-file).
+  function eventBlocksWithId(fileContent, eventFullId) {
+    const result = fileContent;
     // Find all potential top-level events by regex
     // #event-types-incomplete — this listed only country/news/state, while parseEventsFromFile (the READER)
     // lists all five. So Nova offered unit_leader_event and operative_leader_event in its own type dropdown,
@@ -16891,15 +19997,25 @@ ${vocabBlock}${techCatRule}`;
       if (closeBrace === -1) continue;
       
       const blockText = result.substring(startIndex, closeBrace + 1);
-      const idMatch = blockText.match(/\bid\s*=\s*([A-Za-z0-9_\.]+)/);
-      if (idMatch && idMatch[1] === eventFullId) {
+      // ⛔ #an-event-is-named-by-its-own-id — the block's OWN id, at the top level of the block, comments and strings aside. The
+      // first `id =` in the raw text is the id of whatever the block FIRES first when that comes above its own id line, so
+      // deleting Old World Blues' nf_brotherhood_expeditions.702 also deleted .701 (which fires .702 before its own id), and
+      // a Save of .702 wrote .702's block over .701's. The same reader as the list, the home-file finder and Mod Health.
+      if (ownEventIdOfBlock(blockText) === eventFullId) {
         blocks.push({ start: startIndex, end: closeBrace, blockText });
       }
       
       // Jump past this block to avoid nested matches
       eventRe.lastIndex = closeBrace;
     }
-    
+    return blocks;
+  }
+
+  function modifyEventInFile(fileContent, eventFullId, newEventBlock) {
+    let result = fileContent;
+    let found = false;
+    const blocks = eventBlocksWithId(result, eventFullId);
+
     // Process backwards to not mess up indices
     for (let i = blocks.length - 1; i >= 0; i--) {
       const b = blocks[i];
@@ -16937,8 +20053,14 @@ ${vocabBlock}${techCatRule}`;
   // "bba_news.2 isn't defined in BBA_Ethiopia.txt" for an event the list is showing.
   // Measured across the corpora: 40 of 6,941 vanilla ids and 12 of 9,340 MD ids resolved to the wrong file.
   //
-  // The fix is to require a DEPTH-0 event block whose own `id` is this one — the same walk modifyEventInFile
-  // uses. A fire effect is nested inside another event's block, so it can never satisfy that.
+  // The fix is to require a DEPTH-0 event block whose own `id` is this one. A fire effect is nested inside another
+  // event's block, so it can never satisfy that.
+  //
+  // ⛔ #an-event-is-named-by-its-own-id — …and the block's own id is read the way modifyEventInFile and the list read it,
+  // by ownEventIdOfBlock. This walked the body line by line and cut each line at its first `#`, quoted or not, so Old World
+  // Blues' `immediate = { log = "… # Manpower event" }` lost its closing brace, the id line after it read as nested, and 29
+  // of its events (lac_conquest_events, nf_reno, nf_whitelegs) had no home file: Delete answered "Couldn't find the file
+  // that defines nf_whitelegs.14" for a card the list showed, and a Save wrote a second copy into a new file.
   function eventDefinedAtTopLevel(text, fullId) {
     const src = String(text || "");
     const re = /(?:^|\n)\s*(country_event|news_event|state_event|unit_leader_event|operative_leader_event|event)\s*=\s*\{/g;
@@ -16947,17 +20069,7 @@ ${vocabBlock}${techCatRule}`;
       const open = src.indexOf("{", m.index);
       const close = open === -1 ? -1 : findMatchingBraceInText(src, open);
       if (open === -1 || close === -1) continue;
-      const body = src.slice(open + 1, close);
-      // The block's OWN id: depth-1 within this block, so a nested fire effect's id does not count.
-      let depth = 0;
-      for (const rawLine of body.split(/\r?\n/)) {
-        const line = rawLine.replace(/#.*$/, "");
-        if (depth === 0) {
-          const idm = /^\s*id\s*=\s*([^\s{}#]+)/.exec(line);
-          if (idm && idm[1] === fullId) return true;
-        }
-        for (const ch of line) { if (ch === "{") depth++; else if (ch === "}") depth = Math.max(0, depth - 1); }
-      }
+      if (ownEventIdOfBlock(src.slice(open, close + 1)) === fullId) return true;
       re.lastIndex = close; // do not rescan this block's interior
     }
     return false;
@@ -17135,6 +20247,9 @@ ${vocabBlock}${techCatRule}`;
       }
 
       let eventFilename = findEventHomeFile(activeRoot, eventFullId);
+      // Whether the mod had this id before the save: one it did not have is checked against the layers below once the save has
+      // landed (eventIdTakenBelowNote). #duplicate-reuses-an-inherited-event-id
+      const idWasTheMods = !!eventFilename;
       if (!eventFilename && isRename) eventFilename = findEventHomeFile(activeRoot, prevEventId);
       if (!eventFilename) {
         eventFilename = `${namespace}.txt`;
@@ -17147,10 +20262,23 @@ ${vocabBlock}${techCatRule}`;
       const eventPath = path.join(eventsDir, eventFilename);
 
       let fileContent = "";
+      // The file as it is on disk, for the write below to compare with (#a-no-edit-save-writes-nothing). null: no file yet.
+      let eventTextOnDisk = null;
       if (fs.existsSync(eventPath)) {
         fileContent = fs.readFileSync(eventPath, "utf8");
+        eventTextOnDisk = fileContent;
       } else {
         fileContent = `add_namespace = ${namespace}\n\n`;
+      }
+      // ⛔ #one-id-twice-in-one-file — the writer below replaces every block of this file that holds the id, and a rename's
+      // cleanup removes every block holding the old one; so a file defining either id twice is refused before anything is written.
+      if (eventTextOnDisk !== null) {
+        const rel = path.relative(activeRoot, eventPath).replace(/\\/g, "/");
+        for (const which of isRename ? [eventFullId, prevEventId] : [eventFullId]) {
+          const twice = idDefinedMoreThanOnceError(`The event ${which}`, rel, eventTextOnDisk,
+            eventBlocksWithId(eventTextOnDisk, which).map((b) => b.start), "saved");
+          if (twice) throw twice;
+        }
       }
       // #event-namespace-undeclared — AND DECLARE THE NAMESPACE IF THIS FILE DOES NOT ALREADY.
       //
@@ -17230,7 +20358,14 @@ ${vocabBlock}${techCatRule}`;
       } catch (_) { /* a fresh event has nothing on disk; every duplicate is then the UI's */ }
       const _seenOptName = new Map();
       const _letters = "abcdefghijklmnopqrstuvwxyz";
-      const _usedOptNames = new Set();
+      // ⛔ #a-fourth-option-took-the-description — `<id>.t` and `<id>.d` are the event's own TITLE and DESCRIPTION keys
+      // (keepKey below synthesises them), and the letters a, b, c, d run straight into `.d`: a fourth option with a blank
+      // name box was named `<id>.d`, and its button text was written over the description under that one key — the save
+      // said it saved, and in game the event's text read as the fourth button's. A Duplicate of a vanilla event whose
+      // fourth option IS named `.d` (AAT_norway.1, beside `desc = AAT_norway.1.desc`) carried that name onto a copy whose
+      // desc is `.d`. Reserved here, so a generated or carried-over name skips to the next letter; an option name the
+      // file already holds still keeps its name (authoredRepeat), so a shipping `.d` option beside a `.desc` stays.
+      const _usedOptNames = new Set([`${eventFullId}.t`, `${eventFullId}.d`]);
       let _optLetter = 0;
       const srcOptions = Array.isArray(options) ? options.slice() : [];
       if (hidden !== "yes" && srcOptions.length === 0) srcOptions.push({ name: "", title: "OK", script: "" });
@@ -17747,12 +20882,50 @@ ${optionBlocks}}`;
       if (!bracesAreBalanced(fileContent)) {
         throw new Error("Refusing to save: the event script is not brace-balanced — check the option effects, trigger, immediate or after fields for a missing { or }.");
       }
-      safeModWrite(eventPath, fileContent, "event-save"); // backup-then-atomic (recoverable)
-      
+      // ⛔ #a-no-edit-save-writes-nothing — only text that differs from the file is written. A Save that changed nothing
+      // rewrote the file anyway and kept a backup of it: Nova keeps only its newest backups, so each such Save pushed an
+      // older backup of real work out. The first Save of an event the author wrote still normalises its layout (that is
+      // by design); every Save after it comes back with the same bytes, and those no longer touch the file or the backups.
+      // Compared in the file's own line endings, the form safeModWrite writes it in. Save Details and the character
+      // writer already do this.
+      if (eventTextOnDisk === null || matchExistingLineEndings(eventPath, fileContent) !== eventTextOnDisk) {
+        safeModWrite(eventPath, fileContent, "event-save"); // backup-then-atomic (recoverable)
+      }
+
+      // ⛔ #a-rename-moves-its-localisation — A RENAMED EVENT TAKES ITS TEXT WITH IT, IN EVERY LANGUAGE, BEFORE THE ENGLISH WRITE.
+      //
+      // The rename cleanup below took every `<old>.<suffix>` key out of every .yml of the mod, and the writes here gave the new
+      // keys English text only, in custom_events_l_english.yml: renaming Millennium Dawn's nepal.1 (on a copy) took nepal.1.t
+      // and .d out of all ten of its languages, and the other nine then showed the raw key in game. Each key the renamed block
+      // names as `<new>.<suffix>` now MOVES from `<old>.<suffix>` where it stands, in every language, with its indent, version
+      // digit, text and note (moveModLocKeys, as the company rename does), so the English write below finds it unchanged and
+      // writes nothing. A key something else still names is COPIED instead, as the cleanup below keeps it: another event, a
+      // decision, a history file, or the renamed block itself (a `log` line), read with the old block taken out; and every
+      // key when the old block is not in this file, since the cleanup below then leaves the old event standing.
+      if (isRename) {
+        try {
+          const oldGone = modifyEventInFile(fileContent, prevEventId, "");
+          const oldStays = !(oldGone && oldGone.found);
+          let stillNamed = new Set();
+          if (!oldStays) {
+            stillNamed = eventLocKeysStillReferenced(activeRoot, prevEventId, eventPath);
+            for (const m of String(oldGone.result).matchAll(new RegExp(`\\b${escapeRegExpForIdeaScan(prevEventId)}\\.[A-Za-z0-9_]+`, "g"))) stillNamed.add(m[0]);
+          }
+          const suffixes = new Set();
+          for (const m of String(eventBlock || "").matchAll(new RegExp(`(?<![A-Za-z0-9_.])${escapeRegExpForIdeaScan(eventFullId)}\\.([A-Za-z0-9_]+)`, "g"))) suffixes.add(m[1]);
+          // Every key in one pass, so each .yml is written once, with one backup (#a-rename-takes-one-backup-per-file).
+          moveModLocKeys(activeRoot, [...suffixes].map((suffix) => {
+            const from = `${prevEventId}.${suffix}`;
+            return { from, to: `${eventFullId}.${suffix}`, copy: oldStays || stillNamed.has(from) };
+          }));
+        } catch (_) { /* never fail a save for loc tidying: the English write below still runs */ }
+      }
+
       // Handle Localization!
+      // ⛔ #english-text-sitting-in-localisation-is-read — the folder is made below, only when the fallback file is written into it.
+      // Made here, before any lookup, it hid every English file sitting directly in localisation/ from the lookups that followed,
+      // and a Save that wrote nothing left it behind, empty, hiding them from every maker after.
       const locDir = path.join(activeRoot, "localisation", "english");
-      if (!fs.existsSync(locDir)) fs.mkdirSync(locDir, { recursive: true });
-      
       const locPath = path.join(locDir, `custom_events_l_english.yml`);
       // Repair the header on read: if the file exists without a valid `l_english:` line (or lost its BOM),
       // HOI4 ignores the WHOLE file and every event title/desc shows as a missing key. Every other maker
@@ -17770,36 +20943,42 @@ ${optionBlocks}}`;
       // consistent pattern". It also meant a no-touch save was never a no-op on the localisation side, and it
       // is the mechanism that let a degraded value sit alongside the author's real one instead of replacing it.
       let inheritedEvNames = {};
-      try { const fl = getLocalizationMap(activeRoot); inheritedEvNames = (fl && fl.names) || {}; } catch (_) {}
+      let inheritedEvDescs = {};
+      let evLocMap = null;
+      try {
+        const fl = getLocalizationMap(activeRoot);
+        inheritedEvNames = (fl && fl.names) || {};
+        inheritedEvDescs = (fl && fl.descriptions) || {};
+        evLocMap = fl || null;
+      } catch (_) {}
+      // The list resolved `$key$` references for the boxes (resolveEvtLoc), so an unedited box comes back resolved.
+      const evShown = (v) => resolveLocReferences(v, evLocMap || inheritedEvNames);
       let touchedEventFallback = false;
       function upsertLoc(key, val) {
         const escapedVal = escapeLocalizationValue(val);
-        // GREEDY match to the line's LAST quote + end-anchor. The old lazy `".*?"` with no anchor stopped at
-        // the first `"` INSIDE an escaped value (regexes don't know about \" escapes), so replace() swapped
-        // only the line's prefix and left the old tail appended — a title containing a quote DUPLICATED its
-        // tail on every save (live-e2e finding: `E2E "Crisis"` grew a `"Crisis" 50%…` copy per save, forever).
-        const regex = locLineRegExp(key);
         const line = ` ${key}:0 "${escapedVal}"`;
         // Already defined somewhere in THIS mod → rewrite it there, and skip entirely when unchanged.
         const existing = findModLocalizationEntry(activeRoot, key);
+        // ⛔ #a-plain-save-writes-no-localisation — unchanged is unchanged wherever the key lives: another of the mod's
+        // files, this fallback file (which used to be rewritten on every save), or only a layer below. The test is
+        // locTextUnchanged's, which knows the forms an unedited box comes back in: unescaped, trimmed, `$refs$` resolved.
+        if (existing && locTextUnchanged(existing.value, val, { raw: true, resolve: evShown })) return;
         if (existing && path.resolve(existing.file) !== path.resolve(locPath)) {
-          if (existing.value === escapedVal) return;
           const txt = readLocalizationTextForWrite(existing.file);
-          const next = txt.replace(regex, (_m, _p, trail) => `${key}:0 "${escapedVal}"` + (trail || ""));
-          if (next !== txt) writeUtf8BomFile(existing.file, next);
+          // #loc-writer-keeps-the-line — the line keeps its indent, key spelling, version digit and comment.
+          const next = setLocLineValue(txt, key, escapedVal);
+          if (next !== null && next !== txt) writeUtf8BomFile(existing.file, next);
           return;
         }
         // Not in the mod at all, and the base game or a dependency already says exactly this → leave it be,
-        // rather than taking ownership of an inherited key by restating it.
+        // rather than taking ownership of an inherited key by restating it. A `_desc` key is filed under
+        // descriptions, so asking names alone never found one (the decisions writer's #decision-desc-blanks-inherited-tooltip).
         if (!existing) {
-          const inh = inheritedEvNames[key];
-          if (inh !== undefined && (inh === val || inh === escapedVal)) return;
+          const inh = (String(key).endsWith("_desc") ? inheritedEvDescs : inheritedEvNames)[key];
+          if (inh !== undefined && locTextUnchanged(inh, val, { resolve: evShown })) return;
         }
-        if (regex.test(locContent)) {
-          locContent = locContent.replace(regex, (_m, _p, trail) => line + (trail || ""));
-        } else {
-          locContent += `${line}\n`;
-        }
+        const inPlace = setLocLineValue(locContent, key, escapedVal);
+        locContent = inPlace !== null ? inPlace : locContent + `${line}\n`;
         touchedEventFallback = true;
       }
       
@@ -17811,6 +20990,61 @@ ${optionBlocks}}`;
       // simply doesn't exist. Only write text the user actually has.
       if (!preserved.titleStatements.length && String(title || "").trim()) upsertLoc(titleLocKey, title);
       if (!preserved.descStatements.length && String(description || "").trim()) upsertLoc(descLocKey, description);
+      // ⛔ #a-conditional-title-box-stays-empty — …and when a box with text in it is NOT written for that reason, say so,
+      // naming the keys to edit instead. The page filled the box for this form too, so an edit typed there was dropped
+      // here while the reply said nothing and the page said it had generated the localisation (the base game's
+      // aat_news.100, Old World Blues' nf_ttm.31). The page now leaves the box empty for the block form, so this speaks
+      // when someone typed into it. A title written as quoted text in the event file is kept the same way, and for that
+      // one the page still fills the box from the `<id>.t` / `<id>.d` key when the mod has one: text that comes back as
+      // that key reads is what the page loaded, not an edit, and gets no note. `textNotSaved` tells the page not to claim
+      // the localisation was written.
+      const textNotSaved = [];
+      const formOf = (stmts) => {
+        const keys = [];
+        let blocks = 0;
+        for (const raw of stmts) {
+          let sts = [];
+          try { sts = splitTopLevelPdxStatements(String(raw || "")); } catch (_) { sts = []; }
+          for (const st of sts) {
+            const v = String(st.value == null ? "" : st.value).trim();
+            let k = "";
+            if (v.startsWith("{")) {
+              blocks++;
+              let inner = [];
+              try { inner = splitTopLevelPdxStatements(v.slice(1, -1)); } catch (_) { inner = []; }
+              const t = inner.find((s) => String(s.key || "").toLowerCase() === "text");
+              k = t ? String(t.value || "").trim().replace(/^"|"$/g, "") : "";
+            } else k = v.replace(/^"|"$/g, "");
+            // A key, not quoted text (isUnsafeToUnquote's own reading of a bareword).
+            if (k && /^[\p{L}\p{N}_.-]+$/u.test(k) && !keys.includes(k)) keys.push(k);
+          }
+        }
+        return { keys, blocks };
+      };
+      const loadedBoxText = (key) => {
+        const own = findModLocalizationEntry(activeRoot, key);
+        if (own) return unescapeLocalizationValue(own.value);
+        return inheritedEvNames[key] !== undefined ? inheritedEvNames[key] : null;
+      };
+      for (const [box, text, stmts, suffix] of [["Title", title, preserved.titleStatements, "t"], ["Description", description, preserved.descStatements, "d"]]) {
+        if (!stmts.length || !String(text || "").trim()) continue;
+        const loadedAs = [...new Set([eventFullId, isRename ? prevEventId : ""].filter(Boolean))]
+          .map((id) => loadedBoxText(`${id}.${suffix}`)).filter((v) => v !== null);
+        if (loadedAs.some((v) => locTextUnchanged(v, text, { resolve: evShown }))) continue;
+        const { keys, blocks } = formOf(stmts);
+        const kw = box === "Title" ? "title" : "desc";
+        textNotSaved.push(box.toLowerCase());
+        noteWriteWarning(
+          `The ${box} box was not saved: ${eventFullId} writes its ${kw} in the event file as `
+          + (blocks
+            ? `${blocks === 1 ? "a block" : `${blocks} blocks`} (\`${kw} = { text = … trigger = … }\`), `
+            : `text of its own (\`${kw} = "…"\`), `)
+          + `which Nova keeps exactly as it is. `
+          + (keys.length
+            ? `To change what players read, edit the localisation of ${keys.length === 1 ? "its key" : "its keys"}: ${keys.join(", ")}.`
+            : `To change it, edit it in ${path.basename(eventPath)}.`),
+        );
+      }
       optList.forEach(opt => {
         // A quoted literal is the button text itself, not a key — nothing to localise.
         // #quoted-option-name-replaced-with-unlocalised-key
@@ -17821,7 +21055,10 @@ ${optionBlocks}}`;
       
       // Only rewrite the fallback file when something was actually routed into it — a save that changed no
       // text must not create or churn it (#loc-update-in-place).
-      if (touchedEventFallback) writeUtf8BomFile(locPath, locContent); // BOM + header; bumps the loc epoch too
+      if (touchedEventFallback) {
+        fs.mkdirSync(locDir, { recursive: true }); // #english-text-sitting-in-localisation-is-read
+        writeUtf8BomFile(locPath, locContent); // BOM + header; bumps the loc epoch too
+      }
 
       // #event-option-loc-orphan — REMOVING AN OPTION LEFT ITS TEXT BEHIND FOR THE NEXT ONE TO INHERIT.
       //
@@ -17925,8 +21162,13 @@ ${optionBlocks}}`;
           }
         }
       } catch (_) { /* a note must never fail a save */ }
-      const eventRefWarning = [drainRefWriteWarning(), scopeWarning, optionTextNote].filter(Boolean).join("\n\n");
-      res.json({ ok: true, success: true, eventPath, locPath, renamedFrom, refWarning: eventRefWarning });
+      // #duplicate-reuses-an-inherited-event-id — AN ID THE MOD DID NOT HAVE, WHICH A LAYER BELOW ALREADY DEFINES. A new event (or
+      // a rename) onto an id a dependency or the base game defines is a second definition of it, and the game keeps only one. The
+      // save has landed, so this WARNS, naming the file and the next free number; it never blocks.
+      let inheritedIdNote = "";
+      try { if (!idWasTheMods) inheritedIdNote = eventIdTakenBelowNote(activeRoot, String(namespace).trim(), eventFullId); } catch (_) { /* a note must never fail a save */ }
+      const eventRefWarning = [drainRefWriteWarning(), scopeWarning, optionTextNote, inheritedIdNote].filter(Boolean).join("\n\n");
+      res.json({ ok: true, success: true, eventPath, locPath, renamedFrom, refWarning: eventRefWarning, textNotSaved });
     } catch (err) {
       console.error("[Save Event Error]", err);
       res.status(400).json({ error: err.message });
@@ -17972,8 +21214,13 @@ ${optionBlocks}}`;
       }
       
       let fileContent = fs.readFileSync(eventPath, "utf8");
+      // ⛔ #one-id-twice-in-one-file — the delete removes every block of the file that holds the id, the one the modder did
+      // not open as well, so a file defining it twice is refused and left as it is.
+      const twice = idDefinedMoreThanOnceError(`The event ${eventId}`, path.relative(activeRoot, eventPath).replace(/\\/g, "/"),
+        fileContent, eventBlocksWithId(fileContent, eventId).map((b) => b.start), "deleted");
+      if (twice) throw twice;
       const modResult = modifyEventInFile(fileContent, eventId, "");
-      
+
       if (!modResult.found) {
         throw new Error(`${eventId} isn't defined in ${path.basename(eventPath)} — nothing was changed. If you just renamed it, reopen the mod so the list refreshes.`);
       }
@@ -17986,9 +21233,28 @@ ${optionBlocks}}`;
       // If that was the file's LAST event (only `add_namespace` / comments / blank lines remain), remove the
       // now-orphaned stub file entirely instead of leaving a bare `add_namespace = …` behind. The backup above
       // still holds the original, so it's recoverable.
+      // ⛔ #an-emptied-file-that-hides-another-is-kept — …unless the file still does something. A file at the same relative
+      // path as a lower layer's replaces it wholesale, so removing the mod's emptied copy brought the lower file's events back
+      // (an add-on over Millennium Dawn holding MD's events/Nepal.txt, on a copy: deleting nepal.2, .3 and then .1 left all
+      // three loading from MD). And an events file can hold the only `add_namespace` other files' events need, while an event
+      // whose namespace nothing declares does not load (Novum Vexillum's Britain_News.txt declares `news` for 65 events in six
+      // other files). Such a file is kept, holding what is left in it, and the answer says so.
       const hasEventsLeft = /(?:country_event|news_event|state_event|unit_leader_event|operative_leader_event)\s*=\s*\{/.test(fileContent);
       let removedEmptyFile = false;
-      if (!hasEventsLeft) { try { fs.unlinkSync(eventPath); removedEmptyFile = true; } catch (_) {} }
+      let keptEmptyFileNote = "";
+      if (!hasEventsLeft) {
+        const fileName = path.basename(eventPath);
+        const lower = lowerLayerFileReplacedBy(activeRoot, "events", fileName);
+        // (a byte-order mark in front of a first-line add_namespace hid it from the `^`: 24 of the base game's 129 events files start that way)
+        const declaresNamespace = /(?:^|\n)[ \t]*add_namespace[ \t]*=/.test(maskPdxNonCode(fileContent.replace(/^﻿/, "")));
+        if (lower) {
+          keptEmptyFileNote = `${fileName} has no events left, and was kept: it replaces events/${path.basename(lower.file)} in ${lower.layer}, ` +
+            `and removing it would bring that file's events back in game.`;
+        } else if (declaresNamespace) {
+          keptEmptyFileNote = `${fileName} has no events left, and was kept for its add_namespace line: events in other files may use ` +
+            `that namespace, and an event whose namespace nothing declares does not load.`;
+        } else { try { fs.unlinkSync(eventPath); removedEmptyFile = true; } catch (_) {} }
+      }
 
       // Also strip the event's localization (title .t, desc .d, options .a/.b/…). The def removal alone
       // orphaned these keys; ideas + focuses already clean theirs up — this brings events to parity.
@@ -18005,7 +21271,13 @@ ${optionBlocks}}`;
 
       // #delete-leaves-grant — the definition is gone; take it out of the game-start wiring too, or the mod
       // ships a country history that still names it. Best-effort: a failure here must not undo the delete.
-      try { unwireStartupItemEverywhere(activeRoot, eventId, "event"); } catch (_) {}
+      // ⛔ #a-delete-unwired-a-copy-that-stays — …unless another file still defines the event, which the answer below says still
+      // loads in game: its country_event line came out of every history all the same, and the dangling-reference note named the
+      // surviving copy's file as a reference to an event that no longer exists.
+      const survivors = allHomes.filter((f) => f !== homeFile);
+      if (!survivors.length) {
+        try { unwireStartupItemEverywhere(activeRoot, eventId, "event"); } catch (_) {}
+      }
       // Say WHY a key survived, or "it deleted the event but some text is still there" reads as a bug.
       const keptNote = keptSharedLocKeys.length
         ? `${keptSharedLocKeys.length} localisation key${keptSharedLocKeys.length === 1 ? " was" : "s were"} kept ` +
@@ -18015,20 +21287,38 @@ ${optionBlocks}}`;
       // SAY WHAT ACTUALLY HAPPENED when the id is defined more than once. Deleting one copy and reporting a
       // bare "Deleted <id>." is untrue: the event still loads in game from the other file. Deleting every
       // copy would be the wrong fix — the author may want the other one — so the honest move is to name the
-      // file acted on and the ones still defining it. #event-wrong-file-targeted
-      const survivors = allHomes.filter((f) => f !== homeFile);
+      // file acted on and the ones still defining it (`survivors`, above). #event-wrong-file-targeted
       const duplicateNote = survivors.length
         ? `${eventId} was defined in ${allHomes.length} files. Removed it from ${homeFile}; it is STILL defined in ${survivors.join(", ")}, so it will still load in game.`
         : "";
       res.json({ ok: true, success: true, eventPath, backupPath, removedLocalizationFiles, removedEmptyFile,
+        keptEmptyFile: !!keptEmptyFileNote, // #an-emptied-file-that-hides-another-is-kept
         deletedFromFile: homeFile || "", remainingDefinitionFiles: survivors,
         keptSharedLocKeys,
-        refWarning: [drainRefWriteWarning(), duplicateNote, keptNote].filter(Boolean).join("\n\n") });
+        refWarning: [drainRefWriteWarning(), duplicateNote, keptNote, keptEmptyFileNote].filter(Boolean).join("\n\n") });
     } catch (err) {
       console.error("[Delete Event Error]", err);
       res.status(400).json({ error: err.message });
     }
   });
+
+  // Where each decision `decisionId` of category `categoryId` starts in the file, across every top-level block of that category,
+  // read the way modifyDecisionInFile reads them (its two splitTopLevelPdxStatements passes). It edits the first one it finds,
+  // whichever card was open, so more than one is refused before anything is written (#one-id-twice-in-one-file).
+  function decisionBlockOffsets(fileContent, categoryId, decisionId) {
+    const text = String(fileContent == null ? "" : fileContent);
+    const out = [];
+    for (const st of splitTopLevelPdxStatements(text)) {
+      if (st.key !== categoryId || !String(st.value).trim().startsWith("{")) continue;
+      const innerStart = st.text.indexOf("{") + 1;
+      const innerEnd = st.text.lastIndexOf("}");
+      if (innerStart <= 0 || innerEnd < innerStart) continue;
+      for (const d of splitTopLevelPdxStatements(st.text.substring(innerStart, innerEnd))) {
+        if (d.key === decisionId && String(d.value).trim().startsWith("{")) out.push(st.start + innerStart + d.start);
+      }
+    }
+    return out;
+  }
 
   function modifyDecisionInFile(fileContent, categoryId, decisionId, newDecisionBlock) {
     let result = fileContent;
@@ -18229,6 +21519,31 @@ ${optionBlocks}}`;
   // Uses resolveDependencyRootsForAssets, not the pointer-scanning resolveModDependencyRoots: as the note
   // on getActiveRoots explains, that one resolves a WORKSHOP dependency such as Millennium Dawn to the
   // wrong directory, so the old guard would not have fired for the very add-ons it existed to protect.
+  // ⛔ #an-emptied-file-that-hides-another-is-kept — THE LOWER LAYER'S FILE A MOD'S FILE REPLACES, if any: the same relative
+  // path, compared case-insensitively as Windows and the game resolve it, in a root getActiveRoots loads for that folder (so
+  // none when the mod's own replace_path unloads it). Returns { file, layer } or null. A mod's copy of such a file is how it
+  // takes that file's content out of the game, so a delete that empties it must not then remove it.
+  function lowerLayerFileReplacedBy(activeRoot, subpath, fileName) {
+    const want = String(fileName || "").toLowerCase();
+    if (!activeRoot || !want) return null;
+    const self = path.resolve(activeRoot).toLowerCase();
+    let roots = [];
+    try { roots = getActiveRoots(activeRoot, subpath) || []; } catch (_) { roots = []; }
+    let gameRoot = "";
+    try { gameRoot = path.resolve(resolveHoi4GameRoot() || "").toLowerCase(); } catch (_) { gameRoot = ""; }
+    for (const r of roots) {
+      if (!r || path.resolve(r).toLowerCase() === self) continue;
+      const dir = path.join(r, ...String(subpath).split("/"));
+      let names = [];
+      try { names = fs.readdirSync(dir); } catch (_) { continue; }
+      const hit = names.find((n) => n.toLowerCase() === want);
+      if (!hit) continue;
+      try { if (!fs.statSync(path.join(dir, hit)).isFile()) continue; } catch (_) { continue; }
+      return { file: path.join(dir, hit), layer: gameRoot && path.resolve(r).toLowerCase() === gameRoot ? "the base game" : "a mod this one depends on" };
+    }
+    return null;
+  }
+
   function nonShadowingFileName(activeRoot, relDirParts, fileName) {
     // #redirect-duplicates-a-mod-owned-file — this consulted the game root and dependencies only, never the
     // ACTIVE MOD, so editing something that lives in a file the mod ALREADY owns got redirected to a second
@@ -18421,7 +21736,8 @@ ${optionBlocks}}`;
               cancelEffect, targetRootTrigger, targetArray, aiHintPpCost, fixedRandomSeed,
               targetNonExisting, targetsDynamic,   // #decision-more-keys — real content leans on all of these
               fileName,          // which decisions file the user was looking at (a hint; see #decision-home-file)
-              previousId, previousCategoryId } = req.body; // where this decision USED to live, when renaming/moving
+              previousId, previousCategoryId, // where this decision USED to live, when renaming/moving
+              previousFileName } = req.body;  // …and the file of the card that was opened (#a-decision-in-two-files-is-saved-where-it-was-opened)
       const activeRoot = modPath || getActiveRoot();
       if (!activeRoot) {
         throw new Error("Must have a mod selected to save decisions.");
@@ -18483,8 +21799,19 @@ ${optionBlocks}}`;
       const decisionPath = path.join(decisionsDir, decisionFilename);
       
       let fileContent = "";
+      // The file as it is on disk, for the write below to compare with (#a-no-edit-save-writes-nothing). null: no file yet.
+      let decisionTextOnDisk = null;
       if (fs.existsSync(decisionPath)) {
         fileContent = fs.readFileSync(decisionPath, "utf8");
+        decisionTextOnDisk = fileContent;
+      }
+      // ⛔ #one-id-twice-in-one-file — the writer edits the first block of the category holding the id, whichever card was opened,
+      // so a file defining it twice there is refused before anything is written. The rename's old id is asked the same below.
+      if (decisionTextOnDisk !== null) {
+        const twice = idDefinedMoreThanOnceError(`The decision ${id} in ${categoryId}`,
+          path.relative(activeRoot, decisionPath).replace(/\\/g, "/"), decisionTextOnDisk,
+          decisionBlockOffsets(decisionTextOnDisk, categoryId, id), "saved");
+        if (twice) throw twice;
       }
 
       // ── #decision-rename-move — one decision must not become two ─────────────────────────────────────
@@ -18512,10 +21839,18 @@ ${optionBlocks}}`;
       let preserveText = fileContent, preserveCat = categoryId, preserveId = id;
       if (isRenameOrMove) {
         const fromId = oldId || id;
-        const oldHome = findDecisionHomeFile(activeRoot, oldCat, fromId, fileName);
+        // ⛔ #a-decision-in-two-files-is-saved-where-it-was-opened — the copy the modder opened is the one renamed or moved: its file is
+        // asked first, and used when it defines the old id (findDecisionHomeFile's hint). The new id's file was asked before, and with
+        // the old id defined once in each of two files the rename took the other file's copy and left the opened one.
+        const oldHome = findDecisionHomeFile(activeRoot, oldCat, fromId, previousFileName || fileName);
         if (oldHome) {
           const oldPath = path.join(decisionsDir, oldHome);
           const oldText = fs.readFileSync(oldPath, "utf8");
+          // ⛔ #one-id-twice-in-one-file — the strip below removes the first block holding the old id, which need not be the one
+          // the modder opened; nothing has been written yet.
+          const twiceOld = idDefinedMoreThanOnceError(`The decision ${fromId} in ${oldCat}`,
+            path.relative(activeRoot, oldPath).replace(/\\/g, "/"), oldText, decisionBlockOffsets(oldText, oldCat, fromId), "saved");
+          if (twiceOld) throw twiceOld;
           // Preserve from where it actually WAS, or a rename would drop every un-modeled field.
           preserveText = oldText; preserveCat = oldCat; preserveId = fromId;
           const stripped = modifyDecisionInFile(oldText, oldCat, fromId, "");
@@ -19000,7 +22335,12 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
       // all and the script landed before the encoding failure surfaced. #half-applied-write
       assertLocalizationFilesAreWritable(activeRoot, [id, `${id}_desc`],
         [path.join(activeRoot, "localisation", "english", "custom_decisions_l_english.yml")]);
-      safeModWrite(decisionPath, fileContent, "decision-save"); // backup-then-atomic (recoverable)
+      // ⛔ #a-no-edit-save-writes-nothing — only text that differs from the file is written, as the event writer does: a
+      // Save that changed nothing pushed an older backup of real work out of the pool. A rename within the file folds the
+      // old block's removal into this text, so it always differs.
+      if (decisionTextOnDisk === null || matchExistingLineEndings(decisionPath, fileContent) !== decisionTextOnDisk) {
+        safeModWrite(decisionPath, fileContent, "decision-save"); // backup-then-atomic (recoverable)
+      }
       // A decision may declare `name = SOME_KEY`, and the game reads its displayed name from that key rather
       // than from the id — so renaming one of those has to write SOME_KEY (42 MD / 64 vanilla decisions).
       const explicitNameKey = (() => {
@@ -19008,7 +22348,35 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
         if (!s || String(s.value).trim().startsWith("{")) return "";
         return String(s.value).trim().replace(/^"|"$/g, "");
       })();
-      const locPath = upsertDecisionLocalization(activeRoot, id, name, "", explicitNameKey, !existingDecisionFile);
+      // ⛔ #a-rename-moves-its-localisation — A RENAMED DECISION TAKES ITS NAME AND DESCRIPTION WITH IT, IN EVERY LANGUAGE.
+      // The cleanup below took `<old>` and `<old>_desc` out of every .yml of the mod and the write here gave the new id an
+      // English name and an empty `<new>_desc:0 ""`: renaming Millennium Dawn's BOT_hire_extra_security (on a copy) took both
+      // lines out of all ten MD_focus_BOT files, and its English description was gone too (this page has no box to type it
+      // back into). Both lines now move to the new id where they stand, before the write below, which then finds them
+      // unchanged and writes nothing. While a decision elsewhere in the mod still has the old id, they are copied instead,
+      // as the cleanup below then keeps them for it.
+      // Whether the move below puts the mod's own English title line under the new id's key: asked before it, as the move makes
+      // it so (#a-renamed-decision-keeps-the-title-it-showed).
+      let titleLineMoves = false;
+      if (isRenameOrMove && oldId && oldId !== id) {
+        try { titleLineMoves = !explicitNameKey && !!findModLocalizationEntry(activeRoot, oldId) && !findModLocalizationEntry(activeRoot, id); } catch (_) { titleLineMoves = false; }
+        let oldStays = true;
+        try { oldStays = decisionIdStillPresent(activeRoot, oldId); } catch (_) { oldStays = true; }
+        // Both keys in one pass: each .yml written once, with one backup (#a-rename-takes-one-backup-per-file).
+        try {
+          moveModLocKeys(activeRoot, [[oldId, id], [`${oldId}_desc`, `${id}_desc`]].map(([from, to]) => ({ from, to, copy: oldStays })));
+        } catch (_) { /* never fail a save for loc tidying */ }
+      }
+      // The page sends the title it loaded; a title box still saying exactly that is no edit of it.
+      // #a-decision-title-fixed-outside-nova-is-not-written-back
+      // ⛔ #a-renamed-decision-keeps-the-title-it-showed — …no edit of the key the page loaded it from. A rename with no `name = KEY` of
+      // its own writes the NEW id's key, and the loaded title speaks for that key only when the move above put the mod's own title
+      // line there. A title the mod inherits has no line to move, and where a lower layer gives the new id's key a text of its own,
+      // the gate found that text and wrote nothing: the renamed decision silently took it, where 1.0.7 wrote the title shown.
+      const loadedName = typeof req.body.loadedName === "string" ? req.body.loadedName.trim() : null;
+      const titleKeyRenamed = isRenameOrMove && !!oldId && oldId !== id && !explicitNameKey;
+      const titleAsLoaded = loadedName !== null && String(name || "").trim() === loadedName && (!titleKeyRenamed || titleLineMoves);
+      const locPath = upsertDecisionLocalization(activeRoot, id, name, "", explicitNameKey, !existingDecisionFile, { titleAsLoaded });
       // A rename leaves the old name/desc keys behind as dead entries. Strip them — but only once no
       // decision anywhere in this mod still uses that id, so a same-id decision in another category
       // doesn't lose its name.
@@ -19105,6 +22473,11 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
       const decisionPath = path.join(decisionsDir, homeFile);
 
       let fileContent = fs.readFileSync(decisionPath, "utf8");
+      // ⛔ #one-id-twice-in-one-file — the delete removes the first block holding the id, which need not be the one opened.
+      const twice = idDefinedMoreThanOnceError(`The decision ${decisionId} in ${categoryId}`,
+        path.relative(activeRoot, decisionPath).replace(/\\/g, "/"), fileContent,
+        decisionBlockOffsets(fileContent, categoryId, decisionId), "deleted");
+      if (twice) throw twice;
       const modResult = modifyDecisionInFile(fileContent, categoryId, decisionId, "");
 
       if (!modResult.foundCategory) {
@@ -19131,7 +22504,13 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
       }
       // #delete-leaves-grant — the definition is gone; take it out of the game-start wiring too, or the mod
       // ships a country history that still names it. Best-effort: a failure here must not undo the delete.
-      try { unwireStartupItemEverywhere(activeRoot, decisionId, "decision"); } catch (_) {}
+      // ⛔ #a-delete-unwired-a-copy-that-stays — …unless another copy still defines the id, the guard the localisation strip above
+      // and the rename's cleanup already have. Deleting one of two copies took `activate_decision = <id>` out of every history, so
+      // the copy that stays no longer started active, and the dangling-reference note named that copy's own file as a reference to
+      // a decision that no longer exists.
+      if (!decisionIdStillPresent(activeRoot, decisionId)) {
+        try { unwireStartupItemEverywhere(activeRoot, decisionId, "decision"); } catch (_) {}
+      }
       res.json({ ok: true, success: true, decisionPath, backupPath, removedLocalizationFiles, refWarning: drainRefWriteWarning() });
     } catch (err) {
       console.error("[Delete Decision Error]", err);
@@ -19196,7 +22575,12 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
     try {
       const mods = [];
       const seen = new Set();
-      
+      // ⛔ #first-run-lands-on-a-workshop-download — which rows are Steam Workshop downloads. Home chose the first row that was not
+      // vanilla as a first run's workspace, and the list puts the Workshop first, so a new user landed in someone else's download under
+      // a badge reading "Modded Workspace". A download the modder picks is theirs to edit (#a-workshop-download-is-the-users-to-edit).
+      let workshopRoots = [];
+      try { workshopRoots = workshopContentRoots(); } catch (_) { workshopRoots = []; }
+
       function addMod(dir) {
         if (!dir || seen.has(dir) || !fs.existsSync(dir)) return;
         seen.add(dir);
@@ -19212,7 +22596,11 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
         // machine is in exactly that state — but the name here is a filename fallback, while a dependency is
         // matched on the descriptor's `name`. So offering it in the base-mod picker produced a descriptor
         // naming a dependency that resolves to nothing, silently. The flag lets the picker leave it out.
-        mods.push({ name, path: dir, hasDescriptor: fs.existsSync(descriptorPath) });
+        const row = { name, path: dir, hasDescriptor: fs.existsSync(descriptorPath) };
+        let isWorkshop = false;
+        try { isWorkshop = workshopRoots.length > 0 && isUnderAnyRoot(dir, workshopRoots); } catch (_) { isWorkshop = false; }
+        if (isWorkshop) row.isWorkshop = true;
+        mods.push(row);
       }
       
       // The user's Steam Workshop HOI4 mods (any drive), so Millennium Dawn and other base mods show up for everyone;
@@ -19436,6 +22824,89 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
     }
   });
 
+  // 🈯 SAME RELATIVE PATH = WHOLESALE REPLACEMENT. HOI4 does not merge two events/<name>.txt files; the
+  // highest layer's copy is the only one loaded. Key by filename and let a later root overwrite, which
+  // means walking LOWEST priority first — getActiveRoots returns [game, …deps, mod] in load order, and
+  // it drops the game root itself when the chain declares replace_path = "events".
+  // Shared by the events list, the ids Duplicate counts as taken (/api/events/ids) and the save's note on an id a lower
+  // layer already defines, so the three agree on which files the game loads. #duplicate-reuses-an-inherited-event-id
+  function eventSourcesByFile(activeRoot, includeInherited) {
+    const sources = new Map(); // filename -> { filePath, origin, root }
+    const eventsDir = path.join(activeRoot, "events");
+    if (includeInherited) {
+      let roots = [];
+      try { roots = getActiveRoots(activeRoot, "events") || []; } catch (_) { roots = [activeRoot]; }
+      if (!roots.length) roots = [activeRoot];
+      const gameRootForOrigin = (() => { try { return resolveHoi4GameRoot(); } catch (_) { return ""; } })();
+      for (const root of roots) {
+        const dir = path.join(root, "events");
+        let names = [];
+        try { names = fs.readdirSync(dir).filter(f => f.endsWith(".txt")); } catch (_) { continue; }
+        const origin = root === activeRoot ? "mod" : (root === gameRootForOrigin ? "vanilla" : "base");
+        for (const f of names) sources.set(f, { filePath: path.join(dir, f), origin, root });
+      }
+    } else {
+      let names = [];
+      try { names = fs.readdirSync(eventsDir).filter(f => f.endsWith(".txt")); } catch (_) { names = []; }
+      for (const f of names) sources.set(f, { filePath: path.join(eventsDir, f), origin: "mod", root: activeRoot });
+    }
+    return sources;
+  }
+  // mtime-cached parse: only re-read + re-parse an event file when it actually changed. This is what
+  // makes the inherited sweep affordable on repeat opens — the cache is keyed by absolute path, so
+  // vanilla's and the base mod's files are parsed once for the life of the process, not per request.
+  function parsedEventsFileCached(filePath) {
+    let parsed;
+    try {
+      const stats = fs.statSync(filePath);
+      const cached = eventFileCache.get(filePath);
+      const gen = safeWrite.novaWritesTo(filePath);   // #a-same-tick-write-keeps-its-stamp
+      if (cached && cached.mtimeMs === stats.mtimeMs && cached.size === stats.size && cached.gen === gen) {
+        parsed = cached.parsed;
+      } else {
+        parsed = parseEventsFromFile(fs.readFileSync(filePath, "utf8"));
+        eventFileCache.set(filePath, { mtimeMs: stats.mtimeMs, size: stats.size, gen, parsed });
+      }
+    } catch (_) {
+      parsed = parseEventsFromFile(fs.readFileSync(filePath, "utf8"));
+    }
+    return parsed;
+  }
+  // The note /api/events/save gives when the id it has just given the mod is already an event in a layer below (a dependency or
+  // the base game): which file defines it there, and the next free number in its namespace, counted as Duplicate counts it
+  // (public/events.js uniqueEventLocalId). "" when no layer below defines it. A lower file that one of the mod's own events files
+  // hides by name is not loaded, so it clashes with nothing — and that is asked in any letter case, since on Windows Egypt.txt and
+  // egypt.txt are one file, so the note never names a file the game does not read. #duplicate-reuses-an-inherited-event-id
+  function eventIdTakenBelowNote(activeRoot, namespace, fullId) {
+    const sources = eventSourcesByFile(activeRoot, true);
+    const modFiles = new Set();
+    for (const [f, s] of sources) if (s.origin === "mod") modFiles.add(f.toLowerCase());
+    const below = [];
+    const taken = new Set();
+    for (const [f, s] of sources) {
+      if (s.origin !== "mod" && modFiles.has(f.toLowerCase())) continue;
+      let parsed = [];
+      try { parsed = parsedEventsFileCached(s.filePath); } catch (_) { continue; }
+      for (const evt of parsed) {
+        if (!evt || !evt.fullId) continue;
+        taken.add(evt.fullId);
+        if (s.origin !== "mod" && evt.fullId === fullId && !below.includes(s)) below.push(s);
+      }
+    }
+    if (!below.length) return "";
+    const fileOf = (s) => `${s.origin === "vanilla" ? "the base game" : modDisplayName(s.root)} (events/${path.basename(s.filePath)})`;
+    let next = 0;
+    for (const id of taken) {
+      const m = /^(.+)\.(\d+)$/.exec(id);
+      if (m && m[1] === namespace) next = Math.max(next, parseInt(m[2], 10));
+    }
+    let free = next + 1;
+    while (taken.has(`${namespace}.${free}`)) free++;
+    return `${fullId} is already an event in ${below.slice(0, 3).map(fileOf).join(" and ")}${below.length > 3 ? ` and ${below.length - 3} more files` : ""}. ` +
+      `The game keeps only one event per id, so one of the two will be missing in game. Give this event a number of its own: ` +
+      `${namespace}.${free} is free.`;
+  }
+
   app.get("/api/events/list", (req, res) => {
     try {
       const activeRoot = req.query.modPath || getActiveRoot();
@@ -19452,29 +22923,7 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
       // exactly this reason; this reader looked in one folder. Inherited content is therefore OPT-IN, so the
       // sidebars keep their contract and only the pickers pay the cost.
       const includeInherited = String(req.query.includeInherited || "") === "1";
-      // 🈯 SAME RELATIVE PATH = WHOLESALE REPLACEMENT. HOI4 does not merge two events/<name>.txt files; the
-      // highest layer's copy is the only one loaded. Key by filename and let a later root overwrite, which
-      // means walking LOWEST priority first — getActiveRoots returns [game, …deps, mod] in load order, and
-      // it drops the game root itself when the chain declares replace_path = "events".
-      const sources = new Map(); // filename -> { filePath, origin }
-      const eventsDir = path.join(activeRoot, "events");
-      if (includeInherited) {
-        let roots = [];
-        try { roots = getActiveRoots(activeRoot, "events") || []; } catch (_) { roots = [activeRoot]; }
-        if (!roots.length) roots = [activeRoot];
-        const gameRootForOrigin = (() => { try { return resolveHoi4GameRoot(); } catch (_) { return ""; } })();
-        for (const root of roots) {
-          const dir = path.join(root, "events");
-          let names = [];
-          try { names = fs.readdirSync(dir).filter(f => f.endsWith(".txt")); } catch (_) { continue; }
-          const origin = root === activeRoot ? "mod" : (root === gameRootForOrigin ? "vanilla" : "base");
-          for (const f of names) sources.set(f, { filePath: path.join(dir, f), origin });
-        }
-      } else {
-        let names = [];
-        try { names = fs.readdirSync(eventsDir).filter(f => f.endsWith(".txt")); } catch (_) { names = []; }
-        for (const f of names) sources.set(f, { filePath: path.join(eventsDir, f), origin: "mod" });
-      }
+      const sources = eventSourcesByFile(activeRoot, includeInherited); // filename -> { filePath, origin, root }
       if (!sources.size) {
         return res.json({ events: [] });
       }
@@ -19511,23 +22960,7 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
       
       files.forEach(file => {
         const { filePath, origin } = sources.get(file);
-        // mtime-cached parse: only re-read + re-parse an event file when it actually changed. This is what
-        // makes the inherited sweep affordable on repeat opens — the cache is keyed by absolute path, so
-        // vanilla's and the base mod's files are parsed once for the life of the process, not per request.
-        let parsed;
-        try {
-          const stats = fs.statSync(filePath);
-          const cached = eventFileCache.get(filePath);
-          const gen = safeWrite.novaWritesTo(filePath);   // #a-same-tick-write-keeps-its-stamp
-          if (cached && cached.mtimeMs === stats.mtimeMs && cached.size === stats.size && cached.gen === gen) {
-            parsed = cached.parsed;
-          } else {
-            parsed = parseEventsFromFile(fs.readFileSync(filePath, "utf8"));
-            eventFileCache.set(filePath, { mtimeMs: stats.mtimeMs, size: stats.size, gen, parsed });
-          }
-        } catch (_) {
-          parsed = parseEventsFromFile(fs.readFileSync(filePath, "utf8"));
-        }
+        const parsed = parsedEventsFileCached(filePath);
         parsed.forEach(evt => {
           eventsList.push({
             ...evt,
@@ -19562,21 +22995,52 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
     }
   });
 
+  // #duplicate-reuses-an-inherited-event-id — EVERY EVENT ID THE GAME LOADS WITH THIS MOD: its own, its dependencies', the base
+  // game's, from the files the inherited list reads (eventSourcesByFile) through the same cached parse.
+  //
+  // Duplicate and Save's number fix-up mint "the next free number in the namespace", and counted only the mod's own events. On an
+  // add-on over Millennium Dawn that offered arab_spring.3 to a mod owning arab_spring.2, while MD's 00_arab_spring.txt defines
+  // arab_spring.3: the save then defined that id a second time, and its loc keys (.t, .d, .a) were MD's own. The list with
+  // includeInherited=1 knows every id, but it is 19 MB on Millennium Dawn with every title resolved; this is the ids alone.
+  app.get("/api/events/ids", (req, res) => {
+    try {
+      const activeRoot = req.query.modPath || getActiveRoot();
+      if (!activeRoot) return res.json({ ids: [] });
+      const ids = new Set();
+      for (const { filePath } of eventSourcesByFile(activeRoot, true).values()) {
+        let parsed = [];
+        try { parsed = parsedEventsFileCached(filePath); } catch (_) { continue; } // an unreadable file holds no id we can count
+        for (const evt of parsed) if (evt && evt.fullId) ids.add(evt.fullId);
+      }
+      res.json({ ids: [...ids] });
+    } catch (err) {
+      console.error("[List Event Ids Error]", err);
+      res.json({ error: err.message });
+    }
+  });
+
   function loadDecisionLocalizations(activeRoot) {
     const locMap = new Map();
     if (!activeRoot) return locMap;
+    // ⛔ #a-decision-title-fixed-outside-nova-is-not-written-back — kept only while the mod's English files are the ones it read
+    // (size, modified time and Nova's own write count, as getCountryLocNames keeps its names). Keyed on Nova's own writes
+    // alone, a title the modder corrected in the .yml with another editor stayed old in the list until Nova restarted, the
+    // form loaded the old one, and a Save that changed only the cost wrote it back over the correction.
+    const files = collectEnglishLocalizationYmlFilesUnderMod(activeRoot);
+    const stamp = files.map((f) => {
+      try { const st = fs.statSync(f); return `${f}:${st.size}:${st.mtimeMs}:${safeWrite.novaWritesTo(f)}`; } catch (_) { return `${f}:gone`; }
+    }).join("\n");
     const cachedEntry = decisionLocCaches.get(activeRoot);
-    if (cachedEntry && cachedEntry.epoch === localizationWriteEpoch) {
+    if (cachedEntry && cachedEntry.epoch === localizationWriteEpoch && cachedEntry.stamp === stamp) {
       return cachedEntry.map;
     }
-    const files = collectEnglishLocalizationYmlFilesUnderMod(activeRoot);
     files.forEach((file) => {
       const parsed = parseLocalizationFile(file);
       Object.entries(parsed.names || {}).forEach(([key, value]) => {
         locMap.set(key, value);
       });
     });
-    decisionLocCaches.set(activeRoot, { epoch: localizationWriteEpoch, map: locMap });
+    decisionLocCaches.set(activeRoot, { epoch: localizationWriteEpoch, stamp, map: locMap });
     return locMap;
   }
 
@@ -19592,7 +23056,7 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
   //
   // `nameKey` covers the 42 MD and 64 vanilla decisions carrying an explicit `name = SOME_KEY`: the game
   // reads the displayed name from THAT key, so renaming one of those by writing `<id>` did nothing at all.
-  function upsertDecisionLocalization(activeRoot, decisionId, displayName, description, nameKey, isNewDecision) {
+  function upsertDecisionLocalization(activeRoot, decisionId, displayName, description, nameKey, isNewDecision, opts) {
     const id = String(decisionId || "").trim();
     const name = String(displayName || "").trim();
     if (!activeRoot || !id || !name) return "";
@@ -19601,18 +23065,15 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
     // the same way: a loc key starts with a letter or underscore and may carry interior hyphens.
     const titleKey = /^[A-Za-z_][A-Za-z0-9_-]*$/.test(String(nameKey || "").trim()) ? String(nameKey).trim() : id;
 
+    // ⛔ #english-text-sitting-in-localisation-is-read — the folder is made at the end, only when the fallback file is written into
+    // it, as the event save does: made here, before the lookups, it hid the mod's English files sitting directly in localisation/.
     const locDir = path.join(activeRoot, "localisation", "english");
-    if (!fs.existsSync(locDir)) fs.mkdirSync(locDir, { recursive: true });
-
     const locPath = path.join(locDir, "custom_decisions_l_english.yml");
     let locTxt = "\ufeffl_english:\n";
     if (fs.existsSync(locPath)) {
       locTxt = ensureOrRepairLocalizationHeader(readLocalizationTextForWrite(locPath));
     }
 
-    // Greedy to the line's last quote (the lazy form only worked because the $ anchor forced backtracking —
-    // same effective match, but greedy is the intended, non-fragile spelling).
-    const lineRe = (key) => locLineRegExp(key);
     // Unchanged is unchanged even when the text it matches is INHERITED. findModLocalizationEntry only sees
     // this mod's own files, so a decision whose title lives in the base game or a dependency looked like a
     // brand-new key and a no-op Save wrote a mod-level override of it — with identical text. Harmless on its
@@ -19628,22 +23089,28 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
       inheritedDescs = (fl && fl.descriptions) || {};
     } catch (_) {}
     const inheritedText = (key) => (key.endsWith("_desc") ? inheritedDescs : inheritedNames)[key];
+    // ⛔ #a-plain-save-writes-no-localisation — the list resolves `$key$` with resolveLocValue over the mod's own copy, then
+    // every layer's (getLocalizationMap's merge puts the mod's copy on top the same way), so that is the form an unedited
+    // name comes back in, and locTextUnchanged also knows it comes back unescaped and trimmed.
+    const decShown = (v) => resolveLocValue((k) => inheritedNames[k], v);
     let touchedFallback = false;
     const upsert = (key, val) => {
       const escaped = escapeLocalizationValue(val);
       const existing = findModLocalizationEntry(activeRoot, key);
       if (!existing) {
         const inherited = inheritedText(key);
-        if (inherited !== undefined && (inherited === val || inherited === escaped)) return; // already says this
+        if (inherited !== undefined && locTextUnchanged(inherited, val, { resolve: decShown })) return; // already says this
       }
       if (existing) {
-        if (existing.value === escaped) return; // unchanged — write nothing at all
+        if (locTextUnchanged(existing.value, val, { raw: true, resolve: decShown })) return; // unchanged — write nothing at all
         // #legacy-encoded-loc-clobbered — the mod already defines this key, so we rewrite THAT file. This is
         // the branch a real mod takes, and reading it as "utf8" turned every undecodable byte in it into
         // U+FFFD, which writeUtf8BomFile then made permanent — in keys nobody touched.
         const txt = readLocalizationTextForWrite(existing.file);
-        const next = txt.replace(lineRe(key), asLiteralReplacement(`${key}:0 "${escaped}"`));
-        if (next !== txt) {
+        // #loc-writer-keeps-the-line — this replaced the WHOLE matched line, so `\tmy_dec:1 "Old" # note` came back as
+        // `my_dec:0 "New"`: the TAB, the `:1` and the note gone. Only the quoted value changes now.
+        const next = setLocLineValue(txt, key, escaped);
+        if (next !== null && next !== txt) {
           writeUtf8BomFile(existing.file, next);
           // …AND REFRESH THE FALLBACK SNAPSHOT IF THAT WAS THE SAME FILE. #decision-loc-clobbered-by-snapshot
           //
@@ -19666,11 +23133,21 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
         return;
       }
       const line = ` ${key}:0 "${escaped}"`;
-      if (lineRe(key).test(locTxt)) { locTxt = locTxt.replace(lineRe(key), asLiteralReplacement(line)); }
+      const inPlace = setLocLineValue(locTxt, key, escaped);
+      if (inPlace !== null) { locTxt = inPlace; }
       else { if (!locTxt.endsWith("\n")) locTxt += "\n"; locTxt += `${line}\n`; }
       touchedFallback = true;
     };
-    upsert(titleKey, name);
+    // ⛔ #a-decision-title-fixed-outside-nova-is-not-written-back — a title the page shows exactly as it loaded it is not the
+    // modder's edit, so it is not written over a key that already has text: the file may have changed since the page read it
+    // (a title corrected in another editor, with the page left open), and writing the loaded text back undid that, under
+    // "Successfully saved". A key with no text anywhere still gets it, as before, and a renamed decision's key has already
+    // moved (#a-rename-moves-its-localisation).
+    const titleAsLoaded = !!(opts && opts.titleAsLoaded) && (() => {
+      const own = findModLocalizationEntry(activeRoot, titleKey);
+      return own ? String(own.value || "").trim() !== "" : String(inheritedText(titleKey) || "").trim() !== "";
+    })();
+    if (!titleAsLoaded) upsert(titleKey, name);
     // HOI4 looks up `<id>_desc` for the decision's tooltip; without it the game shows the raw key as red
     // missing-text. There's no description field in the UI yet, so write an empty (clean) desc to suppress
     // that \u2014 or the provided description if one is ever passed.
@@ -19692,7 +23169,10 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
 
     // Only rewrite the fallback file when something was actually routed into it — a save that changed no
     // names must not create or churn it.
-    if (touchedFallback) writeUtf8BomFile(locPath, locTxt);
+    if (touchedFallback) {
+      fs.mkdirSync(locDir, { recursive: true }); // #english-text-sitting-in-localisation-is-read
+      writeUtf8BomFile(locPath, locTxt);
+    }
     if (typeof localizationCache !== "undefined") localizationCache.delete(activeRoot);
     return locPath;
   }
@@ -19809,7 +23289,9 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
     if (fs.existsSync(locPath)) {
       const lines = fs.readFileSync(locPath, "utf8").split(/\r?\n/);
       lines.forEach(line => {
-        const match = line.match(/^\s*([A-Za-z0-9_\.]+):\d*\s*"(.*?)"[ \t]*(?:#[^\n]*)?$/);
+        // Greedy, to the LAST quote followed only by a comment (#loc-value-ends-at-the-last-quote): the lazy `(.*?)`
+        // ended `Our "friends" #1 in …"` at its first inner quote that a `#` follows.
+        const match = line.match(/^\s*([A-Za-z0-9_\.]+):\d*\s*"(.*)"[ \t]*(?:#[^\n]*)?$/);
         if (match) {
           locMap.set(match[1], match[2].replace(/\\"/g, '"'));
         }
@@ -19878,9 +23360,11 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
       regex.lastIndex = endIndex + 1;
       
       const blockText = fileContent.substring(startIndex, endIndex + 1);
-      const idMatch = blockText.match(/\bid\s*=\s*([A-Za-z0-9_\.]+)/);
-      if (!idMatch) continue;
-      const fullId = idMatch[1];
+      // ⛔ #an-event-is-named-by-its-own-id — the block's OWN id: its depth-1 `id =`, comments and quoted strings aside. The
+      // first `id =` in the raw text named Old World Blues' nf_brotherhood_expeditions.701 after the .702 it fires above
+      // its own id line, so the list showed two cards called .702 and none called .701.
+      const fullId = ownEventIdOfBlock(blockText);
+      if (!fullId) continue;
       
       // #commented-flag-read-as-live — these scalars were read with bare regexes over the RAW block, so a
       // line the author deliberately commented out still matched. The checkbox loaded ticked and the writer
@@ -20022,7 +23506,14 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
         // positional `<id>.a`, and the author's wording was replaced by an unlocalised key the player then
         // saw raw on the button. Rare but real — vanilla's TestEvents.txt ships `name = "Cry Havoc!"`.
         // The quotes are kept in the value so the writer can tell the two forms apart.
-        const optNameMatch = optBlock.match(/\bname\s*=\s*("(?:[^"\\]|\\.)*"|[A-Za-z0-9_.]+)/);
+        //
+        // ⛔ #an-option-is-named-by-its-own-name-line — and it is the OPTION's own `name`, never the first `name =` anywhere in
+        // the block. Vanilla's japan.3 writes `add_tech_bonus = { name = japan.3.t … }` above its real `name = japan.3.a`, so this
+        // read the bonus's name as the option's, and a Save that changed nothing wrote `name = japan.3.t` over the real one (20 of
+        // 82,232 options across the base game, MD, R56, RoN and OWB put a nested name first; a `# name = …` note counted too). The
+        // ai_chance reader and parseEventOptionParts already ask the option's top-level statements; this reader never adopted it.
+        const optOwnName = splitTopLevelPdxStatements(optBlock.slice(optBlock.indexOf("{") + 1, optBlock.length - 1)).find((s) => s.key === "name");
+        const optNameMatch = String((optOwnName && optOwnName.value) || "").trim().match(/^("(?:[^"\\]|\\.)*"|[A-Za-z0-9_.]+)/);
         const name = optNameMatch ? optNameMatch[1] : "";
 
         // Preserve nested blocks (country_event = { id days }, hidden_effect, …) verbatim; pull the option's
@@ -20327,7 +23818,12 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
     // the character's name in every language but English, on 9,625 characters across the corpora.
     // #character-name-form-rewritten
     const authored = c.__authoredNameForm;
-    if (authored && authored.kind === "literal") {
+    // …and before all of them, a save that gave no name: the block's own statement as it was, or none.
+    // #nameless-character-cannot-be-saved
+    const asLoaded = c.__nameAsLoaded;
+    if (asLoaded) {
+      if (asLoaded.statement) out += `\t\t${asLoaded.statement}\n`;
+    } else if (authored && authored.kind === "literal") {
       out += `\t\tname = ${pdxScriptString(String(c.name || "").trim() || authored.text || token)}\n`;
     } else if (authored && authored.kind === "key") {
       // …quoted if the author quoted it. The quotes are not decoration: they are how that file is written,
@@ -20491,6 +23987,28 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
     return null;
   }
 
+  // Where each top-level `<token> = { … }` of the file's characters = { } block starts, read the way findTopLevelCharacterSpan
+  // reads it (the save's writer finds the block with `lineStart`, the delete and a rename's cleanup without). Each of them
+  // takes the FIRST, whichever card was open, so a file holding the token twice is refused before anything is written
+  // (#one-id-twice-in-one-file).
+  function characterBlockOffsets(text, token, lineStart) {
+    const src = String(text == null ? "" : text);
+    const wrap = (lineStart ? /(?:^|\n)\s*characters\s*=\s*\{/i : /characters\s*=\s*\{/i).exec(src);
+    const wOpen = wrap ? src.indexOf("{", wrap.index) : -1;
+    const wClose = wOpen !== -1 ? findMatchingBraceInText(src, wOpen) : -1;
+    if (wOpen === -1 || wClose === -1) return [];
+    const body = src.substring(wOpen + 1, wClose);
+    const out = [];
+    let cursor = 0;
+    for (const st of splitTopLevelPdxStatements(body)) {
+      const at = body.indexOf(st.text, cursor);
+      if (at === -1) continue;
+      cursor = at + st.text.length;
+      if (st.key === token && String(st.value).trim().startsWith("{")) out.push(wOpen + 1 + at);
+    }
+    return out;
+  }
+
   // #character-cut-left-a-lone-cr — TAKE THE BLOCK'S OWN LINES, AND THE LINE BREAK THAT STARTED THEM.
   //
   // Delete, and the old-block cleanup after a move, cut from `lastIndexOf("\n", keyStart)` through the closing brace.
@@ -20552,6 +24070,10 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
             || (prevTok && prevTok !== character.token
                   ? findTopLevelCharacterSpan(existing, openIdx + 1, closeIdx, prevTok)
                   : null);
+          // The key a block starts with, as far as the statement splitter reads one, and whether the block found is the one
+          // being renamed: found under the token it is renamed FROM. #a-renamed-character-is-not-handed-back-under-its-old-name
+          const leadingKey = (s) => (/^[^\s=#{}"<>]+/.exec(String(s || "")) || [""])[0];
+          const renamingThisBlock = !!span && !!prevTok && prevTok !== character.token && leadingKey(existing.slice(span.keyStart, span.open)) === prevTok;
           if (span) {
             const tBrace = span.open;
             const tClose = span.close;
@@ -20601,14 +24123,28 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
               const viaInstance = splitTopLevelPdxStatements(oldInner).some((st) => st.key === "instance")
                 ? rewriteCharacterInstance(oldInner, character.token, character.instanceIndex, serialized, oldBlockText)
                 : null;
-              const merged = viaInstance !== null
+              let merged = viaInstance !== null
                 ? viaInstance
                 : mergePreservedCharacterBlock(serialized.trim(), oldInner, character.token, oldBlockText, rolesRemovedByForm(character));
               // Don't re-add a newline the tail already starts with — doing so grew the file by one blank line
               // before the characters-wrapper close on EVERY re-save (maker-fuzzer finding, same class as the
               // event/decision splices).
               const tail = existing.substring(tClose + 1);
-              finalContent = existing.substring(0, keyStart) + merged + (/^\r?\n/.test(tail) ? "" : "\n") + tail;
+              // …and none at all when the merge handed the author's own block back (#character-keep-comments): it goes back
+              // exactly where it was. Rise of Nations' FRA.txt closes ten characters with `}` and a tab, and a Save that
+              // changed nothing broke each of those lines in two, leaving a line holding only the tab.
+              // #a-character-save-that-changes-nothing-writes-nothing
+              const handedBack = merged === oldBlockText;
+              // ⛔ #a-renamed-character-is-not-handed-back-under-its-old-name — A RENAME HANDS THE BLOCK BACK UNDER ITS NEW KEY.
+              // The token is the block's key, outside the script the hand-back compares, so a renamed character whose block
+              // says nothing the rebuild does not (no `name = <token>`: Novum Vexillum's USA.txt writes `#name="Vincent
+              // Brooks"`) came back under its OLD key, and the rename's cleanup then found that key and cut the block. On a
+              // copy, renaming USA_vincent_brooks answered ok and left neither him nor a USA_vincent_brooks2: 19 lines gone.
+              // A DLC variant's rewrite keeps the block's own head too, so it went the same way. Only the key changes here.
+              if (renamingThisBlock && leadingKey(merged) === prevTok) {
+                merged = character.token + merged.slice(prevTok.length);
+              }
+              finalContent = existing.substring(0, keyStart) + merged + (handedBack || /^\r?\n/.test(tail) ? "" : "\n") + tail;
             } else {
               finalContent = existing.substring(0, closeIdx) + (existing[closeIdx - 1] === "\n" ? "" : "\n") + serialized + existing.substring(closeIdx); // boundary-guarded: body usually already ends with \n (fuzz3: unconditional break grew the file per insert)
             }
@@ -20618,6 +24154,13 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
         }
       }
     }
+    // ⛔ #a-character-save-that-changes-nothing-writes-nothing — a Save that changed nothing rewrote the file anyway, and
+    // kept a backup of it: the bytes came back identical (99 of 99 characters across the base game, Millennium Dawn, Old
+    // World Blues and Road to 56), but the file's modified time moved and the pool gained a copy. Nova keeps only its
+    // newest backups, so each such Save pushed an older backup of real work out. Save Details stopped doing this in 1.0.8
+    // (#a-details-save-that-changes-nothing-writes-nothing); this writer is its sibling. Compared in the file's own line
+    // endings, the form safeModWrite would write it in, so a CRLF file is not rewritten for want of a conversion.
+    if (existing && (finalContent === existing || matchExistingLineEndings(abs, finalContent) === existing)) return abs;
     safeModWrite(abs, finalContent, "character-save"); // backup-then-atomic (recoverable)
     return abs;
   }
@@ -20704,6 +24247,24 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
   // so it would read that back as `John M. \`. Scoped to `name` on purpose: charScalar also reads portrait
   // paths, and un-escaping those is a different question that this change has no reason to answer.
   function charName(blockText) {
+    // ⛔ #a-character-save-that-changes-nothing-writes-nothing — the character's OWN name first: its top-level `name`.
+    // The search below looks through the whole block and takes the first quoted name it meets, which may be a
+    // trigger's. The base game's three corgis are advisors `available` only under
+    // `has_country_leader = { name = "Elizabeth II" }`, so the list called all three "Elizabeth II", and a Save that
+    // changed nothing wrote that into the mod as their names (the game calls them Crackers, Dookie and Jane). Nine
+    // characters in the installed corpus were read from a nested block this way (base game 3, Road to 56 2, Rise of
+    // Nations 4). A character with no top-level name — one named in its DLC instances — is read as it always was.
+    let own = null;
+    try {
+      for (const st of splitTopLevelPdxStatements(String(blockText || ""))) {
+        if (String(st.key || "").toLowerCase() === "name" && !String(st.value || "").trim().startsWith("{")) own = st;
+      }
+    } catch (_) { own = null; }
+    if (own) {
+      const v = String(own.value || "").trim();
+      const quoted = /^"((?:\\.|[^"\\])*)"/.exec(v);
+      return quoted ? quoted[1].replace(/\\(["\\])/g, "$1") : v;
+    }
     const q = /(?:^|[{\s])name\s*=\s*"((?:\\.|[^"\\])*)"/i.exec(String(blockText || ""));
     if (q) return q[1].replace(/\\(["\\])/g, "$1");
     return charScalar(blockText, "name");
@@ -21141,6 +24702,8 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
       // The FORM the author wrote the name in — a quoted literal, or their own localisation key — so the
       // save can put it back instead of re-synthesising `name = <token>`. #character-name-form-rewritten
       let authoredNameForm = null;
+      // The block's own `name` statement, exactly as written (null when it has none). #nameless-character-cannot-be-saved
+      let loadedNameStatement = null;
       // `name = <the old token>` is Nova's own convention, not a key the author chose, so a RENAME must
       // re-synthesise it rather than leave the character pointing at the id it no longer has. Same rule as
       // #event-rename-drops-preserved.
@@ -21243,6 +24806,13 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
               } else if (raw && raw !== token && raw !== previousTokenForName) {
                 authoredNameForm = { kind: "key", key: raw };
               }
+              // #nameless-character-cannot-be-saved — and the statement itself, as written, for a save that leaves
+              // the name alone. `name = <the old token>` follows a rename, as above.
+              if (n) {
+                loadedNameStatement = previousTokenForName && previousTokenForName !== token && raw === previousTokenForName
+                  ? (canBeLocalizationKey(token) ? `name = ${token}` : null)
+                  : `name = ${raw}`;
+              }
             }
             const oldAdvisor = splitTopLevelPdxStatements(scope).find((st) => st.key === "advisor");
             existingAdvisorHadLedger = !!(oldAdvisor &&
@@ -21274,6 +24844,25 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
           if (!known.includes(wanted)) {
             throw new Error(`"${wanted}" is not an ideology this mod defines, so the leader would be broken in game. Valid here: ${known.slice(0, 12).join(", ")}${known.length > 12 ? ", …" : ""}.`);
           }
+        }
+      }
+
+      // ⛔ #one-id-twice-in-one-file — the writer edits the first block holding the token in the target file (on a rename, the
+      // first holding the old one), and a rename's or a move's cleanup cuts the first holding the old token out of the file it
+      // came from: whichever card was open. A file defining either twice is refused here, before anything is written.
+      {
+        const prevTok = String(b.previousToken || "").trim();
+        const prevFile = bareModFileName(b.previousFile);
+        const renames = !!prevTok && prevTok !== token;
+        const asks = [[file, token, true]];
+        if (renames) asks.push([file, prevTok, true]);
+        if (renames || (!!prevFile && prevFile !== file)) asks.push([prevFile || file, prevTok || token, false]);
+        for (const [f, tok, lineStart] of asks) {
+          let txt = null;
+          try { txt = fs.readFileSync(path.join(activeRoot, "common", "characters", f), "utf8"); } catch (_) { continue; }
+          const twice = idDefinedMoreThanOnceError(`The character ${tok}`, `common/characters/${f}`, txt,
+            characterBlockOffsets(txt, tok, lineStart), "saved");
+          if (twice) throw twice;
         }
       }
 
@@ -21367,7 +24956,20 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
         }
       }
 
-      const abs = writeCharacterToFile(activeRoot, file, { ...b, token, __authoredNameForm: authoredNameForm, __existingAdvisorHadLedger: existingAdvisorHadLedger, __characterAlreadyOnDisk: characterAlreadyOnDisk });
+      // #nameless-character-cannot-be-saved — A SAVE WITH NO NAME LEAVES THE NAME ALONE.
+      //
+      // The base game ships characters with no name on purpose: ENG.txt's fifteen communist ministers sit under
+      // "# Communist ministers, intentionally without loc so they are randomized", and 1,282 of its characters open
+      // with an empty Name box. The page refused every save of one; now it asks a name only of a new character, a
+      // country leader, and one that loaded with a name, so an empty name arrives here. Taken as it was, it became
+      // the token: `name = <token>` in the block and ` <token>:0 "<token>"` in custom_characters_l_english.yml, and
+      // the minister showed his raw id in game instead of a random name. So with no name typed and no name form the
+      // author wrote (a literal or a key of their own, which keep their rules; a key that is the token itself, quoted,
+      // names nothing more than no name does) and no DLC variant's own key, this writes no localisation line, and the
+      // block's `name` stays exactly as it was: none if it had none.
+      const keepNameAsLoaded = !String(b.name || "").trim() && !instanceLocKey
+        && (!authoredNameForm || (authoredNameForm.kind === "key" && authoredNameForm.key === token));
+      const abs = writeCharacterToFile(activeRoot, file, { ...b, token, __authoredNameForm: authoredNameForm, __nameAsLoaded: keepNameAsLoaded ? { statement: loadedNameStatement } : null, __existingAdvisorHadLedger: existingAdvisorHadLedger, __characterAlreadyOnDisk: characterAlreadyOnDisk });
 
       // #character-rename — editing the token RENAMES; it used to silently clone.
       //
@@ -21414,7 +25016,18 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
       // beside the new one. What decides this is whether the TOKEN changed, and nothing else.
       // Only a RENAME orphans a key. On a move the token is unchanged, so that key still names the character
       // that just moved — stripping it would blank the name it was saved with.
-      if (tokenChanged) { try { removeExactKeyLocalizationLines(activeRoot, previousToken); } catch (_) {} }
+      // ⛔ #a-rename-moves-its-localisation — …and the key MOVES to the new token, in every language, where each line stands,
+      // before the English write below, which then finds it unchanged and writes nothing. Stripping it took the name out of
+      // every translation and the write gave the new token English text only (Novum Vexillum's USA_john_nicholson_jr., on a
+      // copy, named in nine files). While the mod still defines the old token somewhere, its lines are copied instead.
+      if (tokenChanged) {
+        let oldStays = true;
+        try { oldStays = !!characterTokenFileInDir(path.join(activeRoot, "common", "characters"), previousToken); } catch (_) { oldStays = true; }
+        // Both keys in one pass: each .yml written once, with one backup (#a-rename-takes-one-backup-per-file).
+        try {
+          moveModLocKeys(activeRoot, [[previousToken, token], [`${previousToken}_desc`, `${token}_desc`]].map(([from, to]) => ({ from, to, copy: oldStays })));
+        } catch (_) { /* never fail a save for loc tidying */ }
+      }
       // #character-rename-orphans-recruit — the definition was renamed and its old loc key stripped, but every
       // `recruit_character = <old token>` Nova had written into history/countries kept naming the old id. The
       // country then recruits a character the mod no longer defines: it silently gets no leader, advisor or
@@ -21447,19 +25060,32 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
       const name = String(b.name || locKey).trim();
       const locPath = path.join(activeRoot, "localisation", "english", "custom_characters_l_english.yml");
       const escapedName = escapeLocalizationValue(name);
-      const lineRe = locLineRegExp(locKey);
-      // asLiteralReplacement everywhere below, or a dollar sign in the NAME acts as a regex backreference and
-      // rewrites the file (#literal-loc-replacement).
+      // setLocLineValue below builds the line by slicing, never as a replacement string, or a dollar sign in the NAME
+      // would act as a regex backreference and rewrite the file (#literal-loc-replacement).
       // …but only when the key can legally BE a key. A non-ASCII token produces a line HOI4's yml parser
       // rejects, and the failure is not confined to that character — it lands in a file every character
       // shares. serializeCharacter has already written the display name as a quoted literal in script for
       // exactly this case, so the name is not lost; there is simply no key to write. #loc-key-must-be-ascii
       const existingLoc = canBeLocalizationKey(locKey) ? findModLocalizationEntry(activeRoot, locKey) : null;
       let wroteLoc = false;
+      // ⛔ #a-character-save-that-changes-nothing-writes-nothing — …and no localisation either. The list fills the Name box
+      // with the name RESOLVED (resolveLocReferences over every layer's names, collectCharacterFilesForDir), so an unedited
+      // box comes back as the text a `$key$` points to, trimmed. The base game names 194 characters that way
+      // (`USA_george_s_patton: "$george_patton$"`), so a Save that changed nothing compared "George S. Patton" with
+      // "$george_patton$", found them different, and wrote the resolved text into the mod as the character's own name:
+      // from then on it stopped following the key it pointed to. Rise of Nations' "Stanislas de Contenson " (a trailing
+      // space) went the same way. The events and decisions writers already ask locTextUnchanged with the list's own
+      // resolver (#a-plain-save-writes-no-localisation); this caller compared the raw text and never adopted it.
+      let charLocNames = {};
+      try { const fl = getLocalizationMap(activeRoot); charLocNames = (fl && fl.names) || {}; } catch (_) {}
+      const charShown = (v) => resolveLocReferences(v, charLocNames);
       if (nameIsLiteralInScript) {
         // Nothing to write: the script holds the name itself. Deliberately not a no-op branch to be tidied
         // away later — falling through would create the token-keyed entry that made this a bug.
         // #character-name-form-rewritten
+      } else if (keepNameAsLoaded && canBeLocalizationKey(locKey)) {
+        // Nothing to write either: no name was given, and a line saying the token is the name is the one thing that
+        // takes a randomised minister's random name away. #nameless-character-cannot-be-saved
       } else if (!canBeLocalizationKey(locKey)) {
         // …AND REMOVE THE ILLEGAL LINE IF ONE IS ALREADY THERE. Declining to write a new non-ASCII key was
         // only half the fix: an existing one stayed, so the .yml still failed HOI4's parser and the mod was
@@ -21473,24 +25099,28 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
         // so removing the key loses nothing. #loc-key-must-be-ascii
         try { removeExactKeyLocalizationLines(activeRoot, locKey); } catch (_) { /* never fail the save for cleanup */ }
       } else if (existingLoc) {
-        if (existingLoc.value !== escapedName) {
+        // #a-plain-save-writes-no-localisation — compared unescaped, so a name with bare inner quotes is not rewritten
+        // with `\"` on a save that changed nothing; and #loc-writer-keeps-the-line keeps the line's indent and version.
+        if (!locTextUnchanged(existingLoc.value, name, { raw: true, resolve: charShown })) {
           const txt = readLocalizationTextForWrite(existingLoc.file);
-          const next = txt.replace(lineRe, (_m, _p, trail) => ` ${locKey}:0 "${escapedName}"` + (trail || ""));
-          if (next !== txt) { writeUtf8BomFile(existingLoc.file, next); wroteLoc = true; }
+          const next = setLocLineValue(txt, locKey, escapedName);
+          if (next !== null && next !== txt) { writeUtf8BomFile(existingLoc.file, next); wroteLoc = true; }
         }
       } else {
         // Not defined anywhere in this mod. If the base game or a dependency already says exactly this, leave
         // it alone rather than taking ownership of an inherited key by restating it.
-        let inherited;
-        try { const fl = getLocalizationMap(activeRoot); inherited = ((fl && fl.names) || {})[locKey]; } catch (_) {}
-        if (inherited === undefined || (inherited !== name && inherited !== escapedName)) {
+        // …and a key nothing defines is shown in the box as the key itself, which is also what the game shows for it, so
+        // that coming back is no edit either: a no-edit Save of Old World Blues wrote `ENC_generic_advisor_1_NAME:0
+        // "ENC_generic_advisor_1_NAME"` into a new localisation file for every such character.
+        // #a-character-save-that-changes-nothing-writes-nothing
+        const inherited = charLocNames[locKey];
+        if (inherited === undefined ? name !== locKey : !locTextUnchanged(inherited, name, { resolve: charShown })) {
           fs.mkdirSync(path.dirname(locPath), { recursive: true });
           let locTxt = fs.existsSync(locPath) ? readLocalizationTextForWrite(locPath) : "";
           locTxt = ensureOrRepairLocalizationHeader(locTxt);
           const line = ` ${locKey}:0 "${escapedName}"`;
-          locTxt = lineRe.test(locTxt)
-            ? locTxt.replace(lineRe, asLiteralReplacement(line))
-            : `${locTxt.replace(/\s*$/, "")}\n${line}\n`;
+          const inPlace = setLocLineValue(locTxt, locKey, escapedName);
+          locTxt = inPlace !== null ? inPlace : `${locTxt.replace(/\s*$/, "")}\n${line}\n`;
           writeUtf8BomFile(locPath, locTxt);
           wroteLoc = true;
         }
@@ -21515,6 +25145,7 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
       if (!token || !file) throw new Error("Missing token or file.");
       const abs = path.join(activeRoot, "common", "characters", String(file).replace(/[\\/]/g, ""));
       let removedEmptyFile = false;
+      let keptEmptyFileNote = ""; // #an-emptied-file-that-hides-another-is-kept
       // #delete-unwires-what-it-did-not-delete — tracks whether a definition was ACTUALLY removed from this
       // mod. The unwire step at the end used to run unconditionally.
       let removedDefinition = false;
@@ -21524,6 +25155,10 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
         // `<token> = {` at any depth removed a character-scoped TRIGGER belonging to somebody else — the
         // standard `<TOKEN> = { is_hired_as_advisor = no }` shape — reported success, and left the character
         // the user asked to delete untouched on disk.
+        // ⛔ #one-id-twice-in-one-file — …and it takes the FIRST block holding the token, which need not be the one opened.
+        const twice = idDefinedMoreThanOnceError(`The character ${token}`, `common/characters/${path.basename(abs)}`, txt,
+          characterBlockOffsets(txt, token, false), "deleted");
+        if (twice) throw twice;
         const wrapper = /characters\s*=\s*\{/i.exec(txt);
         const wOpen = wrapper ? txt.indexOf("{", wrapper.index) : -1;
         const wClose = wOpen !== -1 ? findMatchingBraceInText(txt, wOpen) : -1;
@@ -21548,7 +25183,17 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
               if (cbEnd !== -1) {
                 const inner = txt.slice(cbStart + 1, cbEnd).trim();
                 const outside = (txt.slice(0, cm.index) + txt.slice(cbEnd + 1)).replace(/\s+/g, "");
-                if (inner === "" && outside === "") { try { fs.unlinkSync(abs); removedEmptyFile = true; } catch (_) {} }
+                if (inner === "" && outside === "") {
+                  // ⛔ #an-emptied-file-that-hides-another-is-kept — …but not a file that replaces a lower layer's at the same
+                  // path: removing it brought that file's characters back (a mod holding the base game's CRI.txt, on a copy:
+                  // CRI_ilyas_tarkhan, deleted, loaded again from the base game). It stays as `characters = { }`, and the
+                  // answer says so.
+                  const lower = lowerLayerFileReplacedBy(activeRoot, "common/characters", path.basename(abs));
+                  if (lower) {
+                    keptEmptyFileNote = `${path.basename(abs)} has no characters left, and was kept as an empty characters = { } block: it ` +
+                      `replaces common/characters/${path.basename(lower.file)} in ${lower.layer}, and removing it would bring that file's characters back in game.`;
+                  } else { try { fs.unlinkSync(abs); removedEmptyFile = true; } catch (_) {} }
+                }
               }
             }
           }
@@ -21574,7 +25219,8 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
       // #delete-leaves-grant — the definition is gone; take it out of the game-start wiring too, or the mod
       // ships a country history that still names it. Best-effort: a failure here must not undo the delete.
       try { unwireStartupItemEverywhere(activeRoot, token, "character"); } catch (_) {}
-      res.json({ ok: true, removedEmptyFile, refWarning: drainRefWriteWarning() });
+      res.json({ ok: true, removedEmptyFile, keptEmptyFile: !!keptEmptyFileNote,
+        refWarning: [drainRefWriteWarning(), keptEmptyFileNote].filter(Boolean).join("\n\n") });
     } catch (err) {
       res.status(400).json({ error: err.message });
     }
@@ -21648,10 +25294,11 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
       const supportedVersion = detectSupportedVersionBranch();
       // Optional: make this an ADD-ON that loads after other mods (e.g. Millennium Dawn). Each name
       // must match that mod's descriptor `name` exactly. Accepts an array or a single string.
+      // ⛔ #a-new-addon-lists-the-mods-its-base-is-built-on — and each one after the mods IT is built on.
       const rawDeps = req.body.dependencies;
-      const dependencies = Array.isArray(rawDeps)
+      const dependencies = withTheModsTheyAreBuiltOn(Array.isArray(rawDeps)
         ? rawDeps
-        : (typeof rawDeps === "string" && rawDeps.trim() ? [rawDeps.trim()] : []);
+        : (typeof rawDeps === "string" && rawDeps.trim() ? [rawDeps.trim()] : []));
       const localDescriptorContent = buildLocalDescriptorContent(displayName || modName, slug, supportedVersion, dependencies);
       const launcherDescriptorContent = buildLauncherDescriptorContent(displayName || modName, modRoot, supportedVersion, dependencies);
       safeModWrite(localDescriptorPath, localDescriptorContent, "mod-descriptor"); // #raw-write-skips-the-lock-retry
@@ -21690,10 +25337,12 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
       const color = String(req.body.color || "120 10 50").trim();
       // Optional: make the storyline an ADD-ON of another mod (e.g. add a country on top of Millennium
       // Dawn). Mirrors /api/mod/create — accepts an array or a single string of exact descriptor names.
+      // ⛔ #a-new-addon-lists-the-mods-its-base-is-built-on — and each one after the mods IT is built on, so the capital check below,
+      // the country file's name and the ideologies read the mods the game loads under this one.
       const rawDeps = req.body.dependencies;
-      const dependencies = Array.isArray(rawDeps)
+      const dependencies = withTheModsTheyAreBuiltOn(Array.isArray(rawDeps)
         ? rawDeps
-        : (typeof rawDeps === "string" && rawDeps.trim() ? [rawDeps.trim()] : []);
+        : (typeof rawDeps === "string" && rawDeps.trim() ? [rawDeps.trim()] : []));
 
       if (!modName) throw new Error("Missing mod name.");
       if (!COUNTRY_TAG_RE.test(countryTag)) {
@@ -21769,6 +25418,17 @@ ${decisionHead}${decisionHead ? "\n" : ""}${completeEffectBlock}${formattedRemov
       const takenElsewhere = modFolderOfThisNameElsewhere(slug);
       if (takenElsewhere) {
         throw new Error(`A mod folder "${slug}" already exists in ${path.dirname(takenElsewhere)}. A new mod of that name would hide it: the game would load the new one, and Nova would treat yours as a copy. Open it from the mod list, or pick a different name. Nothing was written.`);
+      }
+      // ⛔ #a-copy-needs-the-mod-it-is-copied-over — step 5 copies the capital's state file into the new mod from the layer below that
+      // has it, as /api/countries/create's step 4 does, and that one refuses before its first write. A base mod name typed as no
+      // installed mod has it ("Millennium Dawn: Modern Day Mod") left the base game as that layer: the new add-on got its 1-France.txt
+      // beside Millennium Dawn's 1-Central Plateau.txt, a second state 1 in game. Refused here, by the names the form gives (the
+      // mod and its descriptor.mod do not exist yet), before anything is written.
+      if (dependencies.length) {
+        const capState = findStateFile(modRoot, capitalGameRoot, capitalStateId, resolveDependencyRootsByNames(dependencies));
+        if (capState && !capState.inMod) {
+          refuseCopyFromBelow(modRoot, capState.path, `history/states/${capState.filename}`, { declaredNames: dependencies, nameIn: "you typed for the base mod" });
+        }
       }
 
       // Create directories
@@ -22122,6 +25782,41 @@ country_event = {
     }
   });
 
+  /**
+   * ⛔ #a-backup-copy-left-in-the-mod — MOD HEALTH'S ONE ROW FOR THE BACKUP COPIES AN OLDER NOVA LEFT INSIDE THE MOD.
+   *
+   * Nova 1.0.6 and earlier left a copy of each map file it rewrote beside the file, inside the mod, plus the region repair's backup
+   * folder and Remove country's archives (mapData.findLeftoverBackupsInMod lists them, read only). The game reads none of them, the
+   * launcher uploads them to the Workshop with the mod, and Mod Health said nothing: none of its rules looked, and the 1.0.7 notes told
+   * modders to delete them by hand. One row, not one per file: it is one thing to do. Its repair is not a text edit in a file that
+   * exists, so it is in neither fix tier (NO_AUTOFIX in public/modhealth.js). The names come from disk; the message never spells the
+   * ending itself (test-a-backup-must-not-ship-with-the-mod.js). For a Workshop download it says Steam can give a clean copy.
+   */
+  function leftoverBackupCopiesRow(left, isWorkshop) {
+    const n = left.length;
+    const bytes = left.reduce((s, x) => s + (Number(x.bytes) || 0), 0);
+    const size = bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+    const SHOWN = 3;
+    const names = left.slice(0, SHOWN).map((x) => x.rel);
+    const list = n > SHOWN ? `${names.join(", ")} and ${n - SHOWN} more`
+      : names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}` : names[0];
+    const copies = n === 1 ? "1 backup copy" : `${n} backup copies`;
+    // Remove country's archives are the only record of what an older Nova's removal overwrote, and Restore still reads them inside the
+    // mod: moved out by hand, the country is gone from 🏳 Manage countries (the 1.0.8 notes review). The next Remove or Restore carries
+    // them into Nova's store itself (moveRemovalArchivesOutOfMod).
+    const archives = left.some((x) => x.shape === "removal_archive");
+    const message = (isWorkshop ? `This Steam Workshop download holds ${copies} the game never reads (${size}): ${list}.`
+      : `This mod holds ${copies} the game never reads (${size}): ${list}.`)
+      + " Nova 1.0.6 and earlier left copies like these inside the mods it edited."
+      + (isWorkshop ? " Move them out of the mod folder, or unsubscribe and subscribe again to get a clean copy from Steam."
+        : " The game's launcher uploads the whole mod folder, so they go up to the Workshop with your mod. Move them out of the mod folder before you upload it."
+          + (archives ? " Leave Remove country's archives (.nova/removed_countries) where they are if you may want those countries back: Restore in 🏳 Manage countries reads them there, and your next Remove or Restore moves them into Nova's own store, out of the mod." : ""));
+    return {
+      severity: "warning", rule: "backup_copy_in_mod", entityType: "file", entityId: copies, file: left[0].rel,
+      files: left.slice(0, 100).map((x) => x.rel), count: n, bytes, message,
+    };
+  }
+
   // Unified mod index + validation (Roadmap Phase 1). Read-only; safe on any root.
   // Build the Home progress-strip payload for a mod (the expensive full-tree scan + validation). Shared
   // by the request path and the background refresh so they can never drift.
@@ -22131,6 +25826,10 @@ country_event = {
     // every vanilla entity would look "granted/known" and validation would be noise.
     const activeIsGameRoot = gameRoot &&
       path.resolve(modRoot).toLowerCase() === path.resolve(gameRoot).toLowerCase();
+    // …and whether it is a Steam Workshop download: its fixes are offered as anywhere (#a-workshop-download-is-the-users-to-edit),
+    // and the leftover-copies row says Steam can give a clean copy.
+    let isWorkshop = false;
+    try { isWorkshop = !activeIsGameRoot && isUnderAnyRoot(modRoot, workshopContentRoots()); } catch (_) { isWorkshop = false; }
     // Include declared-dependency roots (e.g. Millennium Dawn for an add-on) so references INTO
     // the base mod (add_ideas, set_technology, focus prerequisites, recruit_character, …) are
     // recognized as valid instead of being false-flagged as broken references.
@@ -22163,11 +25862,40 @@ country_event = {
     // thousands of false positives (cross-DLC + dynamically-added content a static
     // scan can't resolve), so suppress problems there and just report the inventory.
     const problems = activeIsGameRoot ? [] : index.problems;
+    // ⛔ #a-backup-copy-left-in-the-mod — the copies an older Nova left inside the mod, as one row (leftoverBackupCopiesRow). Put in
+    // before the dependency rows below, which go in above it: a dependency that names no installed mod stays the first row.
+    if (!activeIsGameRoot) {
+      try {
+        const left = mapData.findLeftoverBackupsInMod(modRoot);
+        if (left.length) problems.unshift(leftoverBackupCopiesRow(left, isWorkshop));
+      } catch (_) { /* a folder Nova could not list is not a reason to fail the scan */ }
+    }
     // #dependency-name-typo-is-silent — report a declared dependency that resolved to nothing. It is the
     // CAUSE of the broken_reference findings below it, so it belongs in the same list rather than in a log
     // nobody reads: without it the modder sees ten "that idea does not exist" errors about ideas that
     // plainly do exist, and no way to connect them to one wrong character in descriptor.mod.
     if (!activeIsGameRoot) {
+      // ⛔ #an-addon-of-an-addon-reads-the-mod-under-it — a mod a dependency depends on, installed but not listed here, is read by
+      // none of Nova's pages (reportUnlistedDependencies). Put in before the rows below, which stay first.
+      try {
+        for (const dep of reportUnlistedDependencies(modRoot)) {
+          problems.unshift({
+            severity: "warning",
+            rule: "dependency_not_listed",
+            entityType: "mod",
+            entityId: dep.name,
+            file: "descriptor.mod",
+            via: dep.via,
+            message: `This mod depends on "${dep.via}", which depends on "${dep.name}", and descriptor.mod does not list "${dep.name}" itself.`
+              + ` Nova reads only the mods a descriptor lists, so what "${dep.name}" adds is missing from Nova's pages, and anything this mod`
+              // #a-new-addon-lists-the-mods-its-base-is-built-on — ABOVE: Nova layers the listed mods in the order listed, the last on top.
+              + ` uses from it is reported below as a broken reference. Add "${dep.name}" to the dependencies in descriptor.mod, above "${dep.via}",`
+              + ` since Nova puts each mod listed over the ones listed above it.`
+              + ` That changes no load order in game: dependencies only order loading, and this mod already loads after "${dep.via}",`
+              + ` which loads after "${dep.name}".`,
+          });
+        }
+      } catch (_) { /* a dependency we could not check is not a reason to fail the scan */ }
       try {
         for (const dep of reportUnresolvedDependencies(modRoot)) {
           problems.unshift({
@@ -22178,18 +25906,32 @@ country_event = {
             file: "descriptor.mod",
             suggestion: dep.suggestion || "",
             message: `descriptor.mod declares a dependency on "${dep.name}", but no installed mod has that name`
-              + (dep.suggestion ? ` — did you mean "${dep.suggestion}"?` : "")
+              // (#a-replace-path-is-named-by-the-descriptor-that-declares-it, LB-3: with no near name the sentence ran on into the next)
+              + (dep.suggestion ? ` — did you mean "${dep.suggestion}"?` : ".")
+              // #a-dependency-in-other-capitals-was-called-resolved — say why a name that reads the same is not the same name
+              + (dep.sameLetters ? ` Nova reads a dependency only under its exact name, capitals and punctuation included.` : "")
               + ` Nova cannot read that mod's content, so anything this mod references from it is reported below as a broken reference.`
               + ` The game itself only uses dependencies to order loading, so it will not complain — which is why this is easy to miss.`,
           });
         }
       } catch (_) { /* a dependency we could not check is not a reason to fail the scan */ }
     }
+    // ⛔ #the-counts-missed-the-servers-own-rows — COUNT THE LIST THAT IS SHOWN, ONCE EVERY ROW IS IN IT. buildModIndex counts the
+    // rows it made; the ones added here after it (dependency_not_found above) were in the list the page renders and in no count, so
+    // a mod whose only problem was an unresolved dependency read "Healthy — No problems detected" in Mod Health's ring, and
+    // "✓ No problems detected" on Home, above the warning card that said otherwise. Counted last, the way buildModIndex counts its
+    // own, so a row added above later is counted with no further change.
     const counts = Object.assign({}, index.counts);
     if (activeIsGameRoot) { counts.problems = 0; counts.errors = 0; counts.warnings = 0; }
+    else {
+      counts.problems = problems.length;
+      counts.errors = problems.filter((p) => p.severity === "error").length;
+      counts.warnings = problems.filter((p) => p.severity === "warning").length;
+    }
     return {
       modRoot,
       isVanilla: Boolean(activeIsGameRoot),
+      isWorkshop,
       counts,
       problems,
       entities: index.entities.map((e) => ({
@@ -22213,10 +25955,26 @@ country_event = {
     });
   }
 
+  /**
+   * ⛔ #a-gone-mod-folder-called-healthy — #phantom-mod-folder ON THE READ SIDE: a check of a mod that is not there checks nothing.
+   *
+   * The write side (checkActiveRootNotGameRoot) refuses a mod folder that is no longer there. The three reads Mod Health makes did
+   * not: a mod folder moved or renamed since it was selected (Mod Health keeps the stored path as "<name> (not detected)" and scans
+   * it) got a mod index with 0 problems — the ring said "Healthy … every reference resolves" — and a map check of the layers below
+   * it, so the crash card said "Good to launch". Each of GET /api/mod/index, /api/map/validate and /api/modhealth/loc-check now
+   * answers this instead, for a folder the request NAMES and that does not exist. A request naming no folder is left as it was.
+   */
+  function modFolderIsGoneMessage(modPath) {
+    return `That mod folder is no longer there: ${modPath}. Nothing was checked. ` +
+      `It was probably moved, renamed or removed since you selected it — pick the mod again from the list.`;
+  }
+
   app.get("/api/mod/index", (req, res) => {
     try {
       const modRoot = (req.query.modPath || "").trim() || getActiveRoot();
       if (!modRoot) throw new Error("No mod selected.");
+      // ⛔ #a-gone-mod-folder-called-healthy — before the caches too: a copy kept for a folder since moved is not its health
+      if ((req.query.modPath || "").trim() && !fs.existsSync(modRoot)) throw new Error(modFolderIsGoneMessage(modRoot));
       // Serve the Home progress strip from cache (warmed on the startup splash) so landing on Home is
       // instant. Mod Health passes ?fresh=1 to force an authoritative, blocking rescan after fixes.
       const fresh = String(req.query.fresh || "") === "1";
@@ -22367,24 +26125,10 @@ country_event = {
   // Every write goes through a backup (copy into BACKUP_DIR) + atomic tmp/rename, never
   // touches the vanilla game dir, and AI output is hard-validated before it is applied.
   app.post("/api/modhealth/fix", express.json(), async (req, res) => {
-    // Back up an existing file into BACKUP_DIR; returns the backup path (or "" if the
-    // file was new / the backup couldn't be written). Same central-backup scheme as /api/save.
-    // #lossy-backup — this read the file as utf8 and wrote the decoded STRING back, so a file that is not
-    // valid UTF-8 had every offending byte replaced by U+FFFD in the "backup" itself. The one artifact that
-    // exists to make a fix reversible was corrupted in exactly the cases a fix is most likely to go wrong.
-    // A backup must be a byte-for-byte copy; the codebase already uses copyFileSync for this elsewhere.
-    // Backs EVERY /api/modhealth/fix path, including the AI in-file fix on .txt scripts.
-    const backupExisting = (absPath, reason) => {
-      if (!fs.existsSync(absPath)) return "";
-      try {
-        fs.mkdirSync(BACKUP_DIR, { recursive: true });
-        const bp = buildBackupPath(absPath, reason);
-        fs.copyFileSync(absPath, bp);
-        pruneBackups(MAX_BACKUP_FILES);
-        return bp;
-      } catch (_) { return ""; }
-    };
-
+    // ⛔ #a-bom-click-took-two-backups — every path of this route backs a file up once, through the writer it writes with
+    // (safeModWrite, directly or inside writeUtf8BomFile), which copies the bytes (#lossy-backup) and hands back the copy it took.
+    // A copy of its own (backupExisting) stood here, taken before that writer's: two copies of the same bytes per click.
+    //
     // #save-route-never-adopted-the-retry — THIS WAS A THIRD COPY of the backup-then-atomic sequence, and
     // it called renameSync once. Its comment said "same pattern as /api/save", which was the problem: it
     // copied the route that had also not adopted the transient-lock ladder, so a momentary antivirus hold
@@ -22461,15 +26205,21 @@ country_event = {
         assertPathNotInGameRoot(target);
         fs.mkdirSync(path.dirname(target), { recursive: true });
 
-        let txt = fs.existsSync(target) ? fs.readFileSync(target, "utf8") : "﻿l_english:\n";
+        // ⛔ #a-card-fix-decoded-a-legacy-localisation-file — NEVER DECODE A FILE THAT CANNOT BE READ BACK BYTE FOR BYTE
+        // (#legacy-encoded-loc-clobbered). This was a bare utf8 read, so a .yml saved in Windows-1252 had every é in it turned
+        // into U+FFFD, written back with a BOM, and reported as "Added localisation name …": the card's Auto-fix destroyed the
+        // accents of every key in the file to add one, while "Fix all" refused the same file ("not valid UTF-8") and left it
+        // byte-identical. readLocalizationTextForWrite is the guard every other localisation write already reads through; its
+        // error says what to do, and the catch at the end of this route hands it back as the card's message.
+        let txt = fs.existsSync(target) ? readLocalizationTextForWrite(target) : "﻿l_english:\n";
         txt = ensureOrRepairLocalizationHeader(txt);
         // One owner for the repair (#fix-all-floods-the-backup-pool) — the batch endpoint applies the very
         // same transform, so a key written by "Fix all" and one written by a single click are identical.
         txt = locUpsertKey(txt, key, readable).text;
 
-        // Backup the loc file (if it existed), then write with BOM via the proven writer.
-        const backupPath = backupExisting(target, "ai-autofix-loc");
-        writeUtf8BomFile(target, txt);
+        // Write with BOM via the proven writer, which backs the file up first: ONE copy. This took a second one of its own
+        // (backupExisting) before the writer's, so one click spent two of the backup pool's 200 places on the same bytes.
+        const backupPath = writeUtf8BomFile(target, txt);
         return res.json({
           ok: true,
           mode: "localization",
@@ -22514,7 +26264,7 @@ country_event = {
         const raw = fs.readFileSync(target);
         const asUtf8 = raw.toString("utf8");
         if (Buffer.compare(Buffer.from(asUtf8, "utf8"), raw) !== 0) {
-          return res.json({ error: "That file is not valid UTF-8. Fix its encoding first (the “Add the BOM” fix converts it), then close the quote." });
+          return res.json({ error: `That file is not valid UTF-8. ${LEGACY_LOC_FILE_ADVICE}, then close the quote.` });
         }
         // One owner for the repair (#fix-all-floods-the-backup-pool): the same pure transform the batch
         // endpoint applies, so the two can never drift. It RE-DERIVES the condition from the text rather
@@ -22550,7 +26300,7 @@ country_event = {
         const raw = fs.readFileSync(target);
         const asUtf8 = raw.toString("utf8");
         if (Buffer.compare(Buffer.from(asUtf8, "utf8"), raw) !== 0) {
-          return res.json({ error: "That file is not valid UTF-8. Fix its encoding first (the “Add the BOM” fix converts it), then remove the duplicate." });
+          return res.json({ error: `That file is not valid UTF-8. ${LEGACY_LOC_FILE_ADVICE}, then remove the duplicate.` });
         }
 
         // One owner for the repair (#fix-all-floods-the-backup-pool): the same pure transform the batch
@@ -22601,17 +26351,34 @@ country_event = {
         // adding the BOM changes nothing else. This is the ordinary case (UTF-8 without BOM).
         const asUtf8 = raw.toString("utf8");
         const isValidUtf8 = Buffer.compare(Buffer.from(asUtf8, "utf8"), raw) === 0;
+        // ⛔ #a-misnamed-loc-file-is-not-loaded — a BOM does not make the game load a file it skips because of its name: this answered
+        // "its names will now load in-game" for Old World Blues' news_events.yml, and Nova's own next scan still called those names
+        // missing. The answer promises that only for a name the game loads, and otherwise says what is left to do (the list's row says
+        // the same, mod-index.js). The list offers no button on such a file now; this is what a click on an older row is told.
+        // #a-rename-that-makes-two-texts-compete — what is left to do is the list's own advice, so not "rename it" for an old copy.
+        const stillNotLoaded = (text) => {
+          if (!locFileNotLoadedByName(rel, text, (n) => fs.existsSync(path.join(path.dirname(target), n)))) return "";
+          const info = [...scanMisnamedLocFiles(modRoot, rel).values()][0]   // that one file, or nothing
+            || locFileNotLoadedByName(rel, text, (n) => fs.existsSync(path.join(path.dirname(target), n)));
+          return ` HOI4 still will not load it, because of its name: a localisation file's name has to end in _l_${info.lang || "<language>"}.yml.`
+            + ` ${locFileNotLoadedAdvice(info)}`;
+        };
 
         if (looksUtf16) {
           // UTF-16 is unambiguous — its BOM says which endianness — so this converts losslessly.
           const decoded = raw[0] === 0xFF
             ? raw.toString("utf16le")
             : (() => { const s = Buffer.from(raw); for (let i = 0; i + 1 < s.length; i += 2) { const t = s[i]; s[i] = s[i + 1]; s[i + 1] = t; } return s.toString("utf16le"); })();
-          const backupPath = backupExisting(target, "ai-autofix-bom");
-          writeUtf8BomFile(target, decoded.replace(/^﻿/, ""));
+          // ⛔ #a-bom-click-took-two-backups — ONE copy: the writer backs the file up (safeModWrite) and hands back the copy it took.
+          // This took one of its own first ("ai-autofix-bom"), so each click spent two of the backup pool's 200 places on the same
+          // bytes, the sibling of the missing-name card's double copy above. The copy kept is the writer's, under the name it always
+          // had ("localisation", as the missing-name card's): a pool name spells out the file's whole path, and the longer reason's
+          // name passes NTFS's 255 characters two characters sooner, so under a deep enough folder it is the copy that fails.
+          const backupPath = writeUtf8BomFile(target, decoded.replace(/^﻿/, ""));
           return res.json({
             ok: true, mode: "bom", file: rel, backupPath,
-            summary: `Converted ${rel} from UTF-16 to UTF-8 with a BOM — HOI4 could not read it as UTF-16, and every character was kept.`,
+            summary: `Converted ${rel} from UTF-16 to UTF-8 with a BOM — HOI4 could not read it as UTF-16, and every character was kept.`
+              + stillNotLoaded(decoded),
           });
         }
 
@@ -22632,14 +26399,33 @@ country_event = {
         if (asUtf8.charCodeAt(0) === 0xFEFF) {
           return res.json({ ok: true, mode: "bom", file: rel, summary: "That file already has a UTF-8 BOM." });
         }
-        const backupPath = backupExisting(target, "ai-autofix-bom");
-        writeUtf8BomFile(target, asUtf8); // strips any stray BOM and writes a clean leading BOM
+        // strips any stray BOM and writes a clean leading BOM, after ONE backup, the writer's, under its own name
+        // (#a-bom-click-took-two-backups)
+        const backupPath = writeUtf8BomFile(target, asUtf8);
+        const notLoaded = stillNotLoaded(asUtf8);
         return res.json({
           ok: true,
           mode: "bom",
           file: rel,
           backupPath,
-          summary: `Re-saved ${rel} as UTF-8 with a BOM — its names will now load in-game.`,
+          summary: notLoaded ? `Re-saved ${rel} as UTF-8 with a BOM.${notLoaded}` : `Re-saved ${rel} as UTF-8 with a BOM — its names will now load in-game.`,
+        });
+      }
+
+      // ⛔ #the-namespace-card-went-to-the-ai — an undeclared event namespace is "Fix all"'s repair, run on this one problem. With no
+      // branch here the card's blue Auto-fix fell through to the AI path below (see addMissingEventNamespaces).
+      if (problem.rule === "event_namespace_undeclared") {
+        const r = addMissingEventNamespaces(modRoot, [problem]).results[0] || { error: "This problem names no event to fix." };
+        if (r.error) return res.json({ error: r.error });
+        const added = (r.namespaces || [])[0];
+        return res.json({
+          ok: true,
+          mode: "add_namespace",
+          file: r.file,
+          namespaces: r.namespaces || [],
+          summary: added
+            ? `Added "add_namespace = ${added}" at the top of ${r.file}, so HOI4 registers its events.`
+            : `${r.file} already declares that namespace, so nothing was changed. Rescan to refresh.`,
         });
       }
 
@@ -22666,7 +26452,15 @@ country_event = {
         return res.json({ error: "File not found in the mod: " + relFile });
       }
 
-      const original = fs.readFileSync(absFile, "utf8");
+      // ⛔ #an-ai-fix-decoded-a-legacy-file — the guard every deterministic fix above already has: a file that does not read back
+      // byte for byte as UTF-8 is not handed to the model. Each byte the decoder cannot read became U+FFFD in the prompt, the model
+      // answered with that text, and every gate below compares its answer with the same decoded copy, so the write put "�" over
+      // every accented character in the file, not only on the line the fix was for. Refused before any request leaves Nova.
+      const originalBytes = fs.readFileSync(absFile);
+      const original = originalBytes.toString("utf8");
+      if (!Buffer.from(original, "utf8").equals(originalBytes)) {
+        return res.json({ error: `${relFile} is not valid UTF-8, so Nova will not hand it to the AI: every character it cannot read would come back as "�" and be written into the file. Re-save it as UTF-8 in your editor, then try again, or fix this one by hand. Nothing was changed.` });
+      }
       if (original.length > 120000) {
         return res.json({ error: `File is too large for automatic AI fixing (${Math.round(original.length / 1024)} KB). Please edit it manually to stay safe.` });
       }
@@ -22706,6 +26500,7 @@ Return the complete corrected file content now.`;
       const modelsToTry = (await getGeminiModels(apiKey)).map(geminiGenerateUrl);
       let lastError = null;
       let fixedRaw = null;
+      let fixedFinish = "";
       for (const baseUrl of modelsToTry) {
         const controller = new AbortController();
         const timeoutId = setTimeout(() => { try { controller.abort(); } catch (_) {} }, 30000);
@@ -22725,6 +26520,7 @@ Return the complete corrected file content now.`;
           if (data.candidates && data.candidates[0] && data.candidates[0].content &&
               data.candidates[0].content.parts && data.candidates[0].content.parts[0]) {
             fixedRaw = data.candidates[0].content.parts[0].text;
+            fixedFinish = String(data.candidates[0].finishReason || data.candidates[0].finish_reason || "");
             break;
           }
           lastError = "The AI returned no usable content (it may have been blocked for safety).";
@@ -22737,9 +26533,59 @@ Return the complete corrected file content now.`;
       if (fixedRaw == null) {
         return res.json({ error: lastError || "All AI models failed to respond. Please try again." });
       }
+      // ⛔ #an-ai-fix-the-model-did-not-finish — an answer the model stopped early (MAX_TOKENS) or that was filtered (SAFETY,
+      // RECITATION, …) is not the whole file, however whole it looks. This took parts[0].text and never read finishReason, so an
+      // answer that dropped the file's last event and said MAX_TOKENS was written as "AI applied a minimal fix". /api/ai/logic
+      // refuses such an answer; so does this, before any check below can pass it.
+      // (An answer with no finishReason at all is taken as finished, as /api/ai/logic takes it. "block" covers BLOCKLIST too, which
+      // was described as "did not finish (it stopped with "BLOCKLIST")"; it was refused all the same.)
+      if (fixedFinish && !/^stop$/i.test(fixedFinish)) {
+        const how = /max_tokens|length/i.test(fixedFinish) ? "was cut off before the end of the file"
+          : /safety|block|recitation|prohibited|spii/i.test(fixedFinish) ? "was blocked by the AI's own filter"
+          : `did not finish (it stopped with "${fixedFinish}")`;
+        return res.json({ error: `The AI's answer ${how}, so it is not the whole file. Nothing was changed. Try again, or fix this one by hand.` });
+      }
 
-      // Strip any stray markdown fences; normalize newlines and the trailing newline.
-      let fixed = fixedRaw.replace(/```[a-z]*\n?/gi, "").replace(/```/g, "");
+      // ⛔ #an-ai-fix-writes-only-its-fenced-file — AN ANSWER THAT HOLDS A FENCED BLOCK IS WRITTEN AS THAT BLOCK'S CONTENT ONLY.
+      // Only the ``` lines used to be taken out, so the sentence a model writes around the file went into the mod's file with it:
+      // "Here is the corrected file:\n```txt\n<file>\n```" was written with that sentence as the file's first line, above
+      // add_namespace, and near the top of a file the one-place check below lets such a line through. So the lines between the
+      // opening fence line and the closing one are the file (an opening fence with no closing one runs to the end; a lone fence
+      // line with nothing after it closes what is before it), and what is outside them is dropped, the opening line's tag with
+      // it ("```hoi4" left a "4" above the file). More than one block is not one file: refused. An answer with no fence line is
+      // taken as before.
+      // …and a fence at the END of a line is a fence too. A model echoing a file with no line break at its end closes the block on
+      // the file's last line ("}```"), and one may open it after its sentence ("Here is the corrected file: ```"). Read only at the
+      // start of a line, "}```" was written into the mod as its last line, or the block ran on to the end of the answer and a fix
+      // far from the end was refused as changing the file in more than one place; 1.0.7 wrote both exactly as the fix. So the words
+      // before such a ``` keep their line and the ``` is a fence line of its own. A closing fence written twice closes the block once.
+      // ONE fence with words on both sides of it is not guessed at: "<file>\n```\nI changed …" was taken as an opening fence and that
+      // sentence alone was written over a small file.
+      const replyLines = [];
+      for (const l of String(fixedRaw).split("\n")) {
+        const glued = /^(?![ \t]*```)(.*?)```[ \t\r]*$/.exec(l);
+        if (glued) replyLines.push(glued[1], "```");
+        else replyLines.push(l);
+      }
+      const allBlank = (ls) => ls.every((l) => !l.trim());
+      const fenceAt = [];
+      replyLines.forEach((l, i) => { if (/^[ \t]*```/.test(l)) fenceAt.push(i); });
+      while (fenceAt.length > 2 && replyLines.slice(fenceAt[fenceAt.length - 2] + 1).every((l) => !l.trim() || /^[ \t]*```[ \t\r]*$/.test(l))) fenceAt.pop();
+      let fixed;
+      if (!fenceAt.length) {
+        fixed = fixedRaw.replace(/```[a-z]*\n?/gi, "").replace(/```/g, "");
+      } else if (fenceAt.length > 2) {
+        return res.json({ error: "The AI's answer holds more than one block of code, so it is not one whole file. Nothing was changed. Try again, or fix this one by hand." });
+      } else if (fenceAt.length === 2) {
+        fixed = replyLines.slice(fenceAt[0] + 1, fenceAt[1]).join("\n");
+      } else if (allBlank(replyLines.slice(fenceAt[0] + 1))) {
+        fixed = replyLines.slice(0, fenceAt[0]).join("\n");
+      } else if (allBlank(replyLines.slice(0, fenceAt[0]))) {
+        fixed = replyLines.slice(fenceAt[0] + 1).join("\n");
+      } else {
+        return res.json({ error: "The AI's answer has words both before and after its one code fence, so Nova cannot tell which part is the file. Nothing was changed. Try again, or fix this one by hand." });
+      }
+      // Normalize newlines and the trailing newline.
       fixed = fixed.replace(/\r\n/g, "\n").replace(/\s+$/, "") + "\n";
       const originalNorm = original.replace(/\r\n/g, "\n");
 
@@ -22794,6 +26640,58 @@ Return the complete corrected file content now.`;
             + `far more than the one-line change this fix is meant to make — anything over ${maxDelta.toLocaleString()} bytes is refused. `
             + `Nothing was changed. Please fix this one manually.`,
         });
+      }
+      // ⛔ #an-ai-fix-changed-more-than-one-place — …AND THE ANSWER MUST DIFFER FROM THE FILE IN ONE PLACE, NOT ONLY BY A SMALL NET SIZE.
+      //
+      // Every gate above passed an answer that fixed the problem AND dropped an event, every comment of the file or every accent in
+      // it, or changed a value far from the problem: each stays within the size budget and balances its braces. It was written and
+      // reported as "AI applied a minimal fix" (reproduced through this route on a copy of the base game's events/Britain.txt, the
+      // model stood in for). So both texts are compared with a leading BOM, the line-ending style, indentation, trailing blanks and
+      // blank lines set aside (a model that drops the BOM or trailing blanks still made one fix), and what lies between their common
+      // start and their common end may be no wider than the size gate's own budget, on either side. A fix is one place; a second
+      // change far from it widens that window to everything between the two.
+      //
+      // ⛔ #an-ai-fix-joined-a-line-to-a-comment — A LINE BREAK IS NOT SPACING. A `#` comment runs to the end of its line, in a script
+      // file and a localisation file alike, so an answer that pulls a statement up onto the comment line above it comments that
+      // statement out, and one that splits a comment turns its words into code. This squashed every run of whitespace, line breaks
+      // too, to one space, and saw neither: the fix plus every event's `fire_only_once = yes` pulled up onto its note line was written
+      // as "AI applied a minimal fix" with none of them left as code, and so was a note split in two far from the fix. Now a run of
+      // whitespace that holds a line break counts as one line break, and any other run as one space. Measured read-only on 3,617 real
+      // files (base game, Millennium Dawn, Old World Blues, The Road to 56): a one-place change with the BOM dropped, trailing blanks
+      // stripped, blank lines dropped or doubled, LF for CRLF, or the indentation changed stays within the budget in every one.
+      {
+        const squash = (t) => String(t).replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").replace(/[^\S\n]+/g, " ").replace(/ ?\n[ \n]*/g, "\n").trim();
+        const was = squash(originalNorm), now = squash(fixed);
+        const lim = Math.min(was.length, now.length);
+        let head = 0;
+        while (head < lim && was.charCodeAt(head) === now.charCodeAt(head)) head++;
+        let tail = 0;
+        while (tail < lim - head && was.charCodeAt(was.length - 1 - tail) === now.charCodeAt(now.length - 1 - tail)) tail++;
+        const span = Math.max(was.length - head - tail, now.length - head - tail);
+        if (span > maxDelta) {
+          return res.json({
+            error: `The AI's answer changed the file in more than one place, not just the one problem: what it changed runs over `
+              + `${span.toLocaleString()} characters, and one fix may change at most ${maxDelta.toLocaleString()}. Nothing was changed. `
+              + `Please fix this one by hand.`,
+          });
+        }
+      }
+
+      // ⛔ #an-ai-answer-that-is-not-the-file — …AND THE ANSWER MUST STILL BE THE FILE. Every gate above measures against a budget of
+      // at least 1,500 characters, so on a smaller file they passed an answer that is not the file at all: "I could not fix this one
+      // safely." was written as the whole of a 475-character events file and reported as "AI applied a minimal fix". A fix in one
+      // place keeps nearly every line of the file, so an answer that keeps fewer than half of the file's lines (each compared with its
+      // indentation and trailing blanks set aside, blank lines not counted) is refused. Asked last, so every refusal above keeps its words.
+      {
+        const linesOf = (t) => String(t).replace(/^\uFEFF/, "").split("\n").map((l) => l.trim()).filter(Boolean);
+        const was = linesOf(originalNorm), now = new Set(linesOf(fixed));
+        const kept = was.filter((l) => now.has(l)).length;
+        if (was.length && kept * 2 < was.length) {
+          return res.json({
+            error: `The AI's answer keeps only ${kept} of the file's ${was.length} lines, so it is not the file with one fix in it. `
+              + `Nothing was changed. Try again, or fix this one by hand.`,
+          });
+        }
       }
 
       // Safe write: backs up the original first, then atomic tmp/rename.
@@ -22923,75 +26821,46 @@ Return the complete corrected file content now.`;
   });
 
   // Copy the GENERIC focus tree into the mod as a starting point (replaces the old "starter tree",
-  // which made an empty file). Prefers the mod's OWN generic tree if it ships one, else copies the
-  // vanilla generic tree. Vanilla is never written to.
+  // which made an empty file): the tree the countries of this mod fall back to, from whichever layer it
+  // loads from. Nothing outside the mod is ever written.
   app.post("/api/mod/copy-generic-focus-tree", (req, res) => {
     try {
       const modPath = String(req.body.modPath || "").trim();
       if (!modPath || !path.isAbsolute(modPath)) throw new Error("Missing or invalid mod path.");
       if (!fs.existsSync(modPath) || !fs.statSync(modPath).isDirectory()) throw new Error("Mod path does not exist.");
       checkActiveRootNotGameRoot(modPath);
-      const gameRoot = resolveHoi4GameRoot();
-
-      const findGeneric = (root) => {
-        if (!root) return "";
-        const dir = path.join(root, "common", "national_focus");
-        if (!fs.existsSync(dir)) return "";
-        let files = [];
-        try { files = fs.readdirSync(dir).filter((f) => f.toLowerCase().endsWith(".txt")); } catch (_) { return ""; }
-        const byName = files.find((f) => f.toLowerCase() === "generic.txt");
-        if (byName) return path.join(dir, byName);
-        for (const f of files) {
-          try { if (/focus_tree\s*=\s*\{[\s\S]*?\bid\s*=\s*generic\b/.test(fs.readFileSync(path.join(dir, f), "utf8"))) return path.join(dir, f); } catch (_) {}
-        }
-        return "";
-      };
 
       // #copy-generic-skips-the-base-mod — COPY THE TREE THE GAME ACTUALLY LOADS.
       //
       // This looked in the active mod, then jumped straight to vanilla. The mods in between — the ones an
       // add-on DEPENDS on — were never searched, and because getActiveRoots was never called with the
-      // directory, replace_path was never consulted either.
+      // directory, replace_path was never consulted either. So an add-on to a total conversion that replaces
+      // common/national_focus and ships its own 114-focus generic.txt was handed VANILLA's 56-focus tree.
       //
-      // So an add-on to a total conversion that replaces common/national_focus and ships its own 114-focus
-      // generic.txt was handed VANILLA's 56-focus tree, reported as "the vanilla generic focus tree". Of
-      // the seeded tree's 15 add_ideas tokens, 14 are defined nowhere in that conversion (which replaces
-      // common/ideas too) — militarism_focus, liberty_ethos_focus, volunteer_corps_focus and the rest. Only
-      // neutrality_idea resolves. Those focuses complete and grant nothing.
-      //
-      // sourceRoot also feeds getLocalizationMap, so the names carried across were vanilla's as well.
-      //
-      // Nova already knew the right answer elsewhere: in the same server process, for the same modPath,
-      // /api/focus/country-trees reports the base mod's generic.txt as generic:true / isDefault:true and
-      // vanilla's as absent. Search the same roots it does, nearest first.
-      let source = "";
-      let sourceRoot = "";
-      let copiedFrom = "";
-      {
-        let roots = [];
-        try { roots = getActiveRoots(modPath, "common/national_focus") || []; } catch (_) { roots = []; }
-        // getActiveRoots returns base-first; the NEAREST root wins, so walk it backwards.
-        const ordered = roots.slice().reverse();
-        if (!ordered.length) ordered.push(modPath, gameRoot);
-        for (const r of ordered) {
-          if (!r) continue;
-          const hit = findGeneric(r);
-          if (!hit) continue;
-          source = hit;
-          sourceRoot = r;
-          copiedFrom = path.resolve(r) === path.resolve(modPath || "")
-            ? "this mod's generic focus tree"
-            : (gameRoot && path.resolve(r) === path.resolve(gameRoot)
-                ? "the vanilla generic focus tree"
-                : `the generic focus tree from ${path.basename(r)}`);
-          break;
+      // ⛔ #a-country-gets-its-own-tree (S8) — …AND FIND IT BY THE RULE THE GAME USES, NOT BY ITS NAME. It then looked for a file
+      // called generic.txt, or one whose text held `id = generic`, and Millennium Dawn's is neither: generic_focus in
+      // 00_generic.txt, `country = { factor = 2 }`. So an MD add-on was handed vanilla's tree, which MD's replace_path does not even
+      // load. The tree is the one the focus page's list calls the generic tree (buildFocusTreeList: the tree the most countries of
+      // this mod fall back to), or — a mod no country loads with — the one a country no rule names would get.
+      let pick = null;
+      try { pick = buildFocusTreeList(modPath).generic[0] || null; } catch (_) { pick = null; }
+      if (!pick) {
+        const scan = scanFocusTreesForCountryChoice(modPath);
+        const d = decideFocusTreeIndex(scan, "", "");
+        if (d.idx >= 0 && (d.kind === "generic" || d.kind === "shared")) {
+          const t = scan.trees[d.idx];
+          pick = { treeId: t.treeId, relPath: t.rel, file: t.file, layer: t.layer, sourceName: t.sourceName };
         }
       }
-      if (!source) throw new Error(`Couldn't find a generic focus tree to copy. ${gameFolderRetryHint()}`);
-
+      if (!pick || !pick.file) throw new Error(`Couldn't find a generic focus tree to copy. ${gameFolderRetryHint()}`);
+      const source = pick.file;
+      const copiedFrom = pick.layer === "mod"
+        ? "this mod's generic focus tree"
+        : (pick.layer === "base" ? "the vanilla generic focus tree" : `the generic focus tree from ${pick.sourceName}`);
       const content = fs.readFileSync(source, "utf8");
+      const idx = treeCopyLayerIndex(modPath);   // every id, tree id and path of every layer (S4)
+
       const commonDir = path.join(modPath, "common", "national_focus");
-      fs.mkdirSync(commonDir, { recursive: true });
       // Optional caller-chosen file name. Sanitized to a safe basename so it can't escape the folder.
       const rawName = String(req.body.fileName || "").trim();
       let focusTreePath;
@@ -23002,11 +26871,13 @@ Return the complete corrected file content now.`;
           throw new Error(`A focus tree file named "${safe}.txt" already exists in this mod — choose a different name.`);
         }
       } else {
+        // a name no layer has: an automatic name must never take over a file of the base game's or a dependency's
         const modName = path.basename(modPath).replace(/[^a-zA-Z0-9_-]/g, "") || "custom";
         focusTreePath = path.join(commonDir, `${modName}_focus_tree.txt`);
         let n = 2;
-        while (fs.existsSync(focusTreePath)) { focusTreePath = path.join(commonDir, `${modName}_focus_tree_${n}.txt`); n++; }
+        while (fs.existsSync(focusTreePath) || idx.hasRel(`common/national_focus/${path.basename(focusTreePath)}`)) { focusTreePath = path.join(commonDir, `${modName}_focus_tree_${n}.txt`); n++; }
       }
+      const relTree = `common/national_focus/${path.basename(focusTreePath)}`;
       // #focus-tree-name-shadows-a-base-file — SAY WHEN A NAME TAKES OVER SOMEONE ELSE'S FILE.
       //
       // HOI4 loads only the LAST copy of a common/ file at a given relative path, so naming a new tree
@@ -23055,98 +26926,70 @@ Return the complete corrected file content now.`;
       // ids and 21,503 Millennium Dawn ones — not one starts with a digit, while 45 carry an INTERIOR
       // hyphen, so it really is only the first character that matters.
       const legalId = (s) => (/^[A-Za-z]/.test(s) ? s : `focus_${s}`);
-      const newTreeId = legalId(base);
-      // #starter-tree-duplicate-ids — the point of this prefix is to give each copy its OWN focus ids, but it
-      // stripped the `_2`/`_3` the auto-name loop above had just added, so every auto-named copy got the same
-      // prefix and therefore the same 56 focus ids. Focus ids are globally unique in HOI4, so the second tree
-      // collided with the first — the very failure the comment above says this code fixed for the verbatim
-      // copy. The tree_id was fine; only the focus ids collided, which is why it looked like it worked.
-      //
-      // Reachable from the UI twice over: the empty-mod overlay's "Create Starter Tree" sends no fileName at
-      // all, and "+ New Tree" sends "" when the name box is left blank.
-      //
-      // Strip the boilerplate `_focus_tree` suffix but KEEP any trailing number, which is the only thing
-      // distinguishing one auto-named copy from the next.
-      // #starter-tree-duplicate-ids — the prefix was a name-SHAPE guess with no uniqueness check, so
-      // `alpha.txt` and `alpha_focus.txt` both reduce to `alpha` and every focus in the second copy gets an
-      // id the first one already owns. Focus ids are GLOBALLY unique in HOI4, so the second tree's focuses
-      // are simply dead — and because the localisation keys ARE the focus ids, both trees also fight over
-      // the same loc entries. The `_focus` suffix is the dominant convention in Millennium Dawn, so a modder
-      // copying the generic tree twice hits this on ordinary names.
-      //
-      // Keep the cosmetic strip as the FIRST candidate so ordinary names still read well, then verify the
-      // ids it would actually produce are free, and fall back if they are not.
-      const takenIds = new Set();
-      try {
-        for (const rel of listFocusTxtRelativePathsUnderMod(modPath)) {
-          const abs = path.join(modPath, rel);
-          if (path.resolve(abs) === path.resolve(focusTreePath)) continue; // the file we are about to write
-          let t = "";
-          try { t = fs.readFileSync(abs, "utf8"); } catch (_) { continue; }
-          const scan = t.replace(/#[^\n]*/g, (c) => " ".repeat(c.length));
-          for (const im of scan.matchAll(/(?:^|\n)[ \t]*id[ \t]*=[ \t]*([A-Za-z0-9_]+)/g)) takenIds.add(im[1]);
-        }
-      } catch (_) { /* best-effort: a read failure must not block the copy */ }
-
+      // ⛔ #a-country-gets-its-own-tree (S8) — the tree id must be free in EVERY layer (HOI4 keeps one of two trees that share one).
+      let newTreeId = legalId(base);
+      for (let n = 2; n < 100 && idx.treeIds.has(newTreeId); n++) newTreeId = `${legalId(base)}_${n}`;
+      // #starter-tree-duplicate-ids — the prefix is what gives each copy its OWN focus ids, and focus ids are
+      // GLOBALLY unique in HOI4: two copies (or a copy and the tree it came from) sharing one leave one of
+      // them dead, and both fighting over its localisation key. The cosmetic strip of `_focus_tree` comes
+      // first so ordinary names read well, the trailing number the auto-name loop added is KEPT (it is the
+      // only thing telling one auto-named copy from the next), and each candidate is checked against every
+      // id the copy would actually make — in every layer, not only the mod (#a-country-gets-its-own-tree).
       const strippedPrefix = base.replace(/_?focus(?:_tree)?(_\d+)?$/i, (_m, num) => num || "") || base;
-      // Over-collecting ids (a stray `id =` inside some other block) only makes this more conservative — it
-      // falls back to a longer prefix, which is never wrong, just less pretty.
-      // #focus-tree-id-leading-digit — the TREE id was made legal above and the ids of the focuses INSIDE it
-      // were not, because this prefix is derived from the raw file name. A tree named `1936` therefore wrote
-      // `1936_SWE_defense_act` and friends: the tree loaded and every focus in it was thrown away. One
-      // play-test error.log carried 168 of these from three such trees. Same rule, same place, both halves.
       const prefixCandidates = [...new Set([
         strippedPrefix,
         base,
         ...Array.from({ length: 48 }, (_x, i) => `${base}_${i + 2}`),
       ].map(legalId))];
-      let prefix = legalId(strippedPrefix);
-      let renamed = null;
+      const where = findFocusTreeBlock(content, pick.treeId);
+      if (!where) throw new Error(`${path.basename(source)} holds no focus tree with the id ${pick.treeId}.`);
+      const masked = maskPdxNonCode(content.slice(where.open, where.close) + "}");
+      const ownIds = focusTreeOwnFocusIds(masked);
+      const links = focusTreeOwnFocusesAndLinks(masked).links;
+      let prefix = prefixCandidates[0];
       for (const cand of prefixCandidates) {
-        const attempt = renameFocusTreeIdentity(content, newTreeId, cand);
-        const clash = [...attempt.renames.values()].some((v) => v !== newTreeId && takenIds.has(v));
         prefix = cand;
-        renamed = attempt;
-        if (!clash) break;
+        if (!ownIds.some((id) => idx.focusIds.has(`${cand}_${id}`))) break;
       }
-      // The generic tree is the DEFAULT one, and the wiki is explicit that there must be "one total
-      // default focus tree, no more, no less" — so a copy of it must not silently become a second.
-      // It starts unassigned (score 0, picked by nobody) until the owner dialog gives it a country.
-      let text = setFocusTreeOwnership(renamed.text, { treeId: newTreeId, isDefault: false });
-      text = text.replace(/(^|\n)([ \t]*)country\s*=\s*\{[^{}]*\}/, `$1$2country = { factor = 0 }`);
-      safeModWrite(focusTreePath, text, "focus-tree-copy"); // #raw-write-skips-the-lock-retry
-
-      // Carry the localisation over, or every renamed focus renders as its raw id in game.
-      let locWritten = 0, locFile = "";
+      // ⛔ #a-country-gets-its-own-tree (S8) — THROUGH THE ONE COPIER (S4): only the tree's block, the marker, the file's own line
+      // ending, the country block replaced WHOLE by `country = { factor = 0 }` (this matched `country = { … }` with no brace inside,
+      // so a rule with a modifier in it was skipped and the copy kept scoring for every country the generic tree reaches), `default =
+      // no` (there must be "one total default focus tree, no more, no less"), and EVERY shared link kept: it is a new tree for the owner
+      // dialog to give to a country, not a country's own copy.
+      const model = buildSharedFocusModel(sharedFocusFileTexts(modPath));
+      const copy = buildCountryTreeCopy(content, {
+        sourceTreeId: pick.treeId, tag: "", newTreeId, prefix: `${prefix}_`, keepRoots: links, eol: treeCopyEolOf(content),
+        marker: novaTreeCopyMarker({ sourceTreeId: pick.treeId, sourceRel: pick.relPath, date: localDateYmd() }),
+        sharedRootsOf: (id) => (model.defs.has(id) ? model.rootsOf(id) : null),
+      });
       try {
-        const loc = getLocalizationMap(sourceRoot);
-        const entries = [];
-        for (const [oldId, newId] of renamed.renames) {
-          if (newId === newTreeId) continue; // the tree id itself isn't localised
-          const nm = loc && loc.names ? loc.names[oldId] : "";
-          // `descriptions` is keyed by the FULL loc key, so the lookup is `<id>_desc`, not `<id>`.
-          const ds = loc && loc.descriptions ? loc.descriptions[`${oldId}_desc`] : "";
-          if (nm) entries.push({ key: newId, value: nm });
-          if (ds) entries.push({ key: `${newId}_desc`, value: ds });
-        }
-        if (entries.length) {
-          // #loc-file-clobbered — this named the file after the tree (`germany.txt` → germany_l_english.yml)
-          // and truncated it, so making a focus tree for a country deleted that country's existing names.
-          locFile = path.join(modPath, "localisation", "english", `${base}_l_english.yml`);
-          locWritten = upsertLocalizationLines(locFile, entries, "copy-generic-focus-tree");
-        }
-      } catch (_) { /* the tree is still valid without loc; names just show as ids */ }
+        if (copy.copyFocuses !== copy.ownFocuses) throw new Error(`the copy came out with ${copy.copyFocuses} focuses where ${pick.treeId} has ${copy.ownFocuses}`);
+        assertTreeCopyNamesFree(idx, { renames: copy.renames, treeId: newTreeId, relPath: "" });
+      } catch (e) { throw new Error(`Nothing was written: ${e.message}.`); }
+      // Carry the localisation over, or every renamed focus renders as its raw id in game — into files of the copy's own (S4), never
+      // into a file of the modder's (#loc-file-clobbered), loc first and the tree last, all or nothing.
+      const locFiles = treeCopyLocFiles(modPath, idx, { sourceFile: source, sourceTreeId: pick.treeId, ownIds, renames: copy.renames, newTreeId, relTree, eol: copy.eol });
+      const written = writeNewModFilesOrTakeBack(modPath, [
+        ...locFiles.map((f) => ({ relPath: f.relPath, content: f.content, loc: true })),
+        { relPath: relTree, content: copy.text, loc: false },
+      ], "focus-tree-copy");
+      dropFocusTreeCaches();
+      const englishLoc = locFiles.find((f) => f.lang === "english") || null;
 
       res.json({
         ok: true, modRoot: modPath, focusTreePath, copiedFrom,
         // Repairing the name behind the user's back is how this stayed invisible for so long: say it.
         idNote: newTreeId === base
           ? ""
-          : `The ids are "${newTreeId}…" rather than "${base}…" — HOI4 refuses a name starting with a ` +
-            `number or a dash and would have dropped every focus in the tree. The file name is unchanged.`,
+          : (legalId(base) === base
+            ? `The tree's id is "${newTreeId}" rather than "${base}": a tree with that id already loads with this mod, and HOI4 keeps only one of two trees that share one. The file name is unchanged.`
+            : `The ids are "${newTreeId}…" rather than "${base}…" — HOI4 refuses a name starting with a ` +
+              `number or a dash and would have dropped every focus in the tree. The file name is unchanged.`),
         shadowNote, // #focus-tree-name-shadows-a-base-file — surfaced by the client alongside idNote
-        treeId: newTreeId, renamedFocuses: renamed.renames.size - 1, locWritten,
-        locFile: locFile ? path.relative(modPath, locFile).replace(/\\/g, "/") : "",
+        note: `This is a new tree for you to give to a country with “Which country uses this”: no country starts with it yet. ` +
+          (links.length ? `It keeps the ${links.length === 1 ? "one shared tree" : `${links.length} shared trees`} ${pick.treeId} links.` : `${pick.treeId} links no shared trees, and neither does the copy.`),
+        treeId: newTreeId, renamedFocuses: copy.renames.size, locWritten: englishLoc ? englishLoc.entries : 0,
+        locFile: englishLoc ? englishLoc.relPath : "", locFiles: locFiles.map((f) => f.relPath), written,
       });
     } catch (err) {
       res.status(400).json({ error: err.message });
@@ -23443,13 +27286,16 @@ Return the complete corrected file content now.`;
               try {
                 const content = fs.readFileSync(path.join(dir, f), "utf8");
                 if (parseContinuousFocusPalettes(content).length) {
+                  // ⛔ #a-copy-needs-the-mod-it-is-copied-over — the base game's palette file, copied into an add-on whose base mod Nova
+                  // cannot see, replaces that mod's file of the same name in game (Millennium Dawn ships its own generic.txt)
+                  refuseCopyFromBelow(modRoot, path.join(dir, f), `common/continuous_focus/${f}`);
                   fs.mkdirSync(cfDir, { recursive: true });
                   fileName = f;
                   safeModWrite(path.join(cfDir, fileName), content, "continuous-focus"); // #raw-write-skips-the-lock-retry
                   seeded = true;
                   break;
                 }
-              } catch (_) {}
+              } catch (e) { if (e && e.refused) throw e; }   // (a refusal is the answer; it must not fall through to a fresh palette)
             }
             if (seeded) break;
           }
@@ -23465,7 +27311,6 @@ Return the complete corrected file content now.`;
       if (!/^[A-Za-z0-9_][A-Za-z0-9_.\- ]*\.txt$/i.test(fileName)) throw new Error("Invalid palette file name.");
       const abs = path.join(cfDir, fileName);
       if (!fs.existsSync(abs)) {
-        fs.mkdirSync(cfDir, { recursive: true });
         const pid = paletteId || "generic_focus";
         const pos = req.body.position || { x: 50, y: 1000 };
         // #cf-palette-shadows-base — SEED from the inherited palette of the same name before writing.
@@ -23479,16 +27324,19 @@ Return the complete corrected file content now.`;
         //
         // The `if (!fileName)` branch above already materialises the inherited palette; it just never runs
         // when the client names a file, which it always does once the panel has rendered anything.
-        let seededText = null;
+        let seededText = null, seededFrom = "";
         try {
           const baseRoots = getActiveRoots(modRoot, "common/continuous_focus").filter((r) => path.resolve(r) !== path.resolve(modRoot)).reverse();
           for (const root of baseRoots) {
             const cand = path.join(root, "common", "continuous_focus", fileName);
             if (!fs.existsSync(cand)) continue;
             const content = fs.readFileSync(cand, "utf8");
-            if (parseContinuousFocusPalettes(content).length) { seededText = content; break; }
+            if (parseContinuousFocusPalettes(content).length) { seededText = content; seededFrom = cand; break; }
           }
         } catch (_) { seededText = null; }
+        // ⛔ #a-copy-needs-the-mod-it-is-copied-over — the same copy, by the name the panel sends; refused before the folder is made
+        if (seededText !== null) refuseCopyFromBelow(modRoot, seededFrom, `common/continuous_focus/${fileName}`);
+        fs.mkdirSync(cfDir, { recursive: true });
         // #cf-two-default-palettes — only claim `default = yes` if the mod does not already have a default
         // palette. This is the create-a-second-file path, which is exactly where a second default appears.
         let modAlreadyHasDefault = false;
@@ -23568,10 +27416,9 @@ Return the complete corrected file content now.`;
       if (req.body.treeId != null && String(req.body.treeId).trim()) opts.treeId = String(req.body.treeId).trim();
       const original = fs.readFileSync(abs, "utf8");
       const updated = setFocusTreeContinuousPosition(original, opts);
-      if (updated !== original) {
-        try { const bp = buildBackupPath(abs, "continuous-focus-position"); fs.writeFileSync(bp, original, "utf8"); pruneBackups(); } catch (_) {}
-        safeModWrite(abs, updated, "continuous-focus-position");
-      }
+      // ⛔ #a-tree-write-backs-the-file-up-once — safeModWrite's copy is the backup. A second one was written here first, decoded and
+      // re-encoded as UTF-8 (#backup-decoded-and-re-encoded), so every move took two of the pool's places.
+      if (updated !== original) safeModWrite(abs, updated, "continuous-focus-position");
       res.json({ ok: true, x: Math.round(x), y: Math.round(y), file: path.relative(modPath, abs).replace(/\\/g, "/") });
     } catch (err) {
       res.status(400).json({ ok: false, error: err.message || String(err) });
@@ -23581,40 +27428,174 @@ Return the complete corrected file content now.`;
   // Resolve the shared-focus sub-trees a loaded focus_tree inherits (EU/Gulf/… branches it pulls in via
   // `shared_focus = <id>`), so the editor can DISPLAY them read-only. Scans national_focus across the
   // mod + its deps + vanilla, applies the country's per-focus offset.
+  // Every national_focus file the shared-focus readers read, as [{ file: its basename, rel, root, text }], highest priority first.
+  // The one walk /api/focus/shared, /api/focus/shared-available and the link warnings share.
+  function sharedFocusFileTexts(modRoot) {
+    const fileTexts = [];
+    const seen = new Set();
+    // #replace-path-common-national-focus — getActiveRoots consults chainReplacesPath only when it is GIVEN A SUBPATH. Called
+    // bare it always returns the game root as well, so a mod declaring replace_path = "common/national_focus",
+    // where the game loads NOTHING from earlier roots, was still offered
+    // vanilla's shared-focus groups (7 -> 7 before, 0 after).
+    // Measured with two mods identical but for that one descriptor line. Same family as #replace-path.
+    // #shared-focus-basename-first-wins — HIGHEST PRIORITY ROOT FIRST.
+    // getActiveRoots returns [gameRoot, ...deps, modRoot]: LOAD order, lowest priority first. Keeping
+    // the first basename therefore kept VANILLA's file, while HOI4 replaces a same-path common/ file
+    // wholesale with the mod's. A mod shipping its own baltic_shared.txt was shown vanilla's 60 groups
+    // instead of its own 2 — every one of them a group the game would not load, and its own invisible.
+    for (const root of [...getActiveRoots(modRoot, "common/national_focus")].reverse()) {
+      let rels = [];
+      try { rels = listFocusTxtRelativePathsUnderMod(root); } catch (_) { continue; }
+      for (const rel of rels) {
+        const name = rel.split("/").pop();
+        if (seen.has(name)) continue; // mod overrides vanilla by same filename
+        seen.add(name);
+        try { fileTexts.push({ file: name, rel, root, text: fs.readFileSync(path.join(root, rel), "utf8") }); } catch (_) {}
+      }
+    }
+    return fileTexts;
+  }
+
+  // ⛔ #a-lower-layer-file-is-viewed-not-adopted — a national_focus file by its path relative to a layer, as the game loads it with
+  // this mod: the mod's own copy when it has one, else the highest layer below that ships it. The focus page shows a country's
+  // generic tree from Millennium Dawn while the mod in its selector is an add-on, and asks about it under the add-on.
+  function resolveFocusFileInLayers(modRoot, relPath) {
+    const inMod = resolveFocusFileInMod(modRoot, relPath);   // the path guards; and the mod's own copy is the one that loads
+    if (fs.existsSync(inMod)) return inMod;
+    const rel = String(relPath || "").replace(/\\/g, "/").replace(/^\/+/, "");
+    for (const root of getActiveRoots(modRoot, path.posix.dirname(rel)).slice().reverse()) {
+      const abs = path.resolve(root, rel);
+      if (fs.existsSync(abs)) return abs;
+    }
+    return inMod;
+  }
+
+  // ⛔ #a-shared-tree-the-game-hides — the script files judgeAllowBranch reads about a mod: every .txt under common/, events/ and
+  // history/ that loads with it, in file order. Each folder's layers come from getActiveRoots(<mod>, <that folder>), since
+  // replace_path is exact and not recursive, and a file at the same relative path in a higher layer replaces the lower one's.
+  // The dependencies are resolved once (activeRootsLoader): asking getActiveRoots afresh for each of ~300 folders read every
+  // installed mod's descriptor ~300 times.
+  function allowBranchScriptFiles(modRoot) {
+    const loader = activeRootsLoader(modRoot);
+    const dirs = new Map();   // folder, relative to a layer (lower-case) → { relDir, byRoot: Map(root → [file names]) }
+    const walk = (root, absDir, relDir, depth) => {
+      let ents = [];
+      try { ents = fs.readdirSync(absDir, { withFileTypes: true }); } catch (_) { return; }
+      for (const e of ents) {
+        if (e.isDirectory()) { if (depth < 12) walk(root, path.join(absDir, e.name), `${relDir}/${e.name}`, depth + 1); continue; }
+        if (!e.isFile() || !/\.txt$/i.test(e.name)) continue;
+        const k = relDir.toLowerCase();
+        if (!dirs.has(k)) dirs.set(k, { relDir, byRoot: new Map() });
+        const slot = dirs.get(k);
+        if (!slot.byRoot.has(root)) slot.byRoot.set(root, []);
+        slot.byRoot.get(root).push(e.name);
+      }
+    };
+    for (const root of loader(null)) for (const top of ["common", "events", "history"]) walk(root, path.join(root, top), top, 0);
+    const files = [];
+    for (const { relDir, byRoot } of dirs.values()) {
+      const pick = new Map();   // file name (lower-case) → the highest layer's copy
+      for (const root of loader(relDir)) for (const name of byRoot.get(root) || []) pick.set(name.toLowerCase(), { root, name });
+      for (const { root, name } of pick.values()) files.push({ rel: `${relDir}/${name}`, abs: path.join(root, relDir, name) });
+    }
+    const low = (f) => f.rel.toLowerCase();
+    return files.sort((a, b) => (low(a) < low(b) ? -1 : low(a) > low(b) ? 1 : 0));
+  }
+  // The allow_branch index of a mod (buildAllowBranchIndex over allowBranchScriptFiles): built once, trusted for
+  // ALLOW_BRANCH_INDEX_TRUST_MS, then kept while every file is the same (path, size, modified time) — and dropped at once by any
+  // write of Nova's into one of the mod's layers, or by dropFocusTreeCaches().
+  function allowBranchIndexFor(modRoot) {
+    const key = path.resolve(String(modRoot || "."));
+    const layers = getActiveRoots(modRoot);
+    const writes = layers.map((r) => safeWrite.novaWritesTo(r)).join(",");
+    const now = Date.now();
+    const known = focusCacheGet(_allowBranchIndexCache, key);
+    if (known && known.writes === writes && known.layers === layers.join("|") && now - known.checkedAt < ALLOW_BRANCH_INDEX_TRUST_MS) return known.ctx;
+    const files = allowBranchScriptFiles(modRoot);
+    // #a-focus-cache-keeps-every-mod — a line per script file (up to 10,900 on Millennium Dawn and the base game) kept as its digest;
+    // each line counts Nova's own writes to its file, as the other stamps do (#a-same-tick-write-keeps-its-stamp)
+    const stamp = crypto.createHash("sha1").update(files.map((f) => { try { const st = fs.statSync(f.abs); return `${f.abs}|${st.size}|${st.mtimeMs}|${safeWrite.novaWritesTo(f.abs)}`; } catch (_) { return `${f.abs}|-`; } }).join("\n")).digest("hex");
+    if (known && known.writes === writes && known.stamp === stamp) { known.checkedAt = now; known.layers = layers.join("|"); return known.ctx; }
+    let tags = null;
+    try { tags = (collectCountryCatalogByRoots(modRoot) || []).map((c) => c && c.tag).filter(Boolean); } catch (_) { tags = null; }
+    const ctx = buildAllowBranchIndex({ files, read: (f) => fs.readFileSync(f.abs, "utf8"), tags: tags && tags.length ? tags : null });
+    focusCacheSet(_allowBranchIndexCache, key, { ctx, stamp, writes, layers: layers.join("|"), checkedAt: now });
+    return ctx;
+  }
+  // A country's name as the catalogue gives it, or its tag.
+  function countryNameFor(modRoot, tag) {
+    try {
+      const c = (collectCountryCatalogByRoots(modRoot) || []).find((x) => String(x && x.tag).toUpperCase() === tag);
+      if (c && c.displayName) return c.displayName;
+    } catch (_) { /* the tag is a name too */ }
+    return tag;
+  }
+  // ⛔ #a-shared-tree-the-game-hides — what to tell a modder BEFORE a shared tree is linked into a focus tree. Each is a fact the
+  // files state, never a guess: the game hides the branch from the tree's country (the judge's "no"; a "maybe" says nothing);
+  // the branch's first focus needs a focus this tree does not have, so it can never be taken; some of its focuses are placed
+  // relative to a branch this tree does not link; a joint branch in the `default = yes` tree, which neither the base game nor
+  // Millennium Dawn does (the base game's generic.txt has that line commented out). `tag`: the country the tree is for — given,
+  // or the one its country block names when it names exactly one.
+  function sharedLinkWarnings(modRoot, treeText, { sharedId, treeId, tag } = {}) {
+    const sid = String(sharedId || "").trim();
+    const model = buildSharedFocusModel(sharedFocusFileTexts(modRoot));
+    const d = model.defs.get(sid);
+    if (!d) return [];
+    const trees = extractFocusTreeCountries(treeText, { details: true, block: true });
+    const tree = (treeId ? trees.find((t) => t.treeId === treeId) : trees[0]) || null;
+    const out = [];
+    let T = String(tag || "").trim().toUpperCase();
+    if (!T && tree) { const named = countryBlockTagSet(tree.countryBlock); if (named.size === 1) T = [...named][0]; }
+    if (T && d.allowBranch != null) {
+      const who = countryWhoFor(modRoot);   // #a-reason-names-countries-by-name
+      const j = judgeAllowBranch(d.allowBranch, T, allowBranchIndexFor(modRoot), { who });
+      if (j.verdict === "no") out.push(`The game hides this shared tree for ${who(T)}: ${j.why}.`);
+    }
+    // A prerequisite block is a list of choices; the first focus can be taken only when every block has one this tree holds.
+    const own = new Set(tree ? focusTreeOwnFocusIds(tree.block) : []);
+    const missing = [];
+    for (const st of splitTopLevelPdxStatements(maskPdxNonCode(d.block))) {
+      if (String(st.key).toLowerCase() !== "prerequisite" || !String(st.value || "").trim().startsWith("{")) continue;
+      const choices = [...String(st.value).matchAll(new RegExp("(?:^|[^\\p{L}\\p{N}_.\\-])focus[ \\t]*=[ \\t]*(" + SHARED_FOCUS_ID_RE_SRC + ")", "gu"))].map((m) => m[1]);
+      if (choices.length && !choices.some((c) => own.has(c) || model.defs.has(c))) missing.push(...choices);
+    }
+    if (missing.length) {
+      const names = [...new Set(missing)];
+      out.push(`Its first focus (${sid}) needs ${names.join(" or ")} first, which this tree does not have: here it can never be taken.`);
+    }
+    const linked = new Set([...(tree ? tree.links : parseSharedFocusReferences(treeText)), sid]);
+    const placed = sharedRootPlacedRelativeTo(model, sid).filter((r) => !linked.has(r));
+    if (placed.length) out.push(`Some of its focuses are placed next to the shared tree ${placed.join(", ")}, which this tree does not link: they will be drawn out of place.`);
+    if (d.joint && tree && tree.isDefault) out.push("It is a joint branch, and this is the default tree (default = yes): neither the base game nor Millennium Dawn links a joint branch there.");
+    return out;
+  }
+
   app.get("/api/focus/shared", (req, res) => {
     try {
       const modRoot = String(req.query.modPath || "").trim() || getActiveRoot();
-      const abs = resolveFocusFileInMod(modRoot, req.query.relPath);
+      // #a-lower-layer-file-is-viewed-not-adopted — the tree may be one a lower layer ships (a country's generic tree).
+      const abs = resolveFocusFileInLayers(modRoot, req.query.relPath);
       if (!fs.existsSync(abs)) throw new Error("Focus tree file not found in the mod.");
       const treeText = fs.readFileSync(abs, "utf8");
-      const refs = parseSharedFocusReferences(treeText);
-      if (!refs.length) return res.json({ ok: true, refs: [], files: [], focuses: [] });
-      let tag = "";
-      try { const trees = extractFocusTreeCountries(treeText); tag = (trees[0] && trees[0].tag) || ""; } catch (_) {}
-      const fileTexts = [];
-      const seen = new Set();
-      // #replace-path-common-national-focus — getActiveRoots consults chainReplacesPath only when it is GIVEN A SUBPATH. Called
-      // bare it always returns the game root as well, so a mod declaring replace_path = "common/national_focus",
-      // where the game loads NOTHING from earlier roots, was still offered
-      // vanilla's shared-focus groups (7 -> 7 before, 0 after).
-      // Measured with two mods identical but for that one descriptor line. Same family as #replace-path.
-      // #shared-focus-basename-first-wins — HIGHEST PRIORITY ROOT FIRST.
-      // getActiveRoots returns [gameRoot, ...deps, modRoot]: LOAD order, lowest priority first. Keeping
-      // the first basename therefore kept VANILLA's file, while HOI4 replaces a same-path common/ file
-      // wholesale with the mod's. A mod shipping its own baltic_shared.txt was shown vanilla's 60 groups
-      // instead of its own 2 — every one of them a group the game would not load, and its own invisible.
-      for (const root of [...getActiveRoots(modRoot, "common/national_focus")].reverse()) {
-        let rels = [];
-        try { rels = listFocusTxtRelativePathsUnderMod(root); } catch (_) { continue; }
-        for (const rel of rels) {
-          const name = rel.split("/").pop();
-          if (seen.has(name)) continue; // mod overrides vanilla by same filename
-          seen.add(name);
-          try { fileTexts.push({ file: name, text: fs.readFileSync(path.join(root, rel), "utf8") }); } catch (_) {}
-        }
+      // ⛔ #a-shared-tree-the-game-hides — `tag`: the country the tree is shown for. Each linked root is judged for it, and a branch
+      // the game hides from it is listed in `roots` and not drawn. `treeId`: that tree's own links, in a file holding several.
+      const viewTag = String(req.query.tag || "").trim().toUpperCase();
+      const wantTree = String(req.query.treeId || "").trim();
+      let trees = [];
+      try { trees = extractFocusTreeCountries(treeText, { details: true }); } catch (_) { trees = []; }
+      const picked = wantTree ? trees.find((t) => t.treeId === wantTree) : null;
+      const refs = picked ? picked.links : parseSharedFocusReferences(treeText);
+      const tag = viewTag || (trees[0] && trees[0].tag) || "";
+      if (!refs.length) return res.json({ ok: true, tag, judged: !!viewTag, refs: [], files: [], roots: [], focuses: [] });
+      const fileTexts = sharedFocusFileTexts(modRoot);
+      let judge = null;
+      if (viewTag) {
+        const ctx = allowBranchIndexFor(modRoot);
+        const who = countryWhoFor(modRoot);   // #a-reason-names-countries-by-name
+        judge = (d) => judgeAllowBranch(d.allowBranch, viewTag, ctx, { who });
       }
-      const resolved = resolveSharedFocuses(treeText, tag, fileTexts);
-      res.json({ ok: true, tag, ...resolved });
+      const resolved = resolveSharedFocuses(treeText, tag, fileTexts, { refs, treeId: picked ? picked.treeId : "", judge });
+      res.json({ ok: true, tag, judged: !!viewTag, ...resolved });
     } catch (err) {
       res.status(400).json({ ok: false, error: err.message || String(err) });
     }
@@ -23654,10 +27635,11 @@ Return the complete corrected file content now.`;
           const name = rel.split("/").pop();
           if (shadowed && shadowed.has(name)) continue;
           here.add(name);
-          // Comment-blanked, or a `# id = x` note counts as a live id. Only `focus`/`shared_focus` blocks —
-          // a bare `id =` also appears inside focus_tree headers and inside effect scopes.
+          // Comment-blanked, or a `# id = x` note counts as a live id. Only `focus`/`shared_focus`/`joint_focus` blocks —
+          // a bare `id =` also appears inside focus_tree headers and inside effect scopes. (A joint focus's id is a focus id like
+          // any other: the game keeps one of two that share one. #a-joint-focus-id-is-taken)
           const masked = text.replace(/#[^\n\r]*/g, "");
-          for (const m of masked.matchAll(/(^|\n)\s*(?:shared_)?focus\s*=\s*\{[\s\S]{0,400}?\bid\s*=\s*([A-Za-z0-9_.:-]+)/g)) {
+          for (const m of masked.matchAll(/(^|\n)\s*(?:shared_|joint_)?focus\s*=\s*\{[\s\S]{0,400}?\bid\s*=\s*([A-Za-z0-9_.:-]+)/g)) {
             if (!out.has(m[2])) out.set(m[2], name);
           }
         }
@@ -23690,34 +27672,63 @@ Return the complete corrected file content now.`;
     }
   });
 
-  // List the shared-focus GROUPS available to link (one per national_focus file that defines shared_focus
-  // blocks), so the editor can offer an "add a connection" picker.
+  // List the shared trees available to link — one entry per ROOT, not per file (#a-shared-tree-the-game-hides): a link names a root
+  // and the game includes that root's branch. `tag`: judge each root's allow_branch for that country (verdict, why). `groups` is the
+  // same list under the name the focus page read before.
   app.get("/api/focus/shared-available", (req, res) => {
     try {
       const modRoot = String(req.query.modPath || "").trim() || getActiveRoot();
-      const fileTexts = [];
-      const seen = new Set();
-      // #replace-path-common-national-focus — getActiveRoots consults chainReplacesPath only when it is GIVEN A SUBPATH. Called
-      // bare it always returns the game root as well, so a mod declaring replace_path = "common/national_focus",
-      // where the game loads NOTHING from earlier roots, was still offered
-      // vanilla's 7 shared-focus groups (7 -> 7 before, 0 after).
-      // Measured with two mods identical but for that one descriptor line. Same family as #replace-path.
-      // #shared-focus-basename-first-wins — HIGHEST PRIORITY ROOT FIRST.
-      // getActiveRoots returns [gameRoot, ...deps, modRoot]: LOAD order, lowest priority first. Keeping
-      // the first basename therefore kept VANILLA's file, while HOI4 replaces a same-path common/ file
-      // wholesale with the mod's. A mod shipping its own baltic_shared.txt was shown vanilla's 60 groups
-      // instead of its own 2 — every one of them a group the game would not load, and its own invisible.
-      for (const root of [...getActiveRoots(modRoot, "common/national_focus")].reverse()) {
-        let rels = [];
-        try { rels = listFocusTxtRelativePathsUnderMod(root); } catch (_) { continue; }
-        for (const rel of rels) {
-          const name = rel.split("/").pop();
-          if (seen.has(name)) continue;
-          seen.add(name);
-          try { fileTexts.push({ file: name, text: fs.readFileSync(path.join(root, rel), "utf8") }); } catch (_) {}
-        }
+      const tag = String(req.query.tag || "").trim().toUpperCase();
+      let judge = null;
+      if (tag) {
+        const ctx = allowBranchIndexFor(modRoot);
+        const who = countryWhoFor(modRoot);   // #a-reason-names-countries-by-name: "names only other countries — Jordan (JOR), …"
+        judge = (d) => judgeAllowBranch(d.allowBranch, tag, ctx, { who });
       }
-      res.json({ ok: true, groups: listAvailableSharedGroups(fileTexts) });
+      const roots = listAvailableSharedGroups(sharedFocusFileTexts(modRoot), { judge });
+      res.json({ ok: true, tag, roots, groups: roots });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message || String(err) });
+    }
+  });
+
+  // ⛔ #a-shared-tree-the-game-hides — which of the countries that START with a tree each of its linked shared trees reaches: the
+  // 🔗 Shared tree dialog on the generic entry says "reaches N of them" per shared tree. relPath (+ treeId) name the tree as
+  // /api/focus/shared takes them; the countries are the ones /api/focus/tree-list gives that tree. Per root: the tags the judge
+  // answers yes, maybe and no for, and `whys` — each distinct reason with the countries it was given for.
+  app.get("/api/focus/shared-reach", (req, res) => {
+    try {
+      const modRoot = String(req.query.modPath || "").trim() || getActiveRoot();
+      const abs = resolveFocusFileInLayers(modRoot, req.query.relPath);
+      if (!fs.existsSync(abs)) throw new Error("Focus tree file not found in the mod.");
+      const wantTree = String(req.query.treeId || "").trim();
+      const trees = extractFocusTreeCountries(fs.readFileSync(abs, "utf8"), { details: true });
+      const tree = (wantTree ? trees.find((t) => t.treeId === wantTree) : trees[0]) || null;
+      if (!tree) throw new Error("That file holds no focus_tree" + (wantTree ? ` with the id ${wantTree}` : "") + ".");
+      const here = path.resolve(abs).toLowerCase();
+      const countries = buildFocusTreeList(modRoot).countries
+        .filter((c) => c.file && path.resolve(c.file).toLowerCase() === here && c.treeId === tree.treeId).map((c) => c.tag);
+      const model = tree.links.length ? buildSharedFocusModel(sharedFocusFileTexts(modRoot)) : null;
+      const ctx = tree.links.length ? allowBranchIndexFor(modRoot) : null;
+      const whoAll = countryWhoFor(modRoot);
+      const roots = tree.links.map((rootId) => {
+        const d = model.defs.get(rootId);
+        if (!d) return { rootId, found: false, yes: [], maybe: [], no: [], whys: [] };
+        const out = { rootId, found: true, file: d.file, relPath: d.rel || "", joint: d.joint, focusCount: model.branch(rootId).length, yes: [], maybe: [], no: [], whys: [] };
+        const byWhy = new Map();
+        for (const tag of countries) {
+          // every other country by its name (#a-reason-names-countries-by-name); this one as <TAG>, so one reason is one entry
+          const j = judgeAllowBranch(d.allowBranch, tag, ctx, { who: (t) => (String(t).toUpperCase() === tag ? "<TAG>" : whoAll(t)) });
+          out[j.verdict].push(tag);
+          // The reason with the country's own tag taken out, so one reason given to 200 countries is one entry.
+          const k = `${j.verdict}|${String(j.why).split(tag).join("<TAG>")}`;
+          if (!byWhy.has(k)) byWhy.set(k, { verdict: j.verdict, why: String(j.why).split(tag).join("<TAG>"), tags: [] });
+          byWhy.get(k).tags.push(tag);
+        }
+        out.whys = [...byWhy.values()];
+        return out;
+      });
+      res.json({ ok: true, treeId: tree.treeId, file: abs, countries, roots });
     } catch (err) {
       res.status(400).json({ ok: false, error: err.message || String(err) });
     }
@@ -23735,11 +27746,20 @@ Return the complete corrected file content now.`;
       if (req.body.treeId != null && String(req.body.treeId).trim()) opts.treeId = String(req.body.treeId).trim();
       const original = fs.readFileSync(abs, "utf8");
       const updated = setSharedFocusConnection(original, opts);
+      // ⛔ #a-shared-tree-the-game-hides — what the modder should know before this link is made. `dryRun: true` answers it and
+      // writes nothing, so the page can ask first; a link made anyway carries the same words.
+      let warnings = [];
+      if (opts.enabled && updated !== original) {
+        try { warnings = sharedLinkWarnings(modPath, original, { sharedId: opts.sharedId, treeId: opts.treeId, tag: req.body.tag }); } catch (_) { warnings = []; }
+      }
+      if (req.body.dryRun === true) {
+        return res.json({ ok: true, dryRun: true, changed: updated !== original, warning: warnings.join(" "), warnings, file: path.relative(modPath, abs).replace(/\\/g, "/") });
+      }
       // Defaults to `updated` for the nothing-changed case, where no write happens and the file on disk is
       // still `original` — which equals `updated`, so the fingerprint is correct either way.
       let writtenTree = updated;
       if (updated !== original) {
-        try { const bp = buildBackupPath(abs, "shared-focus-connection"); fs.writeFileSync(bp, original, "utf8"); pruneBackups(); } catch (_) {}
+        // ⛔ #a-tree-write-backs-the-file-up-once — safeModWrite's copy is the backup (a second, re-encoded one was written here first)
         // #the-fingerprint-described-text-that-was-never-written — same as the army OOB save: decide the
         // final bytes before the write so the fingerprint below describes what actually landed, without a
         // read-back that could race another writer. safeModWrite's own conversion is then a no-op.
@@ -23755,6 +27775,8 @@ Return the complete corrected file content now.`;
         changed: updated !== original,
         fingerprint: novaFileFingerprint(writtenTree),
         file: path.relative(modPath, abs).replace(/\\/g, "/"),
+        warning: warnings.join(" "),
+        warnings,
       });
     } catch (err) {
       res.status(400).json({ ok: false, error: err.message || String(err) });
@@ -24623,6 +28645,7 @@ Return the complete corrected file content now.`;
         if (cachedData.fingerprint === currentFingerprint && cachedData.code === stateCatalogCodeStamp() && Array.isArray(cachedData.catalog) && (!writes || cachedData.writes === writes)
           && (writes || !savedInTheTickOf(persistentCachePath, fileTimes))) {
           stateCatalogCache.set(memKey, { timestamp: now, fingerprint: currentFingerprint, writes, catalog: cachedData.catalog });
+          noteIconCacheHit(persistentCachePath, fileTimes); // #the-cache-forgot-what-it-uses
           return cachedData.catalog;
         }
       } catch (_) {}
@@ -24703,6 +28726,66 @@ Return the complete corrected file content now.`;
     return result;
   }
   const countryCatalogCache = new Map(); // modRoot -> { timestamp: number, catalog: array }
+
+  // ⛔ #a-dated-start-block-is-the-start — THE DATE A GAME OF THIS MOD STARTS ON, for what history sets "at the start": the earliest
+  // date (with its hour) of the bookmarks the game loads with the mod — common/bookmarks through the layers, a replace_path honoured
+  // (getActiveRoots) and a file a higher layer ships under the same name replacing the lower one's wholesale (Millennium Dawn's
+  // 37-byte the_gathering_storm.txt is why the base game's 1936 bookmark does not load there); with none, the base game's own; else
+  // 1936.1.1.12. Measured 2026-11-29 on the base game, Millennium Dawn, The Digital Frontier, Old World Blues, Rise of Nations, Novum
+  // Vexillum, The Road to 56 and Hearts of Minecraft: in every one the earliest bookmark that loads is the one marked `default = yes`.
+  // (getModStartDate, which turns "fire in 1939" into a history offset, is left as it is.) → { key (historyDateKey), date, source }
+  const _modStartCache = new Map();   // root -> { dirStamp, files, fileStamp, out }
+  // `loader`: an activeRootsLoader of `modRoot` a caller already has (the layers resolved once for several folders)
+  function modBookmarkStart(modRoot, loader) {
+    let gameRoot = "";
+    try { gameRoot = resolveHoi4GameRoot() || ""; } catch (_) { gameRoot = ""; }
+    const root = modRoot || gameRoot;
+    if (!root) return { key: historyDateKey("1936.1.1.12"), date: "1936.1.1.12", source: "default" };
+    let roots = [];
+    try { roots = ((typeof loader === "function" ? loader("common/bookmarks") : getActiveRoots(root, "common/bookmarks")) || []).slice().reverse(); } catch (_) { roots = [root]; }   // highest first
+    const dirs = roots.map((r) => path.join(r, "common", "bookmarks"));
+    const dirStamp = dirs.map((d) => { try { return `${d}|${fs.statSync(d).mtimeMs}|${safeWrite.novaWritesTo(d)}`; } catch (_) { return `${d}|-`; } }).join("\n");   // #a-same-tick-write-keeps-its-stamp
+    const fileStamp = (files) => files.map((f) => { try { const st = fs.statSync(f); return `${f}|${st.size}|${st.mtimeMs}|${safeWrite.novaWritesTo(f)}`; } catch (_) { return `${f}|-`; } }).join("\n");
+    const key = path.resolve(String(root));
+    const known = _modStartCache.get(key);
+    if (known && known.dirStamp === dirStamp && known.fileStamp === fileStamp(known.files)) return known.out;
+    const owner = new Map();   // file name (lower case) -> the highest layer's file of that name
+    for (const d of dirs) {
+      let names = [];
+      try { names = fs.readdirSync(d).filter((f) => /\.txt$/i.test(f)); } catch (_) { continue; }
+      for (const f of names) if (!owner.has(f.toLowerCase())) owner.set(f.toLowerCase(), path.join(d, f));
+    }
+    const files = [...owner.values()];
+    let best = null;
+    for (const f of files) {
+      let text = "";
+      try { text = fs.readFileSync(f, "utf8"); } catch (_) { continue; }
+      for (const b of bookmarkDates(text)) if (!best || b.key < best.key) best = b;
+    }
+    let out = best ? { key: best.key, date: best.date, source: "bookmark" } : null;
+    if (!out && gameRoot && path.resolve(root).toLowerCase() !== path.resolve(gameRoot).toLowerCase()) {
+      const g = modBookmarkStart(gameRoot);   // no bookmark loads with the mod: the base game's own start
+      out = { key: g.key, date: g.date, source: g.source === "bookmark" ? "base game" : g.source };
+    }
+    if (!out) out = { key: historyDateKey("1936.1.1.12"), date: "1936.1.1.12", source: "default" };
+    _modStartCache.set(key, { dirStamp, files, fileStamp: fileStamp(files), out });
+    return out;
+  }
+
+  // ⛔ #a-reason-names-countries-by-name — a country as the page names it, "Jordan (JOR)", or its tag alone when it has no name: for
+  // a judge's reasons. The catalogue is asked once, on the first name wanted.
+  function countryWhoFor(modRoot) {
+    let names = null;
+    return (t) => {
+      const T = String(t || "").trim().toUpperCase();
+      if (!names) {
+        names = new Map();
+        try { for (const c of collectCountryCatalogByRoots(modRoot) || []) if (c && c.tag) names.set(String(c.tag).toUpperCase(), c.displayName); } catch (_) { /* tags stand in */ }
+      }
+      const n = names.get(T);
+      return n && n !== T ? `${n} (${T})` : String(t || "");
+    };
+  }
 
   function collectCountryCatalogByRoots(modRoot) {
     const now = Date.now();
@@ -24808,19 +28891,35 @@ Return the complete corrected file content now.`;
     // Schema version bump — forces stale caches to rebuild when the catalog shape changes.
     // v3: added inVanilla flag (collision detection) + mod-wins name resolution.
     // v4: mod roots now scan ALL english loc files (custom country names in odd filenames).
-    fingerprintParts.unshift("schema:v7-freshnames"); // v7: names read fresh during a rebuild (#country-name-stale-forever); v6 added the ideology-suffixed fallback
+    // v8 (release branch): inBaseMod + isDependency (#a-base-mods-country-is-not-yours).
+    // v8: names as the game shows them, by the ruling party and cosmetic tag at the start (#a-country-named-by-another-countrys-name);
+    // v7: names read fresh during a rebuild (#country-name-stale-forever); v6 added the ideology-suffixed fallback
+    // v9: the start name even when it is the label, and the other texts of a name one file gives twice (#a-name-defined-twice-is-found-by-both)
+    // v10: a lower layer's bare name the game still shows is the label again (#a-renamed-ideology-keeps-the-name)
+    // v11: both lines of work in one catalogue — isDependency beside the names the game shows — so a catalogue saved by
+    // either branch's build (v8-dependency or v10-renamedgroup) is built again.
+    fingerprintParts.unshift("schema:v11-names-and-dependency");
     // The mod's own history/countries dir: adding/removing a country override changes which countries
     // count as "part of the mod" (e.g. a vanilla add-on customizing LUX), so it must bust the cache.
     if (modRoot) {
       try { const st = fs.statSync(path.join(modRoot, "history", "countries")); fingerprintParts.push(`modhist:${st.mtimeMs}`); fileTimes.push(st.mtimeMs); } catch (_) {}
     }
+    // ⛔ #a-country-named-by-another-countrys-name — …and what picks the name the game shows: every layer's history/countries,
+    // ideologies and bookmarks (a file added, renamed or removed). Folders only, so a warm call stays a few stats: a file another
+    // program edits in place is seen at the next change of these, and Nova's own writes are counted below.
+    const nameRoot = isVanilla ? gameRoot : modRoot;
+    roots.forEach((r, i) => {
+      for (const sub of [["history", "countries"], ["common", "ideologies"], ["common", "bookmarks"]]) {
+        try { const st = fs.statSync(path.join(r, ...sub)); fingerprintParts.push(`${sub[1]}:${i}:${st.mtimeMs}`); fileTimes.push(st.mtimeMs); } catch (_) {}
+      }
+    });
     const currentFingerprint = crypto.createHash("sha1").update(fingerprintParts.join("\n")).digest("hex");
     // ⛔ #a-same-tick-write-keeps-its-stamp — …and Nova's own writes to those files and to the mod's history/countries, beside the
     // fingerprint and never in it (collectAllTechnologies says why). A same-size rename inside one clock tick moved neither size nor
     // time, so the catalogue went on naming the country as before — and was saved beside a fingerprint the renamed file still
     // matches, the #country-name-stale-forever shape: deleting the entry in memory only took the saved one back. (The writes are this
     // process's; the next launch asks savedInTheTickOf instead.)
-    const writes = novaWritesToken(modRoot ? allFingerprintFiles.concat(path.join(modRoot, "history", "countries")) : allFingerprintFiles);
+    const writes = novaWritesToken(modRoot ? allFingerprintFiles.concat(path.join(modRoot, "history", "countries"), path.join(modRoot, "common", "ideologies"), path.join(modRoot, "common", "bookmarks")) : allFingerprintFiles);
 
     // In-memory cache, but only honor it when the fingerprint still matches. Previously
     // this returned within a 1h TTL regardless of file changes, so adding a country tag
@@ -24841,29 +28940,62 @@ Return the complete corrected file content now.`;
         if (cachedData.fingerprint === currentFingerprint && Array.isArray(cachedData.catalog) && (!writes || cachedData.writes === writes)
           && (writes || !savedInTheTickOf(persistentCachePath, fileTimes))) {
           countryCatalogCache.set(modRoot, { timestamp: now, fingerprint: currentFingerprint, writes, catalog: cachedData.catalog });
+          noteIconCacheHit(persistentCachePath, fileTimes); // #the-cache-forgot-what-it-uses
           return cachedData.catalog;
         }
       } catch (_) {}
     }
 
     const out = new Map();
-    const locNames = {};
-    // Merge names in HOI4 load order so the MOD's own localisation wins on a tag collision.
-    // `roots` is [modRoot, ...deps, gameRoot] (mod first); Object.assign lets the LAST write
-    // win, so we must assign vanilla first → iterate reversed (gameRoot, …deps, modRoot).
+    // Each root's names, kept apart: countryNamesShown takes a key from the highest layer that has it, so the MOD's own localisation
+    // wins on a tag collision. (They were merged into one map in HOI4 load order, vanilla first, which countryNamesShown no longer
+    // reads: that merge was 90 of a cold Millennium Dawn catalogue's 1,100 ms, measured 2026-11-30.)
+    // `roots` is [modRoot, ...deps, gameRoot] (mod first); read reversed (gameRoot, …deps, modRoot), each put first in turn.
     // (Previously this assigned mod-first and let vanilla overwrite, so a custom GER renamed
     // "Greater Germany" still displayed vanilla's "German Reich".)
     // `fresh: true` — we only reach here because the fingerprint over these very loc files already changed,
     // so a cached name is by definition the OLD one, and it would be written to disk beside a fingerprint
     // matching the new files: wrong for ever, restarts included. #country-name-stale-forever
+    const layerNames = [];   // each root's names, mod first (as `roots`): which layer a name comes from picks the label
+    const layerAlternates = [];   // …and the other texts its files give a key (#a-name-defined-twice-is-found-by-both)
     roots.slice().reverse().forEach((root) => {
       const rootNames = getCountryLocNames(root, { fresh: true });
-      Object.assign(locNames, rootNames);
+      layerNames.unshift(rootNames);
+      layerAlternates.unshift(countryLocAlternates.get(rootNames) || null);
     });
 
+    // #a-base-mods-country-is-not-yours — which tags the active mod declares itself, and which only a mod it depends on.
+    const declaredByActive = new Set(), declaredByDependency = new Set();
+    // ⛔ #a-country-named-by-another-countrys-name — each country's names as the game shows them (countryNamesShown): by the ruling
+    // party and the cosmetic tag its history sets by the start (historyStartState, dated blocks on or before the start included).
+    let layersOfName = null;   // the layers resolved once, for the three folders asked about below
+    try { layersOfName = activeRootsLoader(nameRoot); } catch (_) { layersOfName = null; }
+    let startOfGame = null;
+    try { startOfGame = modBookmarkStart(nameRoot, layersOfName); } catch (_) { startOfGame = null; }
+    let nameGroups = [];
+    try { nameGroups = ideologiesFor(nameRoot, layersOfName) || []; } catch (_) { nameGroups = []; }
+    let findHistForName = null;
+    try { findHistForName = countryHistoryFinder(nameRoot, layersOfName); } catch (_) { findHistForName = null; }
+    const startKeyForName = startOfGame ? startOfGame.key : NaN;
+    const namesByTag = new Map();
+    const namesOf = (tag) => {
+      if (namesByTag.has(tag)) return namesByTag.get(tag);
+      let st = null;
+      try {
+        const h = findHistForName ? findHistForName(tag) : null;
+        if (h && h.path) {
+          const raw = fs.readFileSync(h.path, "utf8");
+          if (/set_politics|set_cosmetic_tag/i.test(raw)) st = historyStartState(raw, startKeyForName);
+        }
+      } catch (_) { st = null; }
+      const nm = countryNamesShown({ tag, layers: layerNames, alternates: layerAlternates, groups: nameGroups, rulingParty: st ? st.rulingParty : "", cosmeticTag: st ? st.cosmeticTag : "" });
+      namesByTag.set(tag, nm);
+      return nm;
+    };
     roots.forEach((rt) => {
       // A tag declared in any non-vanilla root is "mod-defined" — the UI can prefer it.
       const rootIsMod = path.resolve(rt).toLowerCase() !== path.resolve(gameRoot).toLowerCase();
+      const rootIsActive = !isVanilla && path.resolve(rt).toLowerCase() === path.resolve(modRoot).toLowerCase();
       const tagsDir = path.join(rt, "common", "country_tags");
       if (!fs.existsSync(tagsDir)) return;
       try {
@@ -24884,17 +29016,17 @@ Return the complete corrected file content now.`;
               // HOI4 localises a country's name under its bare tag AND/OR ideology-group-suffixed keys
               // (TAG_neutrality / _democratic / _fascism / _communism). Many mods (e.g. MD) ship ONLY the
               // suffixed variants, so falling back to them shows "Abkhazia" instead of a bare "ABK".
-              const displayName = locNames[tag]
-                || locNames[tag + "_neutrality"] || locNames[tag + "_democratic"]
-                || locNames[tag + "_fascism"] || locNames[tag + "_communism"]
-                || tag;
+              // …and the one shown is the ruling party's: countryNamesShown (#a-country-named-by-another-countrys-name).
+              const nm = namesOf(tag);
+              const displayName = nm.label;
               const existing = out.get(tag);
               // Don't downgrade isMod once a mod root has claimed the tag.
               const isMod = rootIsMod || Boolean(existing && existing.isMod);
               // Track vanilla presence separately so the UI can flag a collision: a tag that
               // is BOTH mod-defined and present in vanilla (e.g. a custom country reusing GER).
               const inVanilla = (!rootIsMod) || Boolean(existing && existing.inVanilla);
-              out.set(tag, { tag, displayName, isMod, inVanilla, modCustomized: Boolean(existing && existing.modCustomized) });
+              if (rootIsMod) (rootIsActive ? declaredByActive : declaredByDependency).add(tag);
+              out.set(tag, { tag, displayName, shownName: nm.shown, names: nm.names, isMod, inVanilla, modCustomized: Boolean(existing && existing.modCustomized) });
             }
           });
         });
@@ -24917,9 +29049,20 @@ Return the complete corrected file content now.`;
           const tag = m[1].toUpperCase();
           const existing = out.get(tag);
           if (existing) { existing.modCustomized = true; existing.isMod = true; }
-          else out.set(tag, { tag, displayName: locNames[tag] || tag, isMod: true, inVanilla: false, modCustomized: true });
+          else { const nm = namesOf(tag); out.set(tag, { tag, displayName: nm.label, shownName: nm.shown, names: nm.names, isMod: true, inVanilla: false, modCustomized: true }); }
         });
       }
+    }
+    // #a-base-mods-country-is-not-yours — isMod is true for a tag ANY mod root declares, the active mod's dependencies
+    // included: the pickers list a base mod's countries on purpose, and Country Setup's list filters on it. But the
+    // pickers also LABELLED them by it, so an add-on over Millennium Dawn offered all of its 468 countries as
+    // "— Your Mod" under "Your mod's countries", though the add-on declares none of them; and Country Setup, which
+    // marks a tag not in vanilla "✦ NEW", called every one of them a brand-new country created in this mod.
+    // inBaseMod is inVanilla's counterpart for the layer between: a mod this one depends on declares the tag.
+    // isDependency says the country is that mod's and not this one's: declared only below, and given no history here.
+    for (const c of out.values()) {
+      c.inBaseMod = declaredByDependency.has(c.tag);
+      c.isDependency = c.inBaseMod && !declaredByActive.has(c.tag) && !c.modCustomized;
     }
     const result = [...out.values()].sort((a, b) => a.tag.localeCompare(b.tag));
 
@@ -25023,7 +29166,8 @@ Return the complete corrected file content now.`;
     } catch (_e) { return ""; }
   }
 
-  function findStateFile(modRoot, gameRoot, stateId) {
+  // `depRootsGiven`: the base mods of a mod not written yet (the new-storyline wizard's), in place of its descriptor.mod's.
+  function findStateFile(modRoot, gameRoot, stateId, depRootsGiven) {
     const targetPrefix = String(stateId) + "-";
     const targetSpace = String(stateId) + " ";
     const targetExact = String(stateId) + ".txt";
@@ -25031,7 +29175,7 @@ Return the complete corrected file content now.`;
     // mod it depends on — so searching only (mod, base game) would report every one of MD's states missing
     // and refuse a capital that is perfectly valid (#capital-must-exist).
     let depRoots = [];
-    try { depRoots = resolveDependencyRootsForAssets(modRoot) || []; } catch (_) { depRoots = []; }
+    try { depRoots = (Array.isArray(depRootsGiven) ? depRootsGiven : resolveDependencyRootsForAssets(modRoot)) || []; } catch (_) { depRoots = []; }
     // ⛔ #the-state-the-game-keeps — THE FILE WHOSE BLOCK HOI4 KEEPS, as the Map editor reads and edits it (map-data.js
     // stateFileTheGameKeeps). A name prefix searched mod first picked the mod's file whenever it had one for the id, and where the
     // game's file of another name sorts first the game destroys that block: Create country wrote its capital into a state that does
@@ -25177,9 +29321,9 @@ Return the complete corrected file content now.`;
   // common/ideologies — the same shape as startingInfantryTechFor, with its own subpath. Every country creator
   // writes the government (set_politics / set_popularities), the placeholder flag names and the name forms
   // from this one answer. #new-country-has-vanilla-ideologies #ideologies-read-with-the-tech-roots
-  function ideologyRootsFor(modRoot) {
+  function ideologyRootsFor(modRoot, loader) {   // `loader`: an activeRootsLoader of modRoot a caller already has
     let roots = [];
-    try { roots = (getActiveRoots(modRoot, "common/ideologies") || []).slice().reverse(); } catch (_) { roots = []; }
+    try { roots = ((typeof loader === "function" ? loader("common/ideologies") : getActiveRoots(modRoot, "common/ideologies")) || []).slice().reverse(); } catch (_) { roots = []; }
     if (!roots.length) {
       roots = [modRoot];
       try { for (const d of (resolveDependencyRootsForAssets(modRoot) || [])) roots.push(d); } catch (_) {}
@@ -25187,8 +29331,8 @@ Return the complete corrected file content now.`;
     }
     return roots.filter(Boolean);
   }
-  function ideologiesFor(modRoot) {
-    try { return mapData.findIdeologies(ideologyRootsFor(modRoot)); } catch (_) { return []; }
+  function ideologiesFor(modRoot, loader) {
+    try { return mapData.findIdeologies(ideologyRootsFor(modRoot, loader)); } catch (_) { return []; }
   }
 
   app.post("/api/countries/create", express.json(), (req, res) => {
@@ -25256,6 +29400,12 @@ Return the complete corrected file content now.`;
       if (existing.some(c => c.tag === tag)) {
         throw new Error(`Country tag ${tag} already exists.`);
       }
+      // ⛔ #a-copy-needs-the-mod-it-is-copied-over — step 4 copies the capital's state file into the mod when the mod does not have it: in a
+      // mod whose base mod Nova cannot see, refused here, before the tag, the country and its history are written
+      {
+        const capState = findStateFile(modPath, resolveHoi4GameRoot(), capitalStateId);
+        if (capState && !capState.inMod) refuseCopyFromBelow(modPath, capState.path, `history/states/${capState.filename}`);
+      }
 
       // The country NAME is free text, and turning it straight into a filename overwrote the mod's own
       // definition file or shadowed a base-game/dependency country of that name — vanilla ships 432 such
@@ -25271,8 +29421,19 @@ Return the complete corrected file content now.`;
       const tagsDir = path.join(modPath, "common", "country_tags");
       fs.mkdirSync(tagsDir, { recursive: true });
       const tagsFile = path.join(tagsDir, "custom_countries.txt");
-      const tagLine = `${tag} = "countries/${defFileName}"\n`;
-      fs.appendFileSync(tagsFile, tagLine, "utf8");
+      // #raw-write-skips-the-lock-retry — THE TAG LINE GOES THROUGH safeModWrite, LIKE THE TWO FILES AFTER IT: a backup of the file
+      // first, then a temporary file renamed over it, waiting out a lock. It was a bare fs.appendFileSync, which glued the line onto
+      // a last line with no newline (11 of the 29 country_tags files installed here end without one, the base game's
+      // 00_countries.txt among them), so a hand-edited file ending in a comment took the new tag into the comment: the game never
+      // registered it, while the catalog listed the country and the create said it had succeeded. It also wrote LF into a file
+      // written in CRLF. Added to as BYTES, as the append did, so nothing the file already holds is decoded and written back: the
+      // new line starts a line of its own, in the file's own line ending. (The onboarding wizard writes this file with safeModWrite
+      // too, and map-data.js createCountry adds a line to its own tags file the same way.)
+      const tagsHad = fs.existsSync(tagsFile) ? fs.readFileSync(tagsFile) : Buffer.alloc(0);
+      const tagsEol = matchExistingLineEndings(tagsFile, "\n");   // "\r\n" for a file written entirely in CRLF
+      const tagLine = `${tag} = "countries/${defFileName}"${tagsEol}`;
+      const tagsEndsALine = !tagsHad.length || tagsHad[tagsHad.length - 1] === 0x0a;
+      safeModWrite(tagsFile, Buffer.concat([tagsHad, Buffer.from((tagsEndsALine ? "" : tagsEol) + tagLine, "utf8")]), "country-tags");
 
       // 2. Write common countries file: common/countries/<file>.txt
       const commDir = path.join(modPath, "common", "countries");
@@ -26560,6 +30721,59 @@ ${politicsLines}`;
     }
   }
 
+  // #flag-upload-no-backup — A FLAG THE MOD ALREADY HAS IS BACKED UP BEFORE AN UPLOAD REPLACES IT. Both flag writers below (the focus
+  // tree's custom flag, /api/flags/import-custom-image, and Country Setup's, through writeHoi4FlagSetForStem) wrote each .tga with
+  // fs.promises.writeFile, so an upload over a country's own flags replaced the whole set with one picture and kept no copy of any
+  // of it: measured at 8cb806bb, 9 of 9 and 6 of 6 replaced, 0 backed up. What a set replaces is often the modder's own work: each of
+  // the base game's 69 tags that ship a base flag beside ideology flags has an ideology flag that differs from it, and so do 216 of
+  // Rise of Nations' 223. They go through safeModWrite now, which takes a Buffer as it is (writePlaceholderCountryFlags writes its own
+  // flags that way): a copy into Nova's backups first, then a temporary file renamed over, waiting out a lock. A file that already
+  // holds these exact bytes is left alone, so the same picture set twice costs the backup store nothing.
+  //
+  // …and Nova's own placeholder is replaced with no copy in the backup pool. Every creator gives a new country a flag of one flat
+  // colour (writePlaceholderCountryFlags: 15 files where the game has its base four ideologies) for the flag upload to replace, so a
+  // copy of each would put 15 entries of one colour into the 200-file pool for every new country given a flag, pushing the modder's
+  // real backups out of it. Told by its bytes: exactly what Nova's own encoder writes for one opaque colour. Of the 57,754 .tga flags
+  // across the game, 15 Workshop items and the owner's mods, 37 are one flat colour and 3 of those are in that encoding (The Road to
+  // 56 writes its flags as Nova does, among them a flat yellow BRN_fascism.tga): replacing one of those uncopied loses one colour.
+  // Every other flag, a flat one in any other encoding too, is backed up as above.
+  //
+  // …and a set copies each picture it replaces into the pool once (#a-flag-set-pools-a-picture-once). A set writes one picture to
+  // five files at each size, the bare flag and its four ideologies, so every try at a flag after the first (another picture over
+  // the set Nova wrote) put 15 copies of 3 pictures into the 200-file pool. Measured with the page's request: by a new country's
+  // fifteenth try the pool held nothing but flag copies, and every backup it had held before was gone. `pooled` is the bytes this
+  // set has copied into the pool so far, and a flag holding the same bytes as one of them is replaced with no copy of its own: 3
+  // per try now. Its picture is held under the name of the set's first file that had it: a copy of ZZA.tga is ZZA_neutrality.tga's
+  // too when the two were the same picture. Counted only when the pool took the copy, so when it could not (a name past the 255
+  // characters a file name may have), the next file holding those bytes is copied.
+  function writeFlagTga(absPath, buf, reason, writtenSoFar, pooled) {
+    let had = null;
+    try { had = fs.readFileSync(absPath); } catch (_) { /* not there yet, or unreadable: write it */ }
+    if (had && had.equals(buf)) return;
+    const copied = !!had && Array.isArray(pooled) && pooled.some((b) => b.equals(had));
+    let backup = "";
+    try { backup = safeModWrite(absPath, buf, reason, copied || isPlaceholderFlagTga(had) ? { poolBackup: false } : null); }
+    catch (e) { throw flagSetStoppedPartway(e, writtenSoFar); }
+    if (backup && had && Array.isArray(pooled)) pooled.push(had);
+  }
+  function isPlaceholderFlagTga(bytes) {
+    if (!Buffer.isBuffer(bytes) || bytes.length < 22) return false;
+    const w = bytes.readUInt16LE(12), h = bytes.readUInt16LE(14);
+    if (!w || !h || bytes.length !== 18 + w * h * 4 || bytes[21] !== 255) return false;
+    const rgba = Buffer.alloc(w * h * 4);   // the first pixel's colour (stored B, G, R, A) everywhere
+    for (let o = 0; o < rgba.length; o += 4) { rgba[o] = bytes[20]; rgba[o + 1] = bytes[19]; rgba[o + 2] = bytes[18]; rgba[o + 3] = 255; }
+    return encodeUncompressedTga32TopLeftFromRgba(rgba, w, h).equals(bytes);
+  }
+  // …and a set that stops partway says how far it got. safeModWrite's refusal says "Nothing was changed." of the one file it could not
+  // write (a read-only flag, or one another program holds); the files before it in the set already hold the new picture, so the flag
+  // is part new and part old until it is set again. Said only when that is so: refused at the first file, the sentence is true as it is.
+  function flagSetStoppedPartway(err, writtenSoFar) {
+    const n = Array.isArray(writtenSoFar) ? writtenSoFar.length : 0;
+    if (!n) return err;
+    const said = String((err && err.message) || err).replace(/\s*Nothing was (?:changed|written)\.\s*/g, " ").trim();
+    return new Error(`${said} The ${n} flag file${n === 1 ? "" : "s"} before it in this set already hold${n === 1 ? "s" : ""} the new picture, so the flag is part new and part old until it is set again.`);
+  }
+
   function isFlagImportSourcePathAllowedTga(absPath) {
     const ext = path.extname(String(absPath || "")).toLowerCase();
     if (ext === ".tga") return true;
@@ -26821,10 +31035,6 @@ ${politicsLines}`;
       // for reads; getActiveRoot can be the game root if "Vanilla" is the active mod). Honors the
       // Settings "Allow editing vanilla game files" toggle via assertPathNotInGameRoot.
       assertPathNotInGameRoot(modAbs);
-      // ⛔ #nova-wrote-into-a-workshop-download (B2-20, B0-4; review of 8f4500a3) — and never into a Steam Workshop download. This route asks
-      // neither shared gate (it writes with fs.promises.writeFile), and resolveAllowedModDirectory lets the Workshop in for reading:
-      // an import aimed at a Workshop item wrote fifteen .tga files into it and deleted the author's same-stem .png flags.
-      assertNotAWorkshopDownload(modAbs);
       const flagsRoot = path.join(modAbs, "gfx", "flags");
       const mirrorTagRaw = String(req.body && req.body.mirrorTag ? req.body.mirrorTag : "")
         .trim()
@@ -26832,6 +31042,7 @@ ${politicsLines}`;
       const mirrorTag =
         COUNTRY_TAG_RE.test(mirrorTagRaw) && mirrorTagRaw !== stem.toUpperCase() ? mirrorTagRaw : "";
       const written = [];
+      const pooled = [];   // the pictures this set has copied into the backup pool (#a-flag-set-pools-a-picture-once)
       const meta = [];
       for (const spec of HOI4_FLAG_SIZE_PRESETS) {
         const dir = spec.sub ? path.join(flagsRoot, spec.sub) : flagsRoot;
@@ -26864,21 +31075,21 @@ ${politicsLines}`;
           throw new Error(`Expected 4 channels (RGBA) for TGA output, got ${info.channels}.`);
         }
         const tgaBuf = encodeUncompressedTga32TopLeftFromRgba(data, info.width, info.height);
-        await fs.promises.writeFile(outPath, tgaBuf);
+        writeFlagTga(outPath, tgaBuf, "flag-import", written, pooled);   // #flag-upload-no-backup
         written.push(outPath);
         meta.push({ label: spec.label, width: spec.w, height: spec.h, path: outPath });
         for (const ideology of HOI4_FLAG_IDEOLOGY_SUFFIXES) {
           const variantPath = path.join(dir, `${stem}_${ideology}.tga`);
-          await fs.promises.writeFile(variantPath, tgaBuf);
+          writeFlagTga(variantPath, tgaBuf, "flag-import", written, pooled);
           written.push(variantPath);
         }
         if (mirrorTag) {
           const mirrorBase = path.join(dir, `${mirrorTag}.tga`);
-          await fs.promises.writeFile(mirrorBase, tgaBuf);
+          writeFlagTga(mirrorBase, tgaBuf, "flag-import", written, pooled);
           written.push(mirrorBase);
           for (const ideology of HOI4_FLAG_IDEOLOGY_SUFFIXES) {
             const mirrorVariant = path.join(dir, `${mirrorTag}_${ideology}.tga`);
-            await fs.promises.writeFile(mirrorVariant, tgaBuf);
+            writeFlagTga(mirrorVariant, tgaBuf, "flag-import", written, pooled);
             written.push(mirrorVariant);
           }
         }
@@ -26926,8 +31137,9 @@ ${politicsLines}`;
   // Shared core: write the full HOI4 flag set for a stem from ANY sharp-readable image (PNG/JPG/BMP/standard
   // TGA; palette/indexed TGAs fall back to the manual decoder). Writes main 82×52 + medium 41×26 + small 10×7,
   // each with the communism/democratic/fascism/neutrality variants (optionally mirrored to a 2nd tag), and
-  // removes any stale same-stem .png. Returns { written, meta, usedPaletteDecoder }. Used by the focus-tree
-  // cosmetic-tag importer AND the Country Setup country-flag upload.
+  // removes any stale same-stem .png. Returns { written, meta, usedPaletteDecoder }. Used by the Country Setup
+  // country-flag upload; the focus-tree cosmetic-tag importer (/api/flags/import-custom-image) keeps its own copy
+  // of this loop, so a change to how a flag is written goes into both (#flag-upload-no-backup).
   async function writeHoi4FlagSetForStem({ sharp, srcAbs, flagsRoot, stem, mirrorTag }) {
     let paletteDecoded = null;
     try {
@@ -26944,6 +31156,7 @@ ${politicsLines}`;
       }
     }
     const written = [];
+    const pooled = [];   // the pictures this set has copied into the backup pool (#a-flag-set-pools-a-picture-once)
     const meta = [];
     for (const spec of HOI4_FLAG_SIZE_PRESETS) {
       const dir = spec.sub ? path.join(flagsRoot, spec.sub) : flagsRoot;
@@ -26957,21 +31170,21 @@ ${politicsLines}`;
       if (!info || info.width !== spec.w || info.height !== spec.h) throw new Error(`Resize produced unexpected dimensions for ${spec.label}.`);
       if (info.channels !== 4) throw new Error(`Expected 4 channels (RGBA) for TGA output, got ${info.channels}.`);
       const tgaBuf = encodeUncompressedTga32TopLeftFromRgba(data, info.width, info.height);
-      await fs.promises.writeFile(outPath, tgaBuf);
+      writeFlagTga(outPath, tgaBuf, "flag-upload", written, pooled);   // #flag-upload-no-backup
       written.push(outPath);
       meta.push({ label: spec.label, width: spec.w, height: spec.h, path: outPath });
       for (const ideology of HOI4_FLAG_IDEOLOGY_SUFFIXES) {
         const variantPath = path.join(dir, `${stem}_${ideology}.tga`);
-        await fs.promises.writeFile(variantPath, tgaBuf);
+        writeFlagTga(variantPath, tgaBuf, "flag-upload", written, pooled);
         written.push(variantPath);
       }
       if (mirrorTag) {
         const mirrorBase = path.join(dir, `${mirrorTag}.tga`);
-        await fs.promises.writeFile(mirrorBase, tgaBuf);
+        writeFlagTga(mirrorBase, tgaBuf, "flag-upload", written, pooled);
         written.push(mirrorBase);
         for (const ideology of HOI4_FLAG_IDEOLOGY_SUFFIXES) {
           const mirrorVariant = path.join(dir, `${mirrorTag}_${ideology}.tga`);
-          await fs.promises.writeFile(mirrorVariant, tgaBuf);
+          writeFlagTga(mirrorVariant, tgaBuf, "flag-upload", written, pooled);
           written.push(mirrorVariant);
         }
       }
@@ -27061,10 +31274,11 @@ ${politicsLines}`;
       try { spriteMapCache.clear(); } catch (_) {}
       try { iconCache.clear(); } catch (_) {}
       // #mod-index-fingerprint-blind-dirs — the mod index has a `country_no_flag` rule that reads exactly the
-      // directory we just wrote into, so the cached payload is now wrong. This write does not go through
+      // directory we just wrote into, so the cached payload is now wrong. This write did not go through
       // safeModWrite (which is the only other path that invalidates), so Home — which reads the cached index —
       // kept reporting "Country <TAG> has no flag" for the rest of the 5-minute TTL while Mod Health, which
-      // asks with ?fresh=1, reported it fixed. Two pages disagreeing about the same scan.
+      // asks with ?fresh=1, reported it fixed. Two pages disagreeing about the same scan. (It goes through
+      // safeModWrite now, #flag-upload-no-backup; this stays as the route's own, after the whole set.)
       try { invalidateModIndexCache(); } catch (_) {}
       res.json({ ok: true, tag, flagsRoot, written: result.written, meta: result.meta });
     } catch (err) {
@@ -27212,11 +31426,6 @@ ${politicsLines}`;
     // The mod's OWN eventwindow.gui is NEVER modified — non-destructive; a mod with a custom event layout
     // keeps its layout (we copy it into the override) and reverting is just deleting our file. Returns true
     // if written.
-    // ⛔ #nova-wrote-into-a-workshop-download (B2-20, B0-4; review of 8f4500a3) — never in a Steam Workshop download. GET
-    // /api/events/newspaper-styles runs this "heal" when the Events page opens, behind no route check, and the heal below copies the
-    // .nova-orig over the mod's eventwindow.gui and deletes it with raw fs calls before safeModWrite is asked for the override: on a
-    // Workshop item an older Nova had touched, opening the page restored and deleted the author's files. Both callers catch the throw.
-    assertNotAWorkshopDownload(modRoot);
     const own = p.eventGui;
     const origBak = own + NOVA_EVENTGUI_ORIG_SUFFIX;
     // Heal legacy damage: an OLD Nova version rewrote the mod's own gui IN PLACE. If we kept a backup, restore
@@ -27584,7 +31793,9 @@ ${politicsLines}`;
         }
         for (const fp of _listTxt(path.join(root, "events"))) { // OTHER EVENTS whose option/immediate fires it
           const content = _readEvtText(fp); if (!content.includes(eventId)) continue;
-          _blocksFiring(content, /(?:country_event|news_event|state_event|unit_leader_event|operative_leader_event)\s*=\s*\{/g, new RegExp(fireSrc, "g")).forEach((b) => { const eid = innerId(b.block); if (eid && eid !== eventId) add(out.events, { event: eid, file: path.basename(fp) }, "e:" + eid); });
+          // The firing event's OWN id (#an-event-is-named-by-its-own-id): the first raw `id =` of a block that fires this
+          // event above its own id line IS this event, so the block was dropped as "itself" and never listed as a trigger.
+          _blocksFiring(content, /(?:country_event|news_event|state_event|unit_leader_event|operative_leader_event)\s*=\s*\{/g, new RegExp(fireSrc, "g")).forEach((b) => { const eid = ownEventIdOfBlock(b.block); if (eid && eid !== eventId) add(out.events, { event: eid, file: path.basename(fp) }, "e:" + eid); });
         }
         for (const fp of _listTxt(path.join(root, "common", "scripted_effects"))) { // SCRIPTED EFFECTS
           const content = _readEvtText(fp); if (!content.includes(eventId)) continue;
@@ -27639,6 +31850,12 @@ ${politicsLines}`;
         // whether or not the unlink threw, and it is the same question the game asks when it loads the mod.
         const leftovers = [];
         [p.gfx, p.bg, p.overlay, p.optEntry, p.minimize].forEach((f) => {
+          // #newspaper-style-no-backup — THE BACKGROUND IS BACKED UP BEFORE IT IS DELETED, as a style applied below backs it up before
+          // it copies over it: a picture of the modder's own may be in it, and Remove deleted it with no copy kept. The other four
+          // files are Nova's own (its .gfx, and its copies of a style's overlay and button art). Here, beside its own unlink, and not
+          // above the loop: test-mod-writes-have-one-owner.js pairs a write with a backup of the same path text anywhere earlier in
+          // its route, so a backup of p.bg up there would excuse the copy below too, and that copy's own line could go unnoticed.
+          if (f === p.bg && fs.existsSync(f)) { try { backupAssetBeforeOverwrite(f, "newspaper"); } catch (_) {} }
           try { if (fs.existsSync(f)) fs.unlinkSync(f); } catch (_) {}
           try { if (fs.existsSync(f)) leftovers.push(path.relative(modRoot, f).split(path.sep).join("/")); } catch (_) {}
         });
@@ -27689,6 +31906,11 @@ ${politicsLines}`;
       if (!srcBg) throw new Error("That source has no event_news_bg.dds to copy.");
       const gfxIfaceDir = path.join(modRoot, "gfx", "interface");
       if (!fs.existsSync(gfxIfaceDir)) fs.mkdirSync(gfxIfaceDir, { recursive: true });
+      // #newspaper-style-no-backup — THE BACKGROUND A STYLE REPLACES IS BACKED UP FIRST, with Upload newspaper's own line. It is the
+      // file a newspaper picture of the modder's own goes into (Upload newspaper writes it; the page does not offer that upload yet,
+      // so a picture of their own is one they put there by hand), and this copied over it with no backup, while Upload newspaper,
+      // which writes the same file, backs it up before it replaces it.
+      if (fs.existsSync(p.bg)) { try { backupAssetBeforeOverwrite(p.bg, "newspaper"); } catch (_) {} }
       fs.copyFileSync(srcBg, p.bg);
       let hasButtons = false;
       if (srcOpt && srcMin) { fs.copyFileSync(srcOpt, p.optEntry); fs.copyFileSync(srcMin, p.minimize); hasButtons = true; }
@@ -28034,6 +32256,7 @@ ${politicsLines}`;
           const cachedData = JSON.parse(fs.readFileSync(persistentCachePath, "utf8"));
           if (cachedData.fingerprint === currentFingerprint && Array.isArray(cachedData.items)) {
             if (ideasCatalogEpoch === epochAtStart) ideasCatalogCache.set(cacheKey, { at: Date.now(), items: cachedData.items });
+            noteIconCacheHit(persistentCachePath); // #the-cache-forgot-what-it-uses
             respondItems(cachedData.items);
             return;
           }
@@ -28150,8 +32373,7 @@ ${politicsLines}`;
       //
       // Taken HERE, before the definition and its name are written, and the copy still made at the icon step: a backup that fails
       // refuses the whole import with nothing written, instead of after two writes have landed and been reported as a failure.
-      const picMatch = blockText.match(/^\s*picture\s*=\s*([A-Za-z0-9_\.:-]+)\s*$/m);
-      const token = picMatch ? String(picMatch[1] || "").trim() : "";
+      const token = ideaPictureTokenOf(blockText); // #idea-picture-trailing-blank
       const candidate = token ? path.join(sourceRoot, "gfx", "interface", "ideas", `${token}.dds`) : "";
       const hasPicture = !!candidate && fs.existsSync(candidate);
       const targetIconDir = path.join(activeRoot, "gfx", "interface", "ideas");
@@ -28313,15 +32535,15 @@ ${politicsLines}`;
       //
       // Same rule as #loc-upsert-blanks-desc: no description found means "leave it alone", not "clear it".
       const writeDesc = descVal !== "";
-      const nameRe = locLineRegExp(importLocKey);
-      const descRe = locLineRegExp(`${importLocKey}_desc`);
-      // asLiteralReplacement, or a dollar sign in the name or description acts as a regex backreference and
+      // Never a replacement string, or a dollar sign in the name or description acts as a regex backreference and
       // rewrites the file (#literal-loc-replacement). This is a SECOND copy of the idea localisation writer —
       // a static scan added to test-loc-dollar-safety.js is what found it, after a hand sweep of ten sites had
-      // already missed it twice.
-      locTxt = nameRe.test(locTxt) ? locTxt.replace(nameRe, (_m, _p, trail) => nameLine + (trail || "")) : `${locTxt.replace(/\s*$/, "")}\n${nameLine}\n`;
+      // already missed it twice. #loc-writer-keeps-the-line: an existing line keeps its indent, version and comment.
+      const nameInPlace = setLocLineValue(locTxt, importLocKey, nameVal);
+      locTxt = nameInPlace !== null ? nameInPlace : `${locTxt.replace(/\s*$/, "")}\n${nameLine}\n`;
       if (writeDesc) {
-        locTxt = descRe.test(locTxt) ? locTxt.replace(descRe, (_m, _p, trail) => descLine + (trail || "")) : `${locTxt.replace(/\s*$/, "")}\n${descLine}\n`;
+        const descInPlace = setLocLineValue(locTxt, `${importLocKey}_desc`, descVal);
+        locTxt = descInPlace !== null ? descInPlace : `${locTxt.replace(/\s*$/, "")}\n${descLine}\n`;
       }
       writeUtf8BomFile(targetLocPath, locTxt);
       imported.push("localization");
@@ -28407,8 +32629,12 @@ ${politicsLines}`;
   //       "none"    — nothing scores and there is no default tree.
   // A tie is broken toward the tree that names the country, then toward the later-loaded file; HOI4's own
   // tie-break is not documented, and no shipped tree set measured here produces one.
-  function focusTreeForCountry(modRoot, tag) {
-    const want = String(tag || "").trim().toUpperCase();
+  //
+  // ⛔ #generic-tree-list — ONE PARSE AND ONE RULE, FOR ONE COUNTRY AND FOR ALL OF THEM. The focus page lists every country
+  // with the tree it starts with (/api/focus/tree-list) and the country card asks for one (/api/focus/tree-for-country). Both
+  // decide through decideFocusTreeIndex over the same scan, so the list cannot give a country a tree the card denies it. The
+  // scan (every tree's rule, parsed once) is kept while every file it read is the same one (_focusTreeScanCache).
+  function scanFocusTreesForCountryChoice(modRoot) {
     let gameRoot = "";
     try { gameRoot = resolveHoi4GameRoot() || ""; } catch (_) { gameRoot = ""; }
     const roots = getActiveRoots(modRoot, "common/national_focus");
@@ -28419,62 +32645,244 @@ ${politicsLines}`;
       for (const rel of rels) owner.set(String(rel).toLowerCase(), idx);
       return rels;
     });
-    const trees = [];
+    const files = [];
     roots.forEach((root, idx) => {
+      for (const rel of relsByRoot[idx]) if (owner.get(String(rel).toLowerCase()) === idx) files.push({ root, rel, abs: path.join(root, rel) });
+    });
+    // The same files, each as it is now: size, both times and the file id (a rename-over changes it), and Nova's own writes to it.
+    const stampParts = [String(modRoot || ""), gameRoot, roots.join("|")];
+    for (const f of files) {
+      try { const st = fs.statSync(f.abs); stampParts.push(`${f.abs}|${st.size}|${st.mtimeMs}|${st.ctimeMs}|${st.ino}|${safeWrite.novaWritesTo(f.abs)}`); }
+      catch (_) { stampParts.push(`${f.abs}|-`); }
+    }
+    const stamp = stampParts.join("\n");
+    const cacheKey = path.resolve(String(modRoot || "."));
+    const known = focusCacheGet(_focusTreeScanCache, cacheKey);
+    if (known && known.stamp === stamp) return known.scan;
+    const layerOf = new Map();
+    for (const root of roots) {
       const inMod = path.resolve(root) === path.resolve(modRoot);
       const isBase = !!gameRoot && path.resolve(root) === path.resolve(gameRoot);
-      const sourceName = isBase ? "base game" : (inMod ? "your mod" : modDisplayName(root));
       // #country-card — which layer: the card opens a tree in the focus editor only from the mod or the base game. Opening a
-      // dependency's tree there makes that dependency the mod being edited, for every page.
-      const layer = isBase ? "base" : (inMod ? "mod" : "dependency");
-      for (const rel of relsByRoot[idx]) {
-        if (owner.get(String(rel).toLowerCase()) !== idx) continue;
-        const abs = path.join(root, rel);
-        let text = "";
-        try { text = fs.readFileSync(abs, "utf8"); } catch (_) { continue; }
-        for (const t of extractFocusTreeCountries(text)) {
-          const sc = scoreFocusTreeCountryBlock(t.countryBlock, want, t.tag);
-          trees.push({ treeId: t.treeId, isDefault: !!t.isDefault, file: abs, fileName: rel.split("/").pop(),
-            inMod, sourceName, layer, score: sc.score, names: sc.names, dlc: sc.dlc, order: trees.length });
-        }
+      // dependency's tree there made that dependency the mod being edited, for every page (#a-lower-layer-file-is-viewed-not-adopted).
+      layerOf.set(root, { inMod, sourceName: isBase ? "base game" : (inMod ? "your mod" : modDisplayName(root)), layer: isBase ? "base" : (inMod ? "mod" : "dependency") });
+    }
+    const trees = [];
+    for (const f of files) {
+      let text = "";
+      try { text = fs.readFileSync(f.abs, "utf8"); } catch (_) { continue; }
+      const L = layerOf.get(f.root);
+      const marker = readNovaCountryCopyMarker(text);
+      for (const t of extractFocusTreeCountries(text, { details: true })) {
+        // #a-focus-cache-keeps-every-mod — copies, so the cache keeps each tree's rule and not the file it was read from
+        const countryBlock = keptString(t.countryBlock), tag = keptString(t.tag);
+        trees.push({
+          treeId: keptString(t.treeId), isDefault: !!t.isDefault, file: f.abs, rel: f.rel, fileName: f.rel.split("/").pop(),
+          inMod: L.inMod, sourceName: L.sourceName, layer: L.layer, countryBlock, tag,
+          ownFocuses: t.ownFocuses, links: t.links.map(keptString), countryTags: [...countryBlockTagSet(countryBlock)], markerTag: marker ? keptString(marker.tag) : "",
+          // For a tag the rule never names, its score is the rule's base: what scoring it for nobody gives (focusTreeScoreCandidates).
+          candidates: focusTreeScoreCandidates(countryBlock, tag), base: scoreFocusTreeCountryBlock(countryBlock, "", tag),
+          topLevel: f.rel.split("/").length === 3,   // directly in common/national_focus, not in a folder under it
+        });
       }
-    });
-    const pub = (t) => t && ({ treeId: t.treeId, file: t.file, fileName: t.fileName, inMod: t.inMod,
-      sourceName: t.sourceName, layer: t.layer, isDefault: t.isDefault, score: t.score, dlc: t.dlc });
-
-    // load_focus_tree at the start of the game — the last unconditional one in the history's undated part.
+    }
+    // ⛔ #a-subfolder-tree-is-not-the-tree — WHEN TWO FILES DEFINE ONE TREE ID, THE FILE DIRECTLY IN common/national_focus IS THAT ID'S TREE.
+    // Rise of Nations ships its generic tree twice, both `id = generic_focus`, `default = yes`, `country = { factor = 1 }`: the live
+    // _RON_Generic_DNC.txt and an older copy in "WIP Trees/archive/_RON_Generic.txt". Nova reads subfolders, the two tied, the later
+    // file won, and the list gave 434 countries the archived tree — which a split and Copy Generic Tree then copied (1,809 focuses).
+    // RoN is the only installed mod with subfolders there and calls them "WIP Trees"; whether the game loads them is not settled, so
+    // subfolders are still read, but such a copy is never the tree of its id (`shadowed`), and on any tie (decideFocusTreeIndex) a
+    // file directly in the folder beats one in a subfolder.
+    const topIds = new Set(trees.filter((t) => t.topLevel).map((t) => t.treeId));
+    for (const t of trees) t.shadowed = !t.topLevel && topIds.has(t.treeId);
+    const scan = { trees };
+    focusCacheSet(_focusTreeScanCache, cacheKey, { stamp, scan });
+    return scan;
+  }
+  /** The game's choice for one country over a scan: { kind, idx (into scan.trees, -1 for none), sc (that tree's score for it) }.
+   *  `loadedId`: the tree its history's load_focus_tree names at the start, or "". */
+  function decideFocusTreeIndex(scan, want, loadedId) {
+    const trees = scan.trees;
+    // A tag of letters and digits is scored only by the rules that name it; anything else by every rule, as it always was.
+    const exact = !/^[A-Z0-9]+$/.test(want);
+    const memo = new Map();
+    const scoreAt = (i) => {
+      if (memo.has(i)) return memo.get(i);
+      const t = trees[i];
+      const sc = exact || t.candidates.has(want) ? scoreFocusTreeCountryBlock(t.countryBlock, want, t.tag) : t.base;
+      memo.set(i, sc);
+      return sc;
+    };
+    // ⛔ #a-subfolder-tree-is-not-the-tree — a subfolder's copy of a tree id a file directly in the folder defines (`shadowed`) is
+    // nobody's tree, and on every tie a file directly in common/national_focus beats one in a subfolder; then, as before, the tree
+    // that names the country, then the later file.
+    if (loadedId) {
+      for (let i = trees.length - 1; i >= 0; i--) if (trees[i].treeId === loadedId && !trees[i].shadowed) return { kind: "loaded", idx: i, sc: scoreAt(i) };
+    }
+    let best = -1, bestSc = null;
+    const winsTie = (i, sc) => (trees[i].topLevel !== trees[best].topLevel ? trees[i].topLevel : (sc.names || !bestSc.names));
+    for (let i = 0; i < trees.length; i++) {
+      if (trees[i].shadowed) continue;
+      const sc = scoreAt(i);
+      if (!(sc.score > 0)) continue;
+      if (best === -1 || sc.score > bestSc.score || (sc.score === bestSc.score && winsTie(i, sc))) { best = i; bestSc = sc; }
+    }
+    if (best !== -1) return { kind: bestSc.names ? "own" : (trees[best].isDefault ? "generic" : "shared"), idx: best, sc: bestSc };
+    let def = -1;
+    for (let i = trees.length - 1; i >= 0; i--) {
+      if (!trees[i].isDefault || trees[i].shadowed) continue;
+      if (def === -1 || (trees[i].topLevel && !trees[def].topLevel)) def = i;   // the last default tree, one directly in the folder first
+    }
+    if (def !== -1) return { kind: "generic", idx: def, sc: scoreAt(def) };
+    return { kind: "none", idx: -1, sc: null };
+  }
+  function publicFocusTreeChoice(scan, d) {
+    const t = d.idx >= 0 ? scan.trees[d.idx] : null;
+    return {
+      kind: d.kind,
+      tree: t ? { treeId: t.treeId, file: t.file, fileName: t.fileName, inMod: t.inMod, sourceName: t.sourceName, layer: t.layer,
+        isDefault: t.isDefault, score: d.sc.score, dlc: d.sc.dlc.slice() } : null,
+      treesScored: scan.trees.length,
+    };
+  }
+  // load_focus_tree at the start of the game: the last one the history runs by the start (historyStartState — its undated statements,
+  // then each dated block on or before `startKey`, the date a game of the mod starts on); "" when there is none.
+  // ⛔ #a-dated-start-block-is-the-start — this read the undated part only, and Millennium Dawn writes Syria's whole start inside its
+  // `2000.1.1 = { … }` block (`load_focus_tree = Syria_2000`), the start of every Millennium Dawn game: the list called Syria a country
+  // of a group tree and offered to give it a tree of its own, which the game would never use.
+  function historyStartLoadFocusTree(histPath, startKey = NaN) {
+    try {
+      const raw = fs.readFileSync(histPath, "utf8");
+      if (!/load_focus_tree/i.test(raw)) return "";   // nothing below can find one: the key is matched without regard to case
+      return historyStartState(raw, startKey).loadFocusTree;
+    } catch (_) { return ""; }
+  }
+  // …and where that line is, for a refusal to point at: { line (1-based), text, date (its dated block's, "" when undated) }; null
+  // when there is none.
+  function historyStartLoadFocusTreeLine(histPath, startKey = NaN) {
+    let raw = "";
+    try { raw = fs.readFileSync(histPath, "utf8"); } catch (_) { return null; }
+    const s = historyStartState(raw, startKey);
+    if (!s.loadFocusTree || s.loadFocusTreeAt < 0) return null;
+    const at = s.loadFocusTreeAt;
+    const start = raw.lastIndexOf("\n", at) + 1;
+    let end = raw.indexOf("\n", at);
+    if (end === -1) end = raw.length;
+    return { line: raw.slice(0, at).split("\n").length, text: raw.slice(start, end).replace(/\r$/, "").trim(), date: s.loadFocusTreeDate };
+  }
+  function focusTreeForCountry(modRoot, tag) {
+    const want = String(tag || "").trim().toUpperCase();
+    const scan = scanFocusTreesForCountryChoice(modRoot);
     let loadedId = "";
     try {
       const hist = findCountryHistoryFile(modRoot, want);
-      if (hist && hist.path) {
-        const undated = stripDatedBlocks(fs.readFileSync(hist.path, "utf8").replace(/#[^\n]*/g, ""));
-        for (const st of splitTopLevelPdxStatements(undated)) {
-          if (String(st.key).toLowerCase() !== "load_focus_tree") continue;
-          const v = String(st.value || "").trim();
-          if (v.startsWith("{")) {
-            const inner = splitTopLevelPdxStatements(v.slice(1, -1)).find((x) => String(x.key).toLowerCase() === "tree");
-            if (inner) loadedId = String(inner.value || "").trim();
-          } else loadedId = v;
-        }
-      }
+      if (hist && hist.path) loadedId = historyStartLoadFocusTree(hist.path, modBookmarkStart(modRoot).key);
     } catch (_) { loadedId = ""; }
-    if (loadedId) {
-      const hit = trees.filter((t) => t.treeId === loadedId).pop();
-      if (hit) return { kind: "loaded", tree: pub(hit), treesScored: trees.length };
-    }
+    return publicFocusTreeChoice(scan, decideFocusTreeIndex(scan, want, loadedId));
+  }
 
-    let best = null;
-    for (const t of trees) {
-      if (!(t.score > 0)) continue;
-      if (!best || t.score > best.score || (t.score === best.score && (t.names || !best.names))) best = t;
+  // ⛔ #generic-tree-list — THE FOCUS PAGE'S LIST: every country that loads (dynamic tags left out) with the tree the game gives it,
+  // decided as focusTreeForCountry decides; the generic trees with how many countries use them; and the trees no country starts
+  // with. kind: own (its own tree), group (a tree that wins for more than one country: sameTreeAs names the others), generic (the
+  // tree it falls back to — a `default = yes` tree, or one like Millennium Dawn's generic_focus that wants everybody), loaded (its
+  // history's load_focus_tree), none. readOnly: why the file cannot be saved from the focus page, or "".
+  function buildFocusTreeList(modRoot, opts = {}) {
+    const scan = scanFocusTreesForCountryChoice(modRoot);
+    let catalog = [];
+    try { catalog = collectCountryCatalogByRoots(modRoot) || []; } catch (_) { catalog = []; }
+    // ⛔ #a-namesake-on-the-map-comes-first — opts.holdsStates: which countries hold a state when the game starts, by the owner each
+    // state's history names, as the state catalogue reads it for the building panel (the same call, so the cache the focus page fills
+    // anyway). Of the countries one name lists — the base game's DDR, GER and WGR are all "Germany" — the search puts the one on the
+    // map first: A to Z put East Germany first, and Enter opened its view of the generic tree to a modder who meant Germany.
+    const holding = opts.holdsStates ? new Set() : null;
+    if (holding) {
+      try {
+        for (const st of collectStateCatalogByRoots(modRoot, collectBuildingLimitRulesByRoot(modRoot)) || []) if (st && st.ownerTag) holding.add(String(st.ownerTag).toUpperCase());
+      } catch (_) { holding.clear(); }
     }
-    if (best) {
-      const kind = best.names ? "own" : (best.isDefault ? "generic" : "shared");
-      return { kind, tree: pub(best), treesScored: trees.length };
+    let dynamic = new Set();
+    try {
+      // The roots collectCountryCatalogByRoots reads its tags from, the same way.
+      const gameRoot = resolveHoi4GameRoot();
+      const isVanilla = !modRoot || String(modRoot).toLowerCase() === String(gameRoot).toLowerCase();
+      dynamic = mapData.countryTagSectionsThatLoad({ modRoot: isVanilla ? gameRoot : modRoot, gameRoot, dependencyRoots: isVanilla ? [] : resolveModDependencyRoots(modRoot) }).dynamic || new Set();
+    } catch (_) { dynamic = new Set(); }
+    let layers = null;   // the layers resolved once, for both folders
+    try { layers = activeRootsLoader(modRoot); } catch (_) { layers = null; }
+    const findHist = countryHistoryFinder(modRoot, layers);
+    // ⛔ #a-dated-start-block-is-the-start — what its history loads BY THE START: a dated block on or before the date a game of the
+    // mod starts on counts (modBookmarkStart).
+    const start = modBookmarkStart(modRoot, layers);
+    const loadedFrom = new Map();   // a history file → its load_focus_tree: read once, whoever else is decided by it
+    const readOnlyByDir = new Map();
+    // the base game's reason first; then any other layer that is not the working mod, a Workshop base mod included (focusReadOnlyDependencyReason)
+    const readOnlyOf = (t) => {
+      const dir = path.dirname(t.file);
+      if (!readOnlyByDir.has(dir)) readOnlyByDir.set(dir, focusFileReadOnlyReason(t.file));
+      const why = readOnlyByDir.get(dir);
+      return why || t.layer !== "dependency" ? why : focusReadOnlyDependencyReason(t.sourceName);
+    };
+    const seen = new Set();
+    const decided = [];
+    for (const c of catalog) {
+      const tag = String((c && c.tag) || "").trim().toUpperCase();
+      if (!tag || seen.has(tag) || dynamic.has(tag)) continue;
+      seen.add(tag);
+      let loadedId = "";
+      try {
+        const h = findHist(tag);
+        if (h && h.path) {
+          if (!loadedFrom.has(h.path)) loadedFrom.set(h.path, historyStartLoadFocusTree(h.path, start.key));
+          loadedId = loadedFrom.get(h.path);
+        }
+      } catch (_) { loadedId = ""; }
+      // the name the list shows, the one the game shows at the start when that is another, and every other name a search finds it by
+      decided.push({ tag, name: String((c && c.displayName) || tag), shownName: String((c && c.shownName) || ""),
+        names: Array.isArray(c && c.names) ? c.names.map(String) : [], d: decideFocusTreeIndex(scan, tag, loadedId) });
     }
-    const fallback = trees.filter((t) => t.isDefault).pop();
-    if (fallback) return { kind: "generic", tree: pub(fallback), treesScored: trees.length };
-    return { kind: "none", tree: null, treesScored: trees.length };
+    const isGenericKind = (k) => k === "generic" || k === "shared";
+    const startsWith = new Map();   // tree index → the countries whose own (or loaded) tree it is
+    const fallsBackTo = new Map();  // tree index → how many countries fall back to it
+    for (const x of decided) {
+      if (x.d.idx < 0) continue;
+      if (isGenericKind(x.d.kind)) fallsBackTo.set(x.d.idx, (fallsBackTo.get(x.d.idx) || 0) + 1);
+      else { if (!startsWith.has(x.d.idx)) startsWith.set(x.d.idx, []); startsWith.get(x.d.idx).push(x.tag); }
+    }
+    const where = (t) => ({ treeId: t.treeId, relPath: t.rel, file: t.file, fileName: t.fileName, layer: t.layer, sourceName: t.sourceName, readOnly: readOnlyOf(t) });
+    // A copy Nova made for a country and gave back to the generic tree (its country block names nobody), in the mod: a later
+    // split for that country can take it back instead of copying again.
+    const unassigned = new Map();
+    for (const t of scan.trees) {
+      if (t.layer !== "mod" || !t.markerTag || t.countryTags.length || unassigned.has(t.markerTag)) continue;
+      unassigned.set(t.markerTag, { relPath: t.rel, treeId: t.treeId });
+    }
+    const countries = decided.map((x) => {
+      const t = x.d.idx >= 0 ? scan.trees[x.d.idx] : null;
+      let kind = isGenericKind(x.d.kind) ? "generic" : x.d.kind;
+      let sameTreeAs = [];
+      if (kind === "own") {
+        const all = startsWith.get(x.d.idx) || [];
+        if (all.length > 1) { kind = "group"; sameTreeAs = all.filter((g) => g !== x.tag).sort(); }
+      }
+      return {
+        key: `country:${x.tag}`, tag: x.tag, name: x.name, shownName: x.shownName, names: x.names, kind,
+        ...(holding ? { holdsStates: holding.has(x.tag) } : {}),
+        ...(t ? where(t) : { treeId: "", relPath: "", file: "", fileName: "", layer: "", sourceName: "", readOnly: "" }),
+        sameTreeAs,
+        novaCopy: !!t && t.markerTag === x.tag && t.countryTags.length === 1 && t.countryTags[0] === x.tag,
+        unassignedCopy: unassigned.get(x.tag) || null,
+      };
+    }).sort((a, b) => a.name.localeCompare(b.name) || (a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : 0));
+    const generic = [...fallsBackTo.entries()].sort((a, b) => b[1] - a[1] || a[0] - b[0]).map(([idx, usedBy]) => {
+      const t = scan.trees[idx];
+      return { key: `generic:${t.treeId}|${t.rel}`, ...where(t), usedBy, ownFocuses: t.ownFocuses, links: t.links.slice() };
+    });
+    const others = [];
+    scan.trees.forEach((t, idx) => {
+      if (startsWith.has(idx) || fallsBackTo.has(idx)) return;
+      others.push({ key: `tree:${t.treeId}|${t.rel}`, ...where(t), novaCopyOf: t.markerTag || "" });
+    });
+    return { generic, countries, others, treesScored: scan.trees.length, start: { date: start.date, source: start.source } };
   }
 
   app.get("/api/focus/tree-for-country", (req, res) => {
@@ -28485,6 +32893,566 @@ ${politicsLines}`;
       res.json({ ok: true, tag, ...focusTreeForCountry(modRoot, tag) });
     } catch (err) {
       res.status(400).json({ error: err.message || String(err) });
+    }
+  });
+
+  // ⛔ #generic-tree-list — every country and the tree it starts with, for the focus page's picker (buildFocusTreeList).
+  app.get("/api/focus/tree-list", (req, res) => {
+    try {
+      const modRoot = String(req.query.modPath || "").trim() || getActiveRoot();
+      res.json({ ok: true, modPath: modRoot, ...buildFocusTreeList(modRoot, { holdsStates: true }) });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message || String(err) });
+    }
+  });
+
+  // ── ⛔ #a-country-gets-its-own-tree (S5-S7) — A COUNTRY'S OWN TREE, BACK TO GENERIC, A LOWER LAYER'S FILE TAKEN INTO THE MOD ──
+  //
+  // Bhutan starts with the generic tree. An edit made as Bhutan sees it must not change the tree of the 265 countries that share
+  // it, so the edit gives Bhutan its own: a copy of the tree it has (buildCountryTreeCopy) in the working mod, naming Bhutan, under
+  // a tree id, focus ids and file names no layer has. Every request names the working mod; none of them changes which mod is active.
+
+  // Every focus id and tree id in EVERY layer of a mod — getActiveRoots with no folder: the base game and every dependency, a layer
+  // a replace_path hides included (a name it holds is not worth the doubt) — kept while every file is the same one.
+  function treeCopyLayerIndex(modRoot) {
+    const roots = getActiveRoots(modRoot);
+    const files = [];
+    for (const root of roots) {
+      let rels = [];
+      try { rels = listFocusTxtRelativePathsUnderMod(root); } catch (_) { rels = []; }
+      for (const rel of rels) files.push(path.join(root, rel));
+    }
+    const stamp = files.map((f) => { try { const st = fs.statSync(f); return `${f}|${st.size}|${st.mtimeMs}|${safeWrite.novaWritesTo(f)}`; } catch (_) { return `${f}|-`; } }).join("\n");
+    const key = path.resolve(String(modRoot || "."));
+    const known = focusCacheGet(_treeCopyLayerCache, key);
+    if (known && known.stamp === stamp) return known.idx;
+    const focusIds = new Set(), treeIds = new Set();
+    for (const f of files) {
+      let text = "";
+      try { text = fs.readFileSync(f, "utf8"); } catch (_) { continue; }
+      const d = focusFileDefinedIds(text);
+      // #a-focus-cache-keeps-every-mod — each id a copy: one cut from the file kept the whole file (every layer's national_focus)
+      for (const id of d.focuses) focusIds.add(keptString(id));
+      for (const id of d.trees) treeIds.add(keptString(id));
+    }
+    // a relative path any layer has (asked of the disk each time: a file of any kind, a folder too)
+    const hasRel = (rel) => roots.some((r) => { try { return fs.existsSync(path.join(r, ...String(rel).split("/"))); } catch (_) { return false; } });
+    const idx = { roots, focusIds, treeIds, hasRel };
+    focusCacheSet(_treeCopyLayerCache, key, { stamp, idx });
+    return idx;
+  }
+
+  // The copy's names (S4): `<TAG>_` unless an id it makes exists in a layer (`<TAG>_2_`, …), tree id `<TAG>_focus` (+ `_2`…) and
+  // file `common/national_focus/<TAG>_focus.txt` (+ `_2`…), each free in every layer, the mod included.
+  function pickTreeCopyNames(idx, tag, ownIds) {
+    const T = String(tag).toUpperCase();
+    let prefix = `${T}_`;
+    for (let n = 2; n < 100 && ownIds.some((id) => idx.focusIds.has(prefix + id)); n++) prefix = `${T}_${n}_`;
+    let treeId = `${T}_focus`;
+    for (let n = 2; n < 100 && idx.treeIds.has(treeId); n++) treeId = `${T}_focus_${n}`;
+    let relPath = `common/national_focus/${T}_focus.txt`;
+    for (let n = 2; n < 100 && idx.hasRel(relPath); n++) relPath = `common/national_focus/${T}_focus_${n}.txt`;
+    return { prefix, treeId, relPath };
+  }
+  // …and refuses a name a layer still has (a hundred taken in a row).
+  function assertTreeCopyNamesFree(idx, { renames, treeId, relPath }) {
+    const taken = [...renames.values()].filter((id) => idx.focusIds.has(id));
+    if (taken.length) throw new Error(`the focus id${taken.length === 1 ? "" : "s"} ${treeCopyListWords(taken, 4)} already exist${taken.length === 1 ? "s" : ""} in a layer of this mod`);
+    if (idx.treeIds.has(treeId)) throw new Error(`a tree with the id ${treeId} already exists in a layer of this mod`);
+    if (relPath && idx.hasRel(relPath)) throw new Error(`${relPath} already exists in a layer of this mod`);
+  }
+
+  // Which languages name any of `keys`, and the folder (relative to its layer) each language's names of them sit in, read over every
+  // layer's localisation, highest priority first (so a mod's own layout wins). Kept a minute, and dropped by any localisation write.
+  function treeCopyLocLanguages(roots, keys, cacheKey) {
+    const known = focusCacheGet(_treeCopyLocScanCache, cacheKey);
+    if (known && known.epoch === localizationWriteEpoch && Date.now() - known.at < 60000) return known.out;
+    const out = new Map();   // lang -> { dir, keys: Set }
+    const lineRe = /^[ \t]*([^\s:#"]+):\d*[ \t]*"/gm;
+    const walk = (dir, relDir, depth) => {
+      let ents = [];
+      try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return; }
+      for (const e of ents) {
+        if (e.isDirectory()) { if (depth < 5) walk(path.join(dir, e.name), `${relDir}/${e.name}`, depth + 1); continue; }
+        const lm = /_l_([a-z_]+)\.yml$/i.exec(e.name);
+        if (!e.isFile() || !lm) continue;
+        let text = "";
+        try { text = fs.readFileSync(path.join(dir, e.name), "utf8"); } catch (_) { continue; }
+        const lang = lm[1].toLowerCase();
+        lineRe.lastIndex = 0;
+        let m;
+        while ((m = lineRe.exec(text)) !== null) {
+          if (!keys.has(m[1])) continue;
+          if (!out.has(lang)) out.set(lang, { dir: relDir.replace(/\/replace$/i, ""), keys: new Set() });
+          out.get(lang).keys.add(keptString(m[1]));   // #a-focus-cache-keeps-every-mod — not a view into the whole localisation file
+        }
+      }
+    };
+    for (const root of roots.slice().reverse()) for (const top of ["localisation", "localization"]) walk(path.join(root, top), top, 0);
+    focusCacheSet(_treeCopyLocScanCache, cacheKey, { at: Date.now(), epoch: localizationWriteEpoch, out });
+    return out;
+  }
+
+  // The copy's names (S4): English = the source's English text as it is (what Nova's editor shows); every other language the source
+  // names a focus in = an alias to the source's own key (`$<id>$`, the base game's ah_ precedent). One new file per language,
+  // `<dir>/<newTreeId>_l_<lang>.yml` (BOM, header, the names marker), named so no layer has that path. → [{ relPath, content, lang, entries }]
+  function treeCopyLocFiles(modRoot, idx, { sourceFile, sourceTreeId, ownIds, renames, newTreeId, relTree, eol }) {
+    const keys = new Set();
+    for (const id of ownIds) { keys.add(id); keys.add(`${id}_desc`); }
+    const langs = treeCopyLocLanguages(idx.roots, keys, `${idx.roots.join("|")}|${path.resolve(sourceFile)}|${sourceTreeId}`);
+    let loc = { names: {}, descriptions: {} };
+    try { loc = getLocalizationMap(modRoot) || loc; } catch (_) { /* no names: the copy shows its ids */ }
+    const english = (k) => { const v = k.endsWith("_desc") ? (loc.descriptions || {})[k] : (loc.names || {})[k]; return typeof v === "string" ? v : null; };
+    const files = [];
+    for (const lang of ["english", ...[...langs.keys()].filter((l) => l !== "english").sort()]) {
+      const entries = [];
+      for (const id of ownIds) {
+        const to = renames.get(id);
+        for (const [from, key] of [[id, to], [`${id}_desc`, `${to}_desc`]]) {
+          if (lang === "english") { const v = english(from); if (v !== null) entries.push({ key, value: v }); }
+          else if (langs.get(lang).keys.has(from)) entries.push({ key, raw: `$${from}$` });
+        }
+      }
+      if (!entries.length) continue;
+      const dir = (langs.get(lang) && langs.get(lang).dir) || `localisation/${lang}`;
+      let relPath = `${dir}/${newTreeId}_l_${lang}.yml`;
+      for (let n = 2; n < 100 && idx.hasRel(relPath); n++) relPath = `${dir}/${newTreeId}_${n}_l_${lang}.yml`;
+      files.push({ relPath, lang, entries: entries.length, content: buildTreeCopyLocFile({ lang, relTree, entries, eol }) });
+    }
+    return files;
+  }
+
+  // ⛔ Write NEW files into the mod in the order given, or none at all: on any failure, each file THIS call created that is still byte
+  // for byte what it wrote is MOVED out of the mod into Nova's store (copies_taken_back; never deleted), each folder it made is removed
+  // while it is empty, and the error says "Nothing was written: <why>". A file someone changed meanwhile stays, and the error names it.
+  function writeNewModFilesOrTakeBack(modRoot, files, reason) {
+    const created = [];
+    const madeDirs = [];
+    try {
+      for (const f of files) {
+        const abs = path.join(modRoot, ...f.relPath.split("/"));
+        if (fs.existsSync(abs)) throw new Error(`${f.relPath} is already in your mod`);
+        const need = [];
+        for (let d = path.dirname(abs); !fs.existsSync(d) && path.dirname(d) !== d; d = path.dirname(d)) need.unshift(d);
+        for (const d of need) { fs.mkdirSync(d); madeDirs.push(d); }
+        if (f.loc) writeUtf8BomFile(abs, f.content, reason); else safeModWrite(abs, f.content, reason);
+        created.push({ abs, rel: f.relPath, bytes: fs.readFileSync(abs) });
+      }
+      return created.map((c) => c.rel);
+    } catch (err) {
+      const left = [];
+      for (const c of created.slice().reverse()) {
+        let same = false;
+        try { same = fs.readFileSync(c.abs).equals(c.bytes); } catch (_) { same = false; }
+        if (!same) { left.push(`${c.rel} (it changed after Nova wrote it)`); continue; }
+        const r = mapData.moveFileOutOfMod(modRoot, c.rel, "copies_taken_back");
+        if (!r.moved) left.push(`${c.rel} (${r.error})`);
+      }
+      for (const d of madeDirs.slice().reverse()) { try { fs.rmdirSync(d); } catch (_) { /* not empty, or held open: it stays */ } }
+      const why = (err && err.message) || String(err);
+      throw new Error(left.length
+        ? `Nova could not finish (${why}) and could not take back ${treeCopyListWords(left)}: ${left.length === 1 ? "it is" : "they are"} still in your mod.`
+        : `Nothing was written: ${why}`);
+    }
+  }
+  // Why the previews' writes would be refused, for the page to say before it asks: the base game
+  // (focusFileReadOnlyReason's rule). The writes themselves are refused by checkActiveRootNotGameRoot, as every writer's are.
+  function treeWriteRefusal(modRoot) {
+    const why = focusFileReadOnlyReason(path.join(modRoot, "common", "national_focus", "_.txt"));
+    return why ? `Nova does not write into this mod: it is a ${why}.` : "";
+  }
+  const layerLabelOf = (root) => {
+    let g = "";
+    try { g = resolveHoi4GameRoot() || ""; } catch (_) { g = ""; }
+    return g && path.resolve(root).toLowerCase() === path.resolve(g).toLowerCase() ? "the base game" : (modDisplayName(root) || path.basename(root));
+  };
+
+  // What the split changes besides the tree, for this country only (the cry-wolf rule: never a line that cannot apply to it).
+  function countryOwnTreeNotes(modRoot, p) {
+    const notes = [];
+    let loc = { names: {} };
+    try { loc = getLocalizationMap(modRoot) || loc; } catch (_) { /* ids stand in for names */ }
+    const rawName = (k) => (loc.names && typeof loc.names[k] === "string" ? loc.names[k] : "");
+    // ⛔ #a-note-reads-as-the-game-shows-it — a name a note quotes, in the words the game shows this country: one level of `$key$` (a
+    // text that is an alias to another key's), then plainLocWords — [ROOT.GetName] / [ROOT.GetNameDef] (/ …DefCap) as its name and
+    // [ROOT.GetAdjective] as its adjective (<TAG>_ADJ, else its name), another scope's name as "another country", any other token
+    // as "…", and no § colour code. The notes showed "Coax [FROM.GetName] to join the Nordic Defense Council" and "§YThe Declaration
+    // of the Rights of Man…§!". A name with no words left is no name: the place is named by its id, which is always there to find.
+    // (The copy's own English names are copied as they are: the game resolves those itself.)
+    const oneLevel = (v) => String(v || "").replace(/\$([A-Za-z0-9_.\-]+)(?:\|[^$\s]*)?\$/g, (m, key) => rawName(key) || m);
+    const adjective = plainLocWords(oneLevel(rawName(`${p.T}_ADJ`)), { name: p.name }) || p.name;
+    const nameOf = (k) => plainLocWords(oneLevel(rawName(k)), { name: p.name, adjective });
+    const startKey = modBookmarkStart(modRoot).key;
+    const treeWord = p.entry.kind === "group" ? `the tree ${p.entry.treeId}` : "the generic tree";
+    const Cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+    if (!p.ownIds.length && p.keepByDefault.length) {
+      notes.push({ kind: "branches-kept", text: `${Cap(treeWord)} has no focuses of its own, only its shared trees, so the ${p.keepByDefault.length === 1 ? "one" : p.keepByDefault.length} that reach${p.keepByDefault.length === 1 ? "es" : ""} ${p.name} ${p.keepByDefault.length === 1 ? "is" : "are"} kept.` });
+    }
+    try {
+      const hist = findCountryHistoryFile(modRoot, p.T);
+      if (hist && hist.path) {
+        for (const g of historyFocusCompletions(fs.readFileSync(hist.path, "utf8"), new Set(p.ownIds))) {
+          // ⛔ #a-dated-start-block-is-the-start — a dated block on or before the start runs at the start of every game of the mod
+          const when = !g.date || historyDateKey(g.date) <= startKey ? "At the start of the game" : `In a game started on or after ${g.date}`;
+          // each focus by its name and its id (#a-note-reads-as-the-game-shows-it: the id is always there to find)
+          const doneWords = g.ids.map((id) => { const nm = nameOf(id); return nm ? `${nm} (${id})` : id; });
+          notes.push({ kind: "history", text: `${when} ${p.name} begins with ${g.ids.length} focus${g.ids.length === 1 ? "" : "es"} of ${treeWord} already done: ${treeCopyListWords(doneWords)}. Its own tree starts with none of them done.` });
+        }
+      }
+    } catch (_) { /* a history Nova cannot read says nothing */ }
+    const has = [], load = [], placed = new Map();
+    const srcRel = String(p.entry.relPath || "").toLowerCase();
+    for (const ref of typeof p.ctx.treeRefs === "function" ? p.ctx.treeRefs(p.entry.treeId) : []) {
+      const info = p.ctx.fileInfo(ref.file);
+      const rel = info ? String(info.rel || "").toLowerCase() : "";
+      if (rel === srcRel && ref.index > p.where.start && ref.index < p.where.close) continue;   // the tree's own line: the copy renames it
+      const chain = p.ctx.blockChainAt(ref.file, ref.index);
+      if (rel.startsWith("common/national_focus/") && chain[0]) {
+        if (/^focus_tree$/i.test(chain[0].key)) continue;   // a line of another tree, which is never this country's
+        if (/^(shared_focus|joint_focus)$/i.test(chain[0].key)) {
+          const idSt = splitTopLevelPdxStatements(chain[0].body).find((s) => String(s.key).toLowerCase() === "id");
+          const sid = idSt ? String(idSt.value || "").trim() : "";
+          const roots = sid && p.model.defs.has(sid) ? [...p.model.rootsOf(sid)] : [];
+          const b = p.branches.find((x) => roots.includes(x.rootId) && x.verdict !== "no");
+          if (b) { if (!placed.has(b.rootId)) placed.set(b.rootId, new Set()); placed.get(b.rootId).add(sid); }
+          continue;
+        }
+      }
+      if (treeRefVerdictFor(ref, p.T, p.ctx) === "no") continue;
+      const place = treeRefPlace(ref, p.ctx, nameOf);
+      if (ref.kind === "has") has.push(place);
+      else load.push(treeRefWhen(ref, p.ctx, startKey, place));   // when, precisely (#a-dated-start-block-is-the-start)
+    }
+    const uniq = (xs) => [...new Set(xs)];
+    if (has.length) {
+      const u = uniq(has);
+      notes.push({ kind: "has_focus_tree", text: `${u.length === 1 ? "One place asks" : `${u.length} places ask`} whether ${p.name} has ${treeWord} (has_focus_tree = ${p.entry.treeId}): ${treeCopyListWords(u)}. With its own tree it no longer has ${p.entry.treeId}, so ${u.length === 1 ? "that answer changes" : "those answers change"}.` });
+    }
+    if (load.length) {
+      const u = uniq(load);
+      const orWords = (xs, n = 6) => (xs.length > n ? `${xs.slice(0, n).join(", ")} or ${xs.length - n} more` : (xs.length > 1 ? `${xs.slice(0, -1).join(", ")} or ${xs[xs.length - 1]}` : xs.join("")));
+      notes.push({ kind: "load_focus_tree", text: `${p.name} is given ${treeWord} back (load_focus_tree = ${p.entry.treeId}) ${orWords(u)}: from then on the game uses ${treeWord} for ${p.name}, not its own tree.` });
+    }
+    for (const [rootId, ids] of placed) {
+      notes.push({ kind: "shared-placed", text: `${ids.size === 1 ? "A shared focus" : `${ids.size} shared focuses`} of ${rootId} ${ids.size === 1 ? "is" : "are"} placed or gated for ${p.entry.treeId} by name (has_focus_tree = ${p.entry.treeId}): if you keep that shared tree, ${p.name}'s own tree does not match ${ids.size === 1 ? "it" : "them"}.` });
+    }
+    for (const b of p.branches) {
+      if (!b.joint || !b.partners.length || b.verdict === "no" || p.keepByDefault.includes(b.rootId)) continue;
+      const shown = nameOf(b.rootId);
+      notes.push({ kind: "joint", text: `${p.name} leaves the joint focuses of ${shown ? `“${shown}” (${b.rootId})` : b.rootId} it takes with ${treeCopyListWords(b.partners.map((t) => p.nameOfTag(t)))}, unless you keep that shared tree.` });
+    }
+    const layerWord = p.entry.layer === "base" ? ", including game updates" : (p.entry.layer === "dependency" ? `, including ${p.entry.sourceName} updates` : "");
+    notes.push({ kind: "does-not-follow", text: `Its own tree does not follow later changes to ${treeWord}${layerWord}.` });
+    return notes;
+  }
+
+  // A copy's forcedRoots in the answer (the preview's and the POST's alike): each root with the references that keep it, and a note
+  // in plain words. A reference from the tree's header (initial_show_position…) is not one of the country's focuses.
+  function treeCopyForcedRoots(forced, name, ownIds) {
+    const own = new Set(ownIds);
+    return (forced || []).map((r) => {
+      const n = new Set(r.refs.map((x) => x.in).filter((x) => own.has(x))).size;
+      const note = n
+        ? `${r.rootId} stays linked: ${n} of ${name}'s focuses need${n === 1 ? "s" : ""} focuses from it.`
+        : `${r.rootId} stays linked: the tree's header points at focuses from it.`;
+      return { rootId: r.rootId, refs: r.refs, note };
+    });
+  }
+
+  // The split's plan for one country, shared by the preview and the POST. Refuses a country that has its own tree, one its history
+  // gives a tree, or one no tree reaches.
+  function planCountryOwnTree(modRoot, tag) {
+    const T = String(tag || "").trim().toUpperCase();
+    if (!/^[A-Z][A-Z0-9]{2}$/.test(T)) throw new Error(`"${String(tag || "")}" is not a country tag: a tag is exactly 3 characters starting with a letter, like GER.`);
+    const list = buildFocusTreeList(modRoot);
+    const entry = list.countries.find((c) => c.tag === T);
+    if (!entry) throw new Error(`${T} is not a country that loads with this mod.`);
+    const name = entry.name || T;
+    if (entry.kind === "own") throw new Error(`${name} already has its own tree (${entry.treeId} in ${entry.fileName}): edit that one.`);
+    if (entry.kind === "loaded") throw new Error(`${name}'s history gives it ${entry.treeId} with load_focus_tree, which the game uses whatever a tree's own rule says: change that line in its history first.`);
+    if (entry.kind !== "generic" && entry.kind !== "group" || !entry.file) throw new Error(`No tree reaches ${name}, so there is no tree to copy: + New Tree makes one for it.`);
+    const sourceText = fs.readFileSync(entry.file, "utf8");
+    const where = findFocusTreeBlock(sourceText, entry.treeId);
+    if (!where) throw new Error(`${entry.fileName} holds no focus tree with the id ${entry.treeId}.`);
+    const masked = maskPdxNonCode(sourceText.slice(where.open, where.close) + "}");
+    const ownIds = focusTreeOwnFocusIds(masked);
+    const links = focusTreeOwnFocusesAndLinks(masked).links;
+    const idx = treeCopyLayerIndex(modRoot);
+    const names = pickTreeCopyNames(idx, T, ownIds);
+    const model = buildSharedFocusModel(sharedFocusFileTexts(modRoot));
+    const ctx = allowBranchIndexFor(modRoot);
+    const scan = scanFocusTreesForCountryChoice(modRoot);
+    const linksOf = new Map(scan.trees.map((t) => [`${path.resolve(t.file).toLowerCase()}|${t.treeId}`, t.links]));
+    const tagNames = new Map(list.countries.map((c) => [c.tag, c.name || c.tag]));
+    // #a-reason-names-countries-by-name — a reason names a country as the page does: "Nepal (NEP)"
+    const whoOf = (t) => { const n = tagNames.get(String(t || "").toUpperCase()); return n && n !== t ? `${n} (${t})` : String(t || ""); };
+    const branches = links.map((rootId) => {
+      const d = model.defs.get(rootId);
+      if (!d) return { rootId, found: false, verdict: "no", why: "no shared focus with this id loads with this mod", focusCount: 0, joint: false, partners: [] };
+      const j = judgeAllowBranch(d.allowBranch, T, ctx, { who: whoOf });
+      let partners = [];
+      if (d.joint && j.verdict !== "no") {
+        partners = list.countries.filter((c) => c.tag !== T && c.file && (linksOf.get(`${path.resolve(c.file).toLowerCase()}|${c.treeId}`) || []).includes(rootId))
+          .filter((c) => judgeAllowBranch(d.allowBranch, c.tag, ctx).verdict === "yes").map((c) => c.tag);
+      }
+      return { rootId, found: true, file: d.file, relPath: d.rel || "", verdict: j.verdict, why: j.why, focusCount: model.branch(rootId).length, joint: !!d.joint, partners };
+    });
+    // owner, 2026-11-28: keep "nothing" — unless the tree is only its shared trees (Road to 56, Old World Blues' gentribal…)
+    const keepByDefault = ownIds.length ? [] : branches.filter((b) => b.verdict === "yes" || b.verdict === "maybe").map((b) => b.rootId);
+    // ⛔ #the-split-preview-says-what-stays-linked — the shared trees the copy links whatever the page keeps: the POST keeps a root a
+    // focus of the copy names (buildCountryTreeCopy's forcedRoots) and the preview did not say so, so Qatar's confirm read "links no
+    // shared trees" and the copy linked GCC_the_gcc. The same copier, made with nothing kept, nothing written.
+    const sharedRootsOf = (id) => (model.defs.has(id) ? model.rootsOf(id) : null);
+    const forcedRoots = treeCopyForcedRoots(buildCountryTreeCopy(sourceText, {
+      sourceTreeId: entry.treeId, tag: T, newTreeId: names.treeId, prefix: names.prefix, keepRoots: [], eol: treeCopyEolOf(sourceText), marker: "", sharedRootsOf,
+    }).forcedRoots, name, ownIds);
+    const p = { T, name, entry, list, sourceText, where, ownIds, links, idx, names, model, ctx, branches, keepByDefault, forcedRoots, sharedRootsOf, nameOfTag: (t) => tagNames.get(t) || t };
+    p.notes = countryOwnTreeNotes(modRoot, p);
+    return p;
+  }
+  const publicCountryOwnTreePlan = (p, modRoot) => ({
+    tag: p.T, name: p.name, kind: p.entry.kind,
+    source: { treeId: p.entry.treeId, relPath: p.entry.relPath, fileName: p.entry.fileName, layer: p.entry.layer, sourceName: p.entry.sourceName },
+    target: { relPath: p.names.relPath, treeId: p.names.treeId, prefix: p.names.prefix },
+    reuse: p.entry.unassignedCopy || null, ownFocuses: p.ownIds.length, branches: p.branches, keepByDefault: p.keepByDefault, notes: p.notes,
+    forcedRoots: p.forcedRoots,
+    readOnly: treeWriteRefusal(modRoot),
+  });
+
+  // S5 — what giving a country its own tree would do (writes nothing).
+  app.get("/api/focus/country-own-tree/preview", (req, res) => {
+    try {
+      const modRoot = String(req.query.modPath || "").trim() || getActiveRoot();
+      res.json({ ok: true, ...publicCountryOwnTreePlan(planCountryOwnTree(modRoot, req.query.tag), modRoot) });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message || String(err) });
+    }
+  });
+
+  // S5 — give it. Its names first and the tree last; any failure takes back every file this request wrote ("Nothing was written").
+  // `reuse` with a copy Nova made for the country and gave back to the generic tree: that copy is given to it again, nothing copied.
+  // `keep`: the shared trees (roots) the copy links; a root a focus of the copy names is kept whatever it says (forcedRoots).
+  // `dryRun`: everything the POST would write, as text, and nothing written.
+  app.post("/api/focus/country-own-tree", express.json(), (req, res) => {
+    try {
+      const body = req.body || {};
+      const modRoot = String(body.modPath || "").trim();
+      if (!modRoot || !path.isAbsolute(modRoot)) throw new Error("Missing or invalid mod path.");
+      if (!fs.existsSync(modRoot) || !fs.statSync(modRoot).isDirectory()) throw new Error("Mod path does not exist.");
+      const dryRun = !!body.dryRun;
+      if (!dryRun) {
+        checkActiveRootNotGameRoot(modRoot);
+      }
+      const p = planCountryOwnTree(modRoot, body.tag);
+      if (body.reuse && p.entry.unassignedCopy) {
+        const u = p.entry.unassignedCopy;
+        const abs = resolveFocusFileInMod(modRoot, u.relPath);
+        const after = setFocusTreeCountryBlock(fs.readFileSync(abs, "utf8"), u.treeId, novaTreeCountryBlock(p.T));
+        if (!dryRun) { safeModWrite(abs, after, "focus-tree-split"); dropFocusTreeCaches(); }
+        return res.json({ ok: true, reused: true, dryRun, file: abs, relPath: u.relPath, treeId: u.treeId, written: dryRun ? [] : [u.relPath], notes: p.notes,
+          ...(dryRun ? { files: [{ relPath: u.relPath, text: after }] } : {}) });
+      }
+      const copy = buildCountryTreeCopy(p.sourceText, {
+        sourceTreeId: p.entry.treeId, tag: p.T, newTreeId: p.names.treeId, prefix: p.names.prefix,
+        keepRoots: (Array.isArray(body.keep) ? body.keep : []).map(String), eol: treeCopyEolOf(p.sourceText),
+        marker: novaCountryCopyMarker({ name: p.name, tag: p.T, sourceTreeId: p.entry.treeId, sourceRel: p.entry.relPath, date: localDateYmd() }),
+        sharedRootsOf: p.sharedRootsOf,
+      });
+      try {
+        if (copy.copyFocuses !== copy.ownFocuses) throw new Error(`the copy came out with ${copy.copyFocuses} focuses where ${p.entry.treeId} has ${copy.ownFocuses}`);
+        assertTreeCopyNamesFree(p.idx, { renames: copy.renames, treeId: p.names.treeId, relPath: p.names.relPath });
+      } catch (e) { throw new Error(`Nothing was written: ${e.message}.`); }
+      const locFiles = treeCopyLocFiles(modRoot, p.idx, { sourceFile: p.entry.file, sourceTreeId: p.entry.treeId, ownIds: p.ownIds, renames: copy.renames, newTreeId: p.names.treeId, relTree: p.names.relPath, eol: copy.eol });
+      const files = [...locFiles.map((f) => ({ relPath: f.relPath, content: f.content, loc: true })), { relPath: p.names.relPath, content: copy.text, loc: false }];
+      const answer = { ok: true, file: path.join(modRoot, ...p.names.relPath.split("/")), relPath: p.names.relPath, treeId: p.names.treeId, prefix: p.names.prefix,
+        renamed: copy.renames.size, notes: p.notes, forcedRoots: treeCopyForcedRoots(copy.forcedRoots, p.name, p.ownIds), keptRoots: copy.keptRoots };
+      if (dryRun) return res.json({ ...answer, dryRun: true, written: [], files: files.map((f) => ({ relPath: f.relPath, text: f.content })) });
+      const written = writeNewModFilesOrTakeBack(modRoot, files, "focus-tree-split");
+      dropFocusTreeCaches();
+      res.json({ ...answer, written });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message || String(err) });
+    }
+  });
+
+  // Every file of the mod's own scripts that names one of `ids` or `treeId` (comments and strings masked), the tree's own block left
+  // out: what keeps pointing at a tree its country no longer starts with. [{ relPath, ids, count }], one past the report cap at most.
+  function treeReferencesInMod(modRoot, { ids, treeId, skipFile, skipRange }) {
+    const want = new Set([...ids, treeId].filter(Boolean));
+    let stem = ids.length ? ids[0] : "";
+    for (const id of ids) { let i = 0; while (i < stem.length && i < id.length && stem[i] === id[i]) i++; stem = stem.slice(0, i); }
+    if (stem.length < 3) stem = "";
+    const out = [];
+    const dirs = [["common", "national_focus"], ["events"], ["common", "decisions"], ["common", "on_actions"], ["common", "scripted_effects"],
+      ["common", "scripted_triggers"], ["common", "ideas"], ["common", "characters"], ["common", "ai_strategy"], ["history", "countries"]];
+    for (const parts of dirs) {
+      const files = [];
+      try { walkTxtFilesUnder(path.join(modRoot, ...parts), files, 4000); } catch (_) { continue; }
+      for (const fp of files) {
+        let t = "";
+        try { t = fs.readFileSync(fp, "utf8"); } catch (_) { continue; }
+        if (!t.includes(treeId) && stem && !t.includes(stem)) continue;   // cheap reject first
+        let scan = maskPdxNonCode(t);
+        if (skipFile && path.resolve(fp).toLowerCase() === path.resolve(skipFile).toLowerCase()) scan = scan.slice(0, skipRange[0]) + " ".repeat(skipRange[1] - skipRange[0]) + scan.slice(skipRange[1]);
+        const hits = new Map();
+        for (const m of scan.matchAll(/[\p{L}\p{N}_.\-:@]+/gu)) if (want.has(m[0])) hits.set(m[0], (hits.get(m[0]) || 0) + 1);
+        if (!hits.size) continue;
+        out.push({ relPath: path.relative(modRoot, fp).replace(/\\/g, "/"), ids: [...hits.keys()].slice(0, 12), count: [...hits.values()].reduce((a, b) => a + b, 0) });
+        if (out.length > DANGLING_REF_REPORT_CAP) return out;
+      }
+    }
+    return out;
+  }
+  // S6 — the tree a country goes back to the generic tree from: in the working mod, its country block naming that tag and no other.
+  function planCountryUnassign(modRoot, tag, relPath) {
+    const T = String(tag || "").trim().toUpperCase();
+    if (!/^[A-Z][A-Z0-9]{2}$/.test(T)) throw new Error(`"${String(tag || "")}" is not a country tag: a tag is exactly 3 characters starting with a letter, like GER.`);
+    const abs = resolveFocusFileInMod(modRoot, relPath);
+    if (!fs.existsSync(abs)) throw new Error("That tree file is not in your mod: only a tree in your mod can be given back to the generic tree.");
+    const rel = path.relative(modRoot, abs).replace(/\\/g, "/");
+    const text = fs.readFileSync(abs, "utf8");
+    const only = extractFocusTreeCountries(text, { details: true }).filter((t) => { const s = countryBlockTagSet(t.countryBlock); return s.size === 1 && s.has(T); });
+    if (!only.length) throw new Error(`${rel} holds no tree whose country block names ${T} and no other country, so there is nothing to give back from it.`);
+    if (only.length > 1) throw new Error(`${rel} holds ${only.length} trees for ${T} (${only.map((t) => t.treeId).join(", ")}): Nova does not guess which one to give back.`);
+    const treeId = only[0].treeId;
+    // ⛔ #a-tree-given-back-is-the-tree-it-has — ONLY THE TREE THE COUNTRY STARTS WITH, AND ONLY WHEN THE TREE'S OWN RULE IS WHY.
+    // This asked only that the country block name the country and no other, and answered ok, writing the file, for a tree the
+    // country does not start with (Bhutan's spare tree scoring 2, its own scoring 10) and for one its history loads (load_focus_tree,
+    // which the game uses whatever a tree's rule says): the country kept its tree either way. Asked of the list, as the split asks it.
+    // "group" is "own" with another country's history loading the same tree: giving it back still changes this country's tree.
+    const list = buildFocusTreeList(modRoot);
+    const entry = list.countries.find((c) => c.tag === T);
+    if (!entry) throw new Error(`${T} is not a country that loads with this mod, so it has no tree to give back.`);
+    const plain = entry.name || T;
+    const who = plain !== T ? `${plain} (${T})` : T;
+    const nameOfTag = (t) => { const c = list.countries.find((x) => x.tag === t); return c && c.name && c.name !== t ? `${c.name} (${t})` : t; };
+    const same = entry.treeId === treeId && !!entry.file && path.resolve(entry.file).toLowerCase() === path.resolve(abs).toLowerCase();
+    if (same && entry.kind === "loaded") {
+      const hist = findCountryHistoryFile(modRoot, T);
+      const start = modBookmarkStart(modRoot);
+      const at = hist && hist.path ? historyStartLoadFocusTreeLine(hist.path, start.key) : null;
+      const histName = hist && hist.path
+        ? `history/countries/${hist.fileName}${hist.inMod ? "" : ` in ${layerLabelOf(path.dirname(path.dirname(path.dirname(hist.path))))}`}`
+        : "its history file";
+      // #a-dated-start-block-is-the-start — a line in a dated block says which, and that the start runs it
+      const inBlock = at && at.date ? `, inside its ${at.date} block, which runs at the start of a game of this mod (${start.date})` : "";
+      throw new Error(`${who} starts with ${treeId} because its history, ${histName}, loads it${at ? ` on line ${at.line} (${at.text})${inBlock}` : ""}, and the game uses that line whatever the tree's own rule says. Giving ${treeId} back to the generic tree would change nothing for ${plain}: change that line first.`);
+    }
+    if (!same || (entry.kind !== "own" && entry.kind !== "group")) {
+      const inFile = entry.fileName ? ` (${entry.fileName})` : "";
+      const now = entry.kind === "own" ? `its own tree ${entry.treeId}${inFile}`
+        : entry.kind === "group" ? `${entry.treeId}${inFile}, the tree ${treeCopyListWords(entry.sameTreeAs.map(nameOfTag))} also start${entry.sameTreeAs.length === 1 ? "s" : ""} with`
+        : entry.kind === "loaded" ? `${entry.treeId}${inFile}, which its history loads with load_focus_tree`
+        : entry.kind === "generic" ? `the generic tree ${entry.treeId}${inFile}`
+        : "no tree";
+      throw new Error(same
+        ? `${who} gets ${treeId} only as the generic tree, the one it falls back to when no tree's rule picks it, so giving it back would change nothing for ${plain}.`
+        : `${who} does not start with ${treeId} (${rel}): it starts with ${now}. Giving ${treeId} back to the generic tree would change nothing for ${plain}.`);
+    }
+    const where = findFocusTreeBlock(text, treeId);
+    const ownIds = focusTreeOwnFocusIds(maskPdxNonCode(text.slice(where.open, where.close) + "}"));
+    const references = treeReferencesInMod(modRoot, { ids: ownIds, treeId, skipFile: abs, skipRange: [where.start, where.close] });
+    return { T, abs, rel, text, treeId, ownIds, references, moreReferences: references.length > DANGLING_REF_REPORT_CAP, list, countryBlock: only[0].countryBlock };
+  }
+  // ⛔ #going-back-replaces-a-hand-written-rule — the DLC a tree's country rule checks (`has_dlc = "La Resistance"`), for the page to
+  // name before Save gives the tree back: the unassign writes that rule as `country = { factor = 0 }`, and for a tree Nova did not
+  // make, ✂ Give never brings it back (it reuses only Nova's own copies). Read from the rule as extractFocusTreeCountries holds it,
+  // comments removed, so a has_dlc in a comment is not named. Nothing here changes what is written.
+  function countryRuleDlcNames(countryBlock) {
+    const out = [];
+    for (const m of String(countryBlock || "").matchAll(/\bhas_dlc\s*=\s*(?:"([^"\r\n]*)"|([^\s{}"]+))/g)) {
+      const n = String(m[1] != null ? m[1] : m[2]).trim();
+      if (n && !out.includes(n)) out.push(n);
+    }
+    return out;
+  }
+  // ⛔ #going-back-shows-what-the-country-gets — WHAT THE COUNTRY STARTS WITH ONCE ITS TREE NAMES NOBODY (C4). The focus page shows
+  // that tree, as the country will see it, until Save gives the tree back: decided by the list's own rule (decideFocusTreeIndex) over
+  // the same scan, with that one tree's rule as the unassign writes it (its country block `country = { factor = 0 }`, read back the
+  // way the scan reads every tree). Usually the generic tree; a group tree or another tree of its own when one names the country.
+  function countryTreeAfterUnassign(modRoot, p) {
+    const scan = scanFocusTreesForCountryChoice(modRoot);
+    const here = path.resolve(p.abs).toLowerCase();
+    const sameFile = (f) => !!f && path.resolve(f).toLowerCase() === here;
+    const given = extractFocusTreeCountries(setFocusTreeCountryBlock(p.text, p.treeId, novaTreeCountryBlock("")), { details: true }).find((t) => t.treeId === p.treeId) || null;
+    const trees = scan.trees.map((t) => {
+      if (t.treeId !== p.treeId || !sameFile(t.file)) return t;
+      const countryBlock = given ? given.countryBlock : "", tag = given ? given.tag : "";
+      return Object.assign({}, t, { countryBlock, tag, countryTags: [...countryBlockTagSet(countryBlock)],
+        candidates: focusTreeScoreCandidates(countryBlock, tag), base: scoreFocusTreeCountryBlock(countryBlock, "", tag) });
+    });
+    let loadedId = "";
+    try { const hist = findCountryHistoryFile(modRoot, p.T); if (hist && hist.path) loadedId = historyStartLoadFocusTree(hist.path, modBookmarkStart(modRoot).key); } catch (_) { loadedId = ""; }
+    const d = decideFocusTreeIndex({ trees }, p.T, loadedId);
+    if (d.idx < 0) return { kind: "none", treeId: "", relPath: "", file: "", fileName: "", layer: "", sourceName: "", readOnly: "", sameTreeAs: [] };
+    const t = trees[d.idx];
+    const isT = (e) => e && e.treeId === t.treeId && e.file && path.resolve(e.file).toLowerCase() === path.resolve(t.file).toLowerCase();
+    let kind = d.kind === "shared" ? "generic" : d.kind;
+    let sameTreeAs = [];
+    if (kind === "own") {
+      sameTreeAs = p.list.countries.filter((c) => c.tag !== p.T && isT(c) && c.kind !== "generic").map((c) => c.tag).sort();
+      if (sameTreeAs.length) kind = "group";
+    }
+    // whose file it is and whether the page can save it: as the list says of that tree
+    const known = [...p.list.generic, ...p.list.countries, ...p.list.others].find(isT) || null;
+    return { kind, treeId: t.treeId, relPath: t.rel, file: t.file, fileName: t.fileName, layer: t.layer, sourceName: t.sourceName,
+      readOnly: known ? known.readOnly : (focusFileReadOnlyReason(t.file) || (t.layer === "dependency" ? focusReadOnlyDependencyReason(t.sourceName) : "")), sameTreeAs };
+  }
+  app.get("/api/focus/country-own-tree/unassign-preview", (req, res) => {
+    try {
+      const modRoot = String(req.query.modPath || "").trim() || getActiveRoot();
+      const p = planCountryUnassign(modRoot, req.query.tag, req.query.relPath);
+      res.json({ ok: true, tag: p.T, relPath: p.rel, treeId: p.treeId, ownFocuses: p.ownIds.length, references: p.references.slice(0, DANGLING_REF_REPORT_CAP), moreReferences: p.moreReferences, readOnly: treeWriteRefusal(modRoot),
+        after: countryTreeAfterUnassign(modRoot, p), ruleDlc: countryRuleDlcNames(p.countryBlock) });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message || String(err) });
+    }
+  });
+  // S6 — give it back: only the country block changes (`country = { factor = 0 }`); no file is deleted, the tree stays in the mod.
+  app.post("/api/focus/country-own-tree/unassign", express.json(), (req, res) => {
+    try {
+      const body = req.body || {};
+      const modRoot = String(body.modPath || "").trim();
+      if (!modRoot || !path.isAbsolute(modRoot)) throw new Error("Missing or invalid mod path.");
+      checkActiveRootNotGameRoot(modRoot);
+      const p = planCountryUnassign(modRoot, body.tag, body.relPath);
+      safeModWrite(p.abs, setFocusTreeCountryBlock(p.text, p.treeId, novaTreeCountryBlock("")), "focus-tree-unassign");
+      dropFocusTreeCaches();
+      res.json({ ok: true, tag: p.T, relPath: p.rel, treeId: p.treeId, written: [p.rel], references: p.references.slice(0, DANGLING_REF_REPORT_CAP), moreReferences: p.moreReferences });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message || String(err) });
+    }
+  });
+
+  // S7 — a tree file a lower layer ships, copied to the SAME relative path in the working mod: the game then loads the mod's file in
+  // its place, wholesale, and with every id unchanged every reference to it keeps working. Refused when the mod has that path.
+  app.post("/api/focus/copy-into-mod", express.json(), (req, res) => {
+    try {
+      const body = req.body || {};
+      const modRoot = String(body.modPath || "").trim();
+      if (!modRoot || !path.isAbsolute(modRoot) || !fs.existsSync(modRoot)) throw new Error("Missing or invalid mod path.");
+      checkActiveRootNotGameRoot(modRoot);
+      const rel = String(body.relPath || "").replace(/\\/g, "/").replace(/^\/+/, "");
+      if (!/^common\/national_focus\/.+\.txt$/i.test(rel) || rel.split("/").includes("..")) throw new Error("Only a focus tree file (common/national_focus/….txt) can be copied into your mod.");
+      const dest = resolveFocusFileInMod(modRoot, rel);
+      if (fs.existsSync(dest)) throw new Error(`Your mod already has ${rel}, and that is the file the game loads. Nothing was written.`);
+      let src = "", label = "";
+      for (const root of getActiveRoots(modRoot, path.posix.dirname(rel)).slice().reverse()) {
+        if (path.resolve(root).toLowerCase() === path.resolve(modRoot).toLowerCase()) continue;
+        const abs = path.join(root, ...rel.split("/"));
+        if (fs.existsSync(abs)) { src = abs; label = layerLabelOf(root); break; }
+      }
+      if (!src) throw new Error(`No layer below your mod loads ${rel}. Nothing was written.`);
+      // ⛔ #a-copy-needs-the-mod-it-is-copied-over — in a mod whose base mod Nova cannot see, the layer below is the base game: its tree,
+      // copied in at this path, would replace the base mod's file of that path in game. Refused before anything is written.
+      refuseCopyFromBelow(modRoot, src, rel);
+      const written = writeNewModFilesOrTakeBack(modRoot, [{ relPath: rel, content: fs.readFileSync(src), loc: false }], "focus-copy-into-mod");
+      dropFocusTreeCaches();
+      const fileName = rel.split("/").pop();
+      res.json({ ok: true, file: dest, relPath: rel, copiedFrom: label, written,
+        note: `${fileName} is also shipped by ${label}, and HOI4 loads only ONE file per path — so your copy REPLACES it wholesale. Later updates to ${label}'s ${fileName} do not reach your copy.` });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message || String(err) });
     }
   });
 
@@ -28590,14 +33558,13 @@ ${politicsLines}`;
         throw new Error("Could not read idea definition file.");
       }
       const block = extractIdeaBlockTextFromFile(txt, ideaId);
-      const picMatch = block.match(/^\s*picture\s*=\s*([A-Za-z0-9_\.:-]+)\s*$/m);
       const locData = scanLocalizationForIdea(root, ideaId, ideaNameKeyFromBlock(block));
       res.json({
         ok: true,
         ideaId,
         sourceRoot: root,
         definitionFile: hit.definitionFile,
-        pictureToken: picMatch ? String(picMatch[1] || "").trim() : "",
+        pictureToken: ideaPictureTokenOf(block), // #idea-picture-trailing-blank
         localizedName: locData.name || "",
         localizedDesc: locData.desc || "",
         localizationFile: locData.file || "",
@@ -28680,9 +33647,29 @@ ${politicsLines}`;
         throw new Error("Spirit not found in that idea file.");
       }
       const parsed = parseModifierBlockFromIdeaBlock(block);
-      const picMatch = block.match(/^\s*picture\s*=\s*"?([A-Za-z0-9_\.:-]+)"?(?:\s*#.*)?$/m);
-      const locData = scanLocalizationForIdea(root, ideaId, ideaNameKeyFromBlock(block));
-      
+      const pictureToken = ideaPictureTokenOf(block); // #idea-picture-trailing-blank
+      const nameKey = ideaNameKeyFromBlock(block);
+      const locData = scanLocalizationForIdea(root, ideaId, nameKey);
+      // #spirit-name-shows-id-over-inherited-loc — SHOW THE NAME THE GAME SHOWS. scanLocalizationForIdea reads
+      // the entry's own root only, so a spirit whose name lives a layer below it (the base game's loc for a
+      // copied france.txt, a dependency's for an add-on's copy) came back nameless, the editor put the id in
+      // the name box, and Save wrote the id over the real name. What the root does not define comes from the
+      // active mod's layered loc (base game, dependencies, the mod), as /api/mio/detail reads it; escaped, as
+      // a value read off the line is, so the page unescapes both the same way.
+      if (!locData.name || !locData.desc) {
+        const key = (nameKey && nameKey.trim()) || ideaId;
+        // …asking only for the keys it lacks, never building the whole map: a Save that writes a loc line ends that map's
+        // cache, and the page re-opens the spirit after every Save. #spirit-open-rebuilds-the-whole-loc-map
+        let layered = null;
+        try {
+          layered = layeredLocValuesFor(activeRoot && activeRoot !== DEV_ROOT ? activeRoot : null,
+            [!locData.name ? key : "", !locData.desc ? `${key}_desc` : ""]);
+        } catch (_) { layered = null; }
+        const below = (bucket, k) => { const v = layered && layered[bucket] ? layered[bucket][k] : undefined; return typeof v === "string" ? v : ""; };
+        if (!locData.name && below("names", key)) locData.name = escapeLocalizationValue(below("names", key));
+        if (!locData.desc && below("descriptions", `${key}_desc`)) locData.desc = escapeLocalizationValue(below("descriptions", `${key}_desc`));
+      }
+
       const allBlocks = collectIdeaBlocksFromText(txt);
       const matched = allBlocks.find(b => b.ideaId === ideaId);
       const category = matched ? (matched.category || "country") : "country";
@@ -28718,7 +33705,7 @@ ${politicsLines}`;
         ok: true,
         ideaId,
         definitionFile: definitionFileRaw,
-        pictureToken: picMatch ? String(picMatch[1] || "").trim() : "",
+        pictureToken,
         localizedName: locData.name || "",
         localizedDesc: locData.desc || "",
         localizationFile: locData.file || "",
@@ -28941,9 +33928,57 @@ ${politicsLines}`;
         }
       }
 
+      // ⛔ #one-id-twice-in-one-file — a rename or a move takes the old block out of the file it came from with
+      // deleteIdeaDefinitionFromIdeasFile, which removes EVERY block under that id there; in a file defining it twice the copy the
+      // list never showed went too. Asked here, of the same file, id and pattern as the two cleanups below, before anything is
+      // written — the cleanups run after the write and must not fail it.
+      {
+        const prevIdea = String((req.body && req.body.previousIdeaId) || "").trim();
+        const prevRel = String((req.body && req.body.previousRelativeFile) || "").trim();
+        const asks = [];
+        if (prevRel && path.basename(prevRel) !== path.basename(safeTargetRelativeFile)) asks.push([ideaId, prevRel]);
+        if (prevIdea && prevIdea !== ideaId) asks.push([prevIdea, prevRel || safeTargetRelativeFile]);
+        for (const [oldId, oldRel] of asks) {
+          let oldAbs = "", oldText = null;
+          try { oldAbs = resolveCommonIdeasTxtUnderActiveRoot(activeRoot, oldRel); oldText = fs.readFileSync(oldAbs, "utf8"); } catch (_) { oldText = null; }
+          if (oldText === null) continue;
+          const twice = idDefinedMoreThanOnceError(`The spirit ${oldId}`, path.relative(activeRoot, oldAbs).replace(/\\/g, "/"), oldText,
+            ideaBlocksTheDeleteRemoves(oldText, oldId), "saved");
+          if (twice) throw twice;
+        }
+      }
+
       // #spirit-rename-seeds-from-the-new-id — read straight from the body: the previousIdeaId const is
       // declared further down, after this call.
       const seedIdeaId = String((req.body && req.body.previousIdeaId) || "").trim();
+      // ⛔ #a-rename-moves-its-localisation — A RENAMED SPIRIT TAKES ITS NAME AND DESCRIPTION WITH IT, IN EVERY LANGUAGE.
+      // The rename's cleanup below (deleteIdeaDefinitionFromIdeasFile) took `<old>` and `<old>_desc` out of every .yml of the
+      // mod, and the write here gave the new id English text only: renaming Millennium Dawn's NEP_National_Unity_Campaign (on
+      // a copy) took both lines out of all ten of its languages. Both now move to the new id where they stand, before the
+      // English write, which then finds them unchanged and writes nothing. When the old id stays defined in the mod after the
+      // rename (the cleanup does not find its block in the file it came from, or another block has it), they are copied
+      // instead, and the cleanup keeps them.
+      // ⛔ #a-refused-rename-moves-nothing — decided here, from the mod as it stands, but MOVED only once the spirit is
+      // written (upsertIdeaDefinitionInIdeasFile runs it between its write and its English text), so a save that is refused
+      // leaves every .yml as it was.
+      let spiritLocCopied = false;
+      let moveSpiritLoc = null;
+      if (seedIdeaId && seedIdeaId !== ideaId) {
+        try {
+          const fromRel = String((req.body && req.body.previousRelativeFile) || "").trim() || safeTargetRelativeFile;
+          let fromAbs = "";
+          try { fromAbs = path.resolve(resolveCommonIdeasTxtUnderActiveRoot(activeRoot, fromRel)).toLowerCase(); } catch (_) { fromAbs = ""; }
+          const olds = collectIdeaBlocksFromRoot(activeRoot, "source").filter((b) => b && b.ideaId === seedIdeaId);
+          spiritLocCopied = !(olds.length === 1 && !!fromAbs && path.resolve(activeRoot, olds[0].definitionFile).toLowerCase() === fromAbs);
+          const copy = spiritLocCopied;
+          moveSpiritLoc = () => {
+            // Both keys in one pass: each .yml written once, with one backup (#a-rename-takes-one-backup-per-file).
+            try {
+              moveModLocKeys(activeRoot, [[seedIdeaId, ideaId], [`${seedIdeaId}_desc`, `${ideaId}_desc`]].map(([from, to]) => ({ from, to, copy })));
+            } catch (_) { /* never fail a save for loc tidying */ }
+          };
+        } catch (_) { /* the write below still runs */ }
+      }
       const result = upsertIdeaDefinitionInIdeasFile(
         activeRoot,
         safeTargetRelativeFile,
@@ -28963,7 +33998,8 @@ ${politicsLines}`;
         // The editor names the boxes it drew for this kind, so a section it never showed is not read as
         // "the user emptied it". #spirit-save-deletes-hidden-blocks
         Array.isArray(req.body && req.body.formSections) ? req.body.formSections.map(String) : null,
-        seedIdeaId
+        seedIdeaId,
+        moveSpiritLoc // #a-refused-rename-moves-nothing
       );
       // #spirit-move — the spirit is now in the target file; take it out of the one it came from.
       //
@@ -29013,7 +34049,9 @@ ${politicsLines}`;
         // The old block lives wherever the spirit was loaded from — the previous file if it also moved.
         const oldFile = previousRelativeFile || safeTargetRelativeFile;
         // Same reasoning as the move-cleanup above. #spirit-move-deletes-from-the-base-mod
-        try { deleteIdeaDefinitionFromIdeasFile(activeRoot, oldFile, previousIdeaId, "", "", false); } catch (_e) { /* see above */ }
+        // …its localisation has MOVED to the new id already, so the strip here finds none of it; when it was COPIED, the old
+        // id stays defined and keeps its lines, so the strip is skipped. #a-rename-moves-its-localisation
+        try { deleteIdeaDefinitionFromIdeasFile(activeRoot, oldFile, previousIdeaId, "", "", spiritLocCopied); } catch (_e) { /* see above */ }
 
         // The GRANTS have to come with it. A spirit is handed out by id — `add_ideas = { <id> }` in a country
         // history file, or in Nova's own all-countries file. Removing the old definition without touching
@@ -29034,6 +34072,11 @@ ${politicsLines}`;
       // #spirit-rename-forks-an-inherited-spirit — accurate, not alarming: nothing is broken, the rename
       // just did not reach content Nova is not allowed to edit. Name the countries so the user can decide.
       const forkWarnings = [];
+      // ⛔ #a-copy-needs-the-mod-it-is-copied-over — the glow it did not add, and why (its words end on a write this save did make)
+      if (guiFix && guiFix.refused) {
+        forkWarnings.push(`The spirit was saved, but the officer-corps screen's "${guiFix.category}_glow" was not added. `
+          + String(guiFix.refused).replace(/ Nothing was written\.$/, ""));
+      }
       if (unreachable) {
         // The mod's own NAME, not its folder — a workshop dependency's folder is a numeric Steam id, so
         // basename() told the author their spirit belonged to "820260968".
@@ -29485,7 +34528,7 @@ ${politicsLines}`;
             if (WEB_ICON_EXTENSIONS.has(ext)) { res.sendFile(abs); return; }
             if (ext === ".dds") {
               const cachePath = getDdsCacheFilePath(abs);
-              if (cachePath && fs.existsSync(cachePath)) { res.sendFile(cachePath); return; }
+              if (cachePath && fs.existsSync(cachePath)) { noteIconCacheHit(cachePath); res.sendFile(cachePath); return; } // #the-cache-forgot-what-it-uses
               const buf = tryConvertDdsToPngBuffer(abs);
               if (buf) { if (cachePath) { try { fs.writeFileSync(cachePath, buf); } catch (_) {} } res.setHeader("Content-Type", "image/png"); res.send(buf); return; }
               const ext2 = tryConvertDdsToPngPath(abs);
@@ -29529,6 +34572,7 @@ ${politicsLines}`;
         // froze the UI ~7s, every visit. sendFile streams the cached PNG off-thread.
         const cachePath = getDdsCacheFilePath(resolved.path);
         if (cachePath && fs.existsSync(cachePath)) {
+          noteIconCacheHit(cachePath); // a picture shown every day is kept (#the-cache-forgot-what-it-uses)
           res.sendFile(cachePath);
           return;
         }
@@ -29594,9 +34638,13 @@ ${politicsLines}`;
       // Characters maker's file) just because "c" < the slug. V8's sort is stable, so the rest keep
       // their order. Cosmetic (HOI4 reads all loc files) but keeps a mod's loc tidy.
       const preferredLocName = `${path.basename(String(modRoot).replace(/[\\/]+$/, "")).toLowerCase()}_l_english.yml`;
-      files.sort((a, b) =>
-        (path.basename(a).toLowerCase() === preferredLocName ? 0 : 1) -
-        (path.basename(b).toLowerCase() === preferredLocName ? 0 : 1));
+      // ⛔ #a-names-file-is-not-the-editors — …and never a file of names a tree copy wrote (its `# Nova: names for` line): those hold
+      // one copied tree's names, and the focus editor's new names belong in a file of the modder's. Listed LAST, and named in
+      // `novaNamesFiles` so the page's auto-pick passes over them (syncLocalizationTargetFromStatus).
+      const novaNamesFiles = files.filter((f) => isNovaNamesFile(f));
+      const isNames = new Set(novaNamesFiles);
+      const rank = (f) => (isNames.has(f) ? 2 : (path.basename(f).toLowerCase() === preferredLocName ? 0 : 1));
+      files.sort((a, b) => rank(a) - rank(b));
       const englishDir = path.join(modRoot, "localisation", "english");
       const suggestedCreatePath = path.join(englishDir, "focus_editor_l_english.yml");
       const englishDirsPresent = getEnglishLocalizationDirCandidates(modRoot).filter((d) => {
@@ -29610,6 +34658,7 @@ ${politicsLines}`;
         englishDir,
         englishDirsPresent,
         files,
+        novaNamesFiles,
         autoCreatedPath: "",
         suggestedCreatePath,
       });
@@ -29649,7 +34698,8 @@ ${politicsLines}`;
         // replaced by U+FFFD, and writing that back makes it permanent in keys nobody touched.
         const existing = readLocalizationTextForWrite(targetPath);
         const repaired = ensureOrRepairLocalizationHeader(existing);
-        if (repaired !== existing) {
+        // #a-valid-loc-file-is-not-rewritten — the repair strips the BOM, so compare BOM-less on both sides (as validate does).
+        if (repaired !== existing.replace(/^﻿/, "")) {
           writeUtf8BomFile(targetPath, repaired);
         }
       }
@@ -29675,7 +34725,11 @@ ${politicsLines}`;
       // "R�former l'arm�e" in every key of a legacy-encoded file, permanently and with no backup.
       const content = readLocalizationTextForWrite(targetPath);
       const repaired = ensureOrRepairLocalizationHeader(content);
-      if (repaired !== content) {
+      // ⛔ #a-valid-loc-file-is-not-rewritten — ensureOrRepairLocalizationHeader strips the BOM from what it returns, so a
+      // valid file WITH one (the form HOI4 requires) never compared equal: every pick of a loc file in the focus editor
+      // rewrote it unchanged and filed a backup of it, one more each time, into the capped backup pool. Compare BOM-less on
+      // both sides; a file that really needs its header repaired is still written, BOM and all.
+      if (repaired !== content.replace(/^﻿/, "")) {
         writeUtf8BomFile(targetPath, repaired);
       }
       res.json({ ok: true, path: targetPath });
@@ -29731,66 +34785,16 @@ ${politicsLines}`;
       ]);
       const results = [];
       const groups = new Map(); // absolute path -> { rel, edits: [] }
+      // ⛔ #a-game-copy-not-in-use-is-still-the-game — the game-folder guard once per FILE, not once per problem: most problems in a
+      // mod resolve to the same .yml (gameFolderRefusalOncePerPath). safeModWrite asks the guard again as it writes each file.
+      const gameFolderRefusal = gameFolderRefusalOncePerPath();
 
-      // #the-fix-tier-could-only-touch-localisation — EVERY deterministic fix wrote a .yml, and anything
-      // else was rejected outright with "No localisation file to fix." The tier was structurally incapable
-      // of repairing a script file no matter how single-answer the repair was: the limit was the plumbing,
-      // not the judgement.
-      //
-      // add_namespace is the safest possible first case. An event id is `<namespace>.<number>`; HOI4 will
-      // not register the event at all unless its file declares `add_namespace = <namespace>`; and the
-      // namespace is DERIVED from the id the modder already wrote, so there is nothing to choose. Nova
-      // reported this as an error and could do nothing about it.
-      //
-      // Its own pass, before the localisation grouping, because that path writes a BOM and repairs an
-      // `l_english:` header — neither belongs anywhere near a .txt. The write goes through safeModWrite,
-      // which backs the file up and matches its existing line endings, so no new write path is introduced.
-      let nsWritten = 0;
-      {
-        const byFile = new Map();
-        for (const p of problems) {
-          if (!p || p.rule !== "event_namespace_undeclared") continue;
-          const rel = String(p.file || "").replace(/^[\\/]+/, "");
-          const id = String(p.entityId || "");
-          const dot = id.lastIndexOf(".");            // an event id splits on the LAST dot
-          const ns = dot > 0 ? id.slice(0, dot) : "";
-          if (!rel || !/\.txt$/i.test(rel) || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(ns)) {
-            results.push({ rule: p.rule, entityId: p.entityId, error: "No event file and namespace to derive the declaration from." });
-            continue;
-          }
-          const abs = path.resolve(modRoot, rel);
-          if (!abs.toLowerCase().startsWith(modRoot.toLowerCase() + path.sep.toLowerCase())) {
-            results.push({ rule: p.rule, entityId: p.entityId, error: "That file is outside the mod folder." });
-            continue;
-          }
-          try { assertPathNotInGameRoot(abs); }
-          catch (e) { results.push({ rule: p.rule, entityId: p.entityId, error: e.message }); continue; }
-          if (!byFile.has(abs)) byFile.set(abs, { rel, need: new Set(), edits: [] });
-          byFile.get(abs).need.add(ns);
-          byFile.get(abs).edits.push(p);
-        }
-        for (const [abs, g] of byFile) {
-          let txt = "";
-          try { txt = fs.readFileSync(abs, "utf8"); }
-          catch (e) { for (const p of g.edits) results.push({ rule: p.rule, entityId: p.entityId, error: `Could not read ${g.rel}: ${e.message}` }); continue; }
-          // A file may legitimately need more than one namespace, and may already declare some of them.
-          const missing = [...g.need].filter((ns) => !new RegExp(`(^|\\n)\\s*add_namespace\\s*=\\s*${ns}\\s*(\\r?\\n|$)`).test(txt));
-          if (missing.length) {
-            const bom = txt.startsWith("﻿") ? "﻿" : "";
-            const body = bom ? txt.slice(1) : txt;
-            // Declarations go at the TOP, where every shipping file puts them — but after a leading comment
-            // block, so an author's header note stays first.
-            const lines = body.split("\n");
-            let at = 0;
-            while (at < lines.length && (lines[at].trim() === "" || lines[at].trim().startsWith("#"))) at++;
-            const decl = missing.map((ns) => `add_namespace = ${ns}`).join("\n") + "\n\n";
-            const next = bom + lines.slice(0, at).join("\n") + (at ? "\n" : "") + decl + lines.slice(at).join("\n");
-            try { safeModWrite(abs, next, "modhealth-add-namespace"); nsWritten++; }
-            catch (e) { for (const p of g.edits) results.push({ rule: p.rule, entityId: p.entityId, error: `Could not write ${g.rel}: ${e.message}` }); continue; }
-          }
-          for (const p of g.edits) results.push({ rule: p.rule, entityId: p.entityId, ok: true, file: g.rel, namespaces: missing });
-        }
-      }
+      // #the-fix-tier-could-only-touch-localisation — the add_namespace pass runs first, before the localisation grouping, because
+      // that path writes a BOM and repairs an `l_english:` header, and neither belongs anywhere near a .txt. It lives in
+      // addMissingEventNamespaces, which the card's own Auto-fix calls too (#the-namespace-card-went-to-the-ai).
+      const nsPass = addMissingEventNamespaces(modRoot, problems, gameFolderRefusal);
+      for (const r of nsPass.results) results.push(r);
+      const nsWritten = nsPass.filesWritten;
 
       for (const p of problems) {
         const rule = p && p.rule;
@@ -29810,8 +34814,8 @@ ${politicsLines}`;
           results.push({ rule, entityId: p.entityId, error: "That file is outside the mod folder." });
           continue;
         }
-        try { assertPathNotInGameRoot(abs); }
-        catch (e) { results.push({ rule, entityId: p.entityId, error: e.message }); continue; }
+        const refused = gameFolderRefusal(abs);
+        if (refused) { results.push({ rule, entityId: p.entityId, error: refused.e.message }); continue; }
         if (!groups.has(abs)) groups.set(abs, { rel, edits: [] });
         groups.get(abs).edits.push(p);
       }
@@ -29824,7 +34828,7 @@ ${politicsLines}`;
           const raw = fs.readFileSync(abs);
           const asUtf8 = raw.toString("utf8");
           if (Buffer.compare(Buffer.from(asUtf8, "utf8"), raw) !== 0) {
-            for (const p of group.edits) results.push({ rule: p.rule, entityId: p.entityId, error: "That file is not valid UTF-8. Fix its encoding first (the “Add the BOM” fix converts it)." });
+            for (const p of group.edits) results.push({ rule: p.rule, entityId: p.entityId, error: `That file is not valid UTF-8. ${LEGACY_LOC_FILE_ADVICE}.` });
             continue;
           }
           text = asUtf8;
@@ -29911,6 +34915,8 @@ ${politicsLines}`;
   app.get("/api/modhealth/loc-check", (req, res) => {
     try {
       const modRoot = (req.query.modPath || "").trim() || getActiveRoot();
+      // ⛔ #a-gone-mod-folder-called-healthy — "scanned 0, no problems" is not an answer about a folder that is not there
+      if ((req.query.modPath || "").trim() && !fs.existsSync(modRoot)) return res.status(400).json({ ok: false, error: modFolderIsGoneMessage(modRoot) });
       if (!modRoot || modRoot === DEV_ROOT) return res.json({ ok: true, scanned: 0, problems: [] });
       const gameRoot = resolveHoi4GameRoot();
       if (gameRoot && path.resolve(modRoot).toLowerCase() === path.resolve(gameRoot).toLowerCase()) {
@@ -29954,6 +34960,27 @@ ${politicsLines}`;
       // #nova-wrote-into-the-drive-root — the focus editor sends no modPath here, so this is the global: never a drive root or Nova.
       if (isNeverAModFolder(upsertRoot)) throw new Error(`Nova will not write names into ${upsertRoot}: it is not a mod. Pick your mod first.`);
       const sameFile = (a, b) => path.resolve(String(a || "")).toLowerCase() === path.resolve(String(b || "")).toLowerCase();
+      // ⛔ #a-focus-save-restates-inherited-text — A KEY THE MOD DOES NOT DEFINE IS LEFT TO THE LAYERS BELOW when the text sent is
+      // the text they give. The focus page sends every edited focus's name AND description, typed in or not (applySidebarLiveChanges
+      // queues both, trimmed, on any change in the sidebar), and the continuous-focus editor sends its name box, filled from the same
+      // map. So a Save that changed only a focus's cost, on a tree copied in from below, appended the base game's or the
+      // dependency's text to the mod's file, trimmed: Millennium Dawn's PMR_federation_desc lost the six line breaks it opens with,
+      // the mod owned two keys it never wrote, and stopped following the original. A continuous focus's unchanged name came with
+      // `<id>_desc:0 ""`, a blank description over the base game's. The events, decisions, spirit and research writers already
+      // leave such a key alone; this asks the same of the mod being edited (upsertRoot), for these keys only (layeredLocValuesFor,
+      // what getLocalizationMap answers, without building it), as the page showed them: raw, compared trimmed (locTextUnchanged).
+      // A key the mod defines is judged by its own line, as before, and a text that differs from the layers below is written.
+      let belowLoc = null;
+      const belowValue = (key) => {
+        if (belowLoc === null) {
+          const keys = [];
+          for (const [id] of rawEntries) if (/^[A-Za-z0-9_\.:-]+$/.test(id)) keys.push(id, `${id}_desc`);
+          try { belowLoc = layeredLocValuesFor(upsertRoot, keys) || {}; } catch (_) { belowLoc = {}; }
+        }
+        const v = ((String(key).endsWith("_desc") ? belowLoc.descriptions : belowLoc.names) || {})[key];
+        return typeof v === "string" ? v : null;
+      };
+      const belowSays = (key, sent) => typeof sent === "string" && locTextUnchanged(belowValue(key), sent);
       const redirected = [];
       const handledElsewhere = new Set();
       rawEntries.forEach(([focusId, payload]) => {
@@ -29964,11 +34991,19 @@ ${politicsLines}`;
         const name = payload && typeof payload.name === "string" ? payload.name.trim().slice(0, MAX_LOC_FIELD_LEN) : "";
         const desc = payload && typeof payload.desc === "string" ? payload.desc.trim().slice(0, MAX_LOC_FIELD_LEN) : "";
         const base = path.basename(targetPath);
-        setLocalizationKeyInPlace(upsertRoot, focusId, name || focusId, base);
+        // #an-unchanged-focus-text-is-never-cut — a value the mod's line already holds is left alone (see the in-file branch below).
+        if (!(payload && typeof payload.name === "string" && locTextUnchanged(owner.value, payload.name, { raw: true }))) {
+          setLocalizationKeyInPlace(upsertRoot, focusId, name || focusId, base);
+        }
         // #loc-upsert-blanks-desc — same rule as the in-file branch below: an ABSENT desc means "leave the
         // existing description alone", not "blank it". Only touch the key when the caller actually sent one.
         if (payload && typeof payload.desc === "string") {
-          setLocalizationKeyInPlace(upsertRoot, `${focusId}_desc`, desc, base);
+          let storedDesc = null;
+          try { const d = findModLocalizationEntry(upsertRoot, `${focusId}_desc`); storedDesc = d ? d.value : null; } catch (_) { storedDesc = null; }
+          // #a-focus-save-restates-inherited-text — a description the mod does not define, as the layers below give it: left to them
+          if (!locTextUnchanged(storedDesc, payload.desc, { raw: true }) && !(storedDesc === null && belowSays(`${focusId}_desc`, payload.desc))) {
+            setLocalizationKeyInPlace(upsertRoot, `${focusId}_desc`, desc, base);
+          }
         }
         handledElsewhere.add(focusId);
         redirected.push(path.relative(upsertRoot, owner.file).replace(/\\/g, "/"));
@@ -29980,10 +35015,36 @@ ${politicsLines}`;
       const current = readLocalizationTextForWrite(targetPath);
       const repaired = ensureOrRepairLocalizationHeader(current);
       let output = repaired;
-      rawEntries.forEach(([focusId]) => {
-        if (!/^[A-Za-z0-9_\.:-]+$/.test(focusId) || handledElsewhere.has(focusId)) return;
-        output = removeLocalizationStanzasForFocusId(output, focusId);
-      });
+      // ⛔ #a-renamed-focus-keeps-its-place — A KEY THIS FILE ALREADY DEFINES IS EDITED WHERE IT STANDS.
+      //
+      // This stripped the focus's lines out (removeLocalizationStanzasForFocusId) and appended a rebuilt pair at the END of
+      // the file, so every rename moved them away from the comments written above them: `# section A` went on to caption the
+      // next section's key, and the line's own trailing note, its TAB and its `:1` were dropped. An upsert that changed no
+      // text moved them all the same. Now only the quoted value changes, through setLocLineValue (#loc-writer-keeps-the-line):
+      // the line keeps its prefix and its comment, and when the file defines the key twice the LAST copy is the one edited,
+      // the copy HOI4 keeps (locRemoveIdenticalDuplicates and Mod Health's duplicate card say the same). A key the file does
+      // not define is appended as before, with its description beside it.
+      //
+      // HOI4 loc entries (and every other maker here — characters/events/decisions/techs) write a leading space after the
+      // `l_english:` header, so an appended line carries one.
+      const appendLine = (key, escaped) => { output = `${output.replace(/\s*$/, "")}\n ${key}:0 "${escaped}"\n`; };
+      // The value the text's LAST line for `key` holds, raw (still escaped), or null: the copy setLocLineValue edits.
+      const storedLocValue = (text, key) => {
+        let last = null;
+        for (const m of String(text).matchAll(locLineRegExp(key, "gm"))) last = m;
+        return last ? last[0].slice(last[1].length + 1, last[0].length - (last[2] || "").length - 1) : null;
+      };
+      // A description the file lacks goes on the line after its name (the copy the game keeps), so the pair stays together
+      // under the comment that captions it rather than the description landing at the end of the file on its own.
+      const placeAfterName = (nameKey, key, escaped) => {
+        let last = null;
+        for (const m of output.matchAll(locLineRegExp(nameKey, "gm"))) last = m;
+        if (!last) { appendLine(key, escaped); return; }
+        const eol = output.indexOf("\r\n") !== -1 ? "\r\n" : "\n";
+        const nl = output.indexOf("\n", last.index + last[0].length);
+        const line = ` ${key}:0 "${escaped}"`;
+        output = nl === -1 ? `${output}${eol}${line}${eol}` : `${output.slice(0, nl + 1)}${line}${eol}${output.slice(nl + 1)}`;
+      };
       rawEntries.forEach(([focusId, payload]) => {
         if (!/^[A-Za-z0-9_\.:-]+$/.test(focusId) || handledElsewhere.has(focusId)) return;
         const name = payload && typeof payload.name === "string" ? payload.name.trim().slice(0, MAX_LOC_FIELD_LEN) : "";
@@ -29995,24 +35056,44 @@ ${politicsLines}`;
         // save where the Name box is filled, so renaming a focus — or just re-saving it after changing its
         // icon or cost — silently wiped that focus's in-game description.
         //
-        // An ABSENT desc means "leave it alone"; an empty-string desc still means "clear it". The existing
-        // line is re-emitted verbatim rather than re-escaped, because the stored value is already escaped and
-        // sending it through escapeLocalizationValue again would double every backslash and quote.
+        // An ABSENT desc means "leave it alone"; an empty-string desc still means "clear it". An existing desc line
+        // is not touched at all then, so its stored (already escaped) value is never escaped a second time.
         const descProvided = payload && typeof payload.desc === "string";
-        const priorDesc = descProvided
-          ? null
-          : (new RegExp(`^[ \\t]*${escapeRegExpForIdeaScan(descKey)}:\\d*[ \\t]*"([^]*?)"[ \\t]*(?:#[^\\n]*)?$`, "m").exec(current) || [])[1];
-        // HOI4 loc entries (and every other maker here — characters/events/decisions/techs) write a
-        // leading space after the `l_english:` header. The focus loc writer omitted it, producing
-        // column-0 entries inconsistent with the rest of the mod's loc (and looser than the game's
-        // convention). Emit the leading space.
-        const nameLine = ` ${focusId}:0 "${escapeLocalizationValue(name || focusId)}"`;
-        const descLine = priorDesc != null
-          ? ` ${descKey}:0 "${priorDesc}"`
-          : ` ${descKey}:0 "${escapeLocalizationValue(desc)}"`;
-        output = `${output.replace(/\s*$/, "")}\n${nameLine}\n${descLine}\n`;
+        // ⛔ #an-unchanged-focus-text-is-never-cut — the page sends every edited focus's name AND description, typed in or not,
+        // and both were trimmed and cut to MAX_LOC_FIELD_LEN before going over the line. So renaming a focus whose description
+        // is longer than that, or starts with a line break, rewrote the description nobody touched: on MD,
+        // BRA_amazon_conservation_system_decision_category_desc lost its opening line break and 88 characters off its end. A
+        // value the line already holds (locTextUnchanged, as the events and decisions writers ask) is left exactly as it is.
+        const nameStored = storedLocValue(output, focusId);
+        const nameKept = !!payload && typeof payload.name === "string" && locTextUnchanged(nameStored, payload.name, { raw: true });
+        // ⛔ #a-focus-save-restates-inherited-text — a name the mod does not define, the text the layers below give: not written
+        const nameLeftBelow = nameStored === null && !!payload && belowSays(focusId, payload.name);
+        let isNew = false;
+        if (!nameLeftBelow) {
+          const nameEscaped = escapeLocalizationValue(name || focusId);
+          const nameInPlace = nameKept ? output : setLocLineValue(output, focusId, nameEscaped);
+          isNew = nameInPlace === null;
+          if (isNew) appendLine(focusId, nameEscaped); else output = nameInPlace;
+        }
+        if (descProvided) {
+          const descStored = storedLocValue(output, descKey);
+          // #a-focus-save-restates-inherited-text — …and a description the mod does not define: the text the layers below give, or,
+          // for a focus only they name, none where they give it none (what the page showed, and sends back as "")
+          const descLeftBelow = descStored === null && (belowSays(descKey, payload.desc)
+            || (nameStored === null && belowValue(focusId) !== null && belowValue(descKey) === null && !String(payload.desc).trim()));
+          if (!descLeftBelow && !locTextUnchanged(descStored, payload.desc, { raw: true })) {
+            const descEscaped = escapeLocalizationValue(desc);
+            const descInPlace = setLocLineValue(output, descKey, descEscaped);
+            if (descInPlace !== null) output = descInPlace; else placeAfterName(focusId, descKey, descEscaped);
+          }
+        } else if (isNew && !locLineRegExp(descKey).test(output) && belowValue(descKey) === null) {
+          // A brand-new entry still gets its (empty) description key beside it, as it always did; not over a description a layer
+          // below gives it (#a-focus-save-restates-inherited-text: that blanked the base game's for a renamed continuous focus).
+          placeAfterName(focusId, descKey, "");
+        }
       });
-      writeUtf8BomFile(targetPath, output);
+      // …and a request that changes nothing writes nothing: no rewrite, no backup taken of an unchanged file.
+      if (`﻿${output}` !== current) writeUtf8BomFile(targetPath, output);
       localizationCache.delete(getActiveRoot());
       // `redirectedTo` names any file that took an edit instead of `path`, so a caller reporting where the
       // text went is not quietly wrong. #rename-writes-a-duplicate
@@ -30091,7 +35172,11 @@ ${politicsLines}`;
       // detectModRootFromFocusPath returns null for a VANILLA tree — /api/load accepts any .txt the user
       // picks, and studying vanilla's trees is ordinary. setActiveRoot now treats that as "keep the current
       // mod" rather than resolving it to ROOT. #vanilla-focus-load-clears-active-mod
-      const rootChanged = setActiveRoot(detectModRootFromFocusPath(targetPath));
+      // ⛔ #a-lower-layer-file-is-viewed-not-adopted — `keepRoot: true` opens the file WITHOUT making its mod the session's mod.
+      // The focus page sends it for every tree outside the mod chosen in its selector: a country's generic tree in Millennium
+      // Dawn under an add-on made MD the mod every other page then wrote into, for the rest of the session.
+      const keepRoot = req.body.keepRoot === true || String(req.body.keepRoot).toLowerCase() === "true";
+      const rootChanged = keepRoot ? false : setActiveRoot(detectModRootFromFocusPath(targetPath));
       if (rootChanged) {
         iconCache.clear();
         buildingIconMapCache.clear();
@@ -30430,27 +35515,51 @@ ${politicsLines}`;
     // Every reader and writer of a country history goes through this one function
     // (country-details, country-spirits, set-startup, save-country-details, ensureCountryHistoryFileInMod),
     // so naming the directory here fixes all of them at once. Same family as #replace-path.
-    const roots = getActiveRoots(modRoot, "history/countries");
-    const searchRoots = roots.slice().reverse();
-    const prefix = tag.toUpperCase();
-    for (const root of searchRoots) {
+    return countryHistoryFinder(modRoot)(tag);
+  }
+  // findCountryHistoryFile for many countries of one mod (#generic-tree-list): each layer's history/countries is listed once, and
+  // every country is then picked from those listings exactly as findCountryHistoryFile picks it — which is this, asked once.
+  function countryHistoryFinder(modRoot, loader) {   // `loader`: an activeRootsLoader of modRoot a caller already has
+    const searchRoots = (typeof loader === "function" ? loader("history/countries") : getActiveRoots(modRoot, "history/countries")).slice().reverse();
+    const listings = new Map();
+    const listingOf = (root) => {
+      if (listings.has(root)) return listings.get(root);
       const dir = path.join(root, "history", "countries");
-      if (!fs.existsSync(dir)) continue;
-      try {
-        const files = fs.readdirSync(dir);
-        const found = files.find(f => countryHistoryFileMatches(f, prefix));
+      let files = null;
+      if (fs.existsSync(dir)) {
+        try { files = fs.readdirSync(dir); } catch (err) { files = null; }
+      }
+      listings.set(root, files);
+      return files;
+    };
+    // Each listing is also kept by its file names' first three letters: a three-letter tag is looked for among the files that start
+    // with it (in listing order, so the same file is found), not among all 400 of a layer's — the catalogue asks for every country.
+    const byPrefix = new Map();
+    const poolOf = (root, files, prefix) => {
+      if (prefix.length !== 3) return files;
+      if (!byPrefix.has(root)) {
+        const m = new Map();
+        for (const f of files) { const k = String(f).toUpperCase().slice(0, 3); if (!m.has(k)) m.set(k, []); m.get(k).push(f); }
+        byPrefix.set(root, m);
+      }
+      return byPrefix.get(root).get(prefix) || [];
+    };
+    return (tag) => {
+      const prefix = tag.toUpperCase();
+      for (const root of searchRoots) {
+        const files = listingOf(root);
+        if (!files) continue;
+        const found = poolOf(root, files, prefix).find((f) => countryHistoryFileMatches(f, prefix));
         if (found) {
           return {
-            path: path.join(dir, found),
+            path: path.join(root, "history", "countries", found),
             inMod: root === modRoot,
             fileName: found
           };
         }
-      } catch (err) {
-        // ignore
       }
-    }
-    return null;
+      return null;
+    };
   }
 
   function ensureCountryHistoryFileInMod(modRoot, tag) {
@@ -30466,6 +35575,9 @@ ${politicsLines}`;
     if (!/^[A-Za-z][A-Za-z0-9]{2}$/.test(String(tag || "").trim())) {
       throw new Error(`Invalid country tag "${tag}" — HOI4 tags are exactly 3 characters starting with a letter (e.g. GER, USA).`);
     }
+    // ⛔ #a-copy-needs-the-mod-it-is-copied-over — the base game's history is not what an add-on whose base mod Nova cannot see sits on:
+    // refused before anything is made, the folder included. Every caller turns the throw into its answer.
+    if (res) refuseCopyFromBelow(modRoot, res.path, `history/countries/${res.fileName}`);
     const targetDir = path.join(modRoot, "history", "countries");
     fs.mkdirSync(targetDir, { recursive: true });
 
@@ -30703,13 +35815,17 @@ ${politicsLines}`;
     // keyword in the file it happily scans past that block's closing brace into the next one, and reports the
     // earlier block's type for the later block's id. That is the same lazy-spill this codebase has been bitten
     // by twice before, and it is why this helper brace-matches instead.
+    //
+    // ⛔ #an-event-is-named-by-its-own-id — …and that id is the block's OWN, its depth-1 `id =` (ownEventIdOfBlock). An `id = X`
+    // line at any depth also matched a block that FIRES X on lines of its own, so the event that fired X first in the folder
+    // answered for X's type. The comment strip also cut a quoted `#` (Old World Blues logs `"… # Manpower event"`), which
+    // left a quote open for the brace matcher; maskPdxNonCode blanks comments and strings and keeps every offset.
     const re = /(country_event|news_event|state_event|unit_leader_event|operative_leader_event)\s*=\s*\{/g;
-    const idRe = new RegExp(`(^|\\n)\\s*id\\s*=\\s*${escapeTechKeyForRe(id)}\\s*(\\n|$)`);
     for (const f of files) {
       let t = "";
       try { t = fs.readFileSync(path.join(dir, f), "utf8"); } catch (_) { continue; }
       if (!t.includes(id)) continue;
-      const masked = t.replace(/#[^\n]*/g, "");
+      const masked = maskPdxNonCode(t);
       re.lastIndex = 0;
       let m;
       while ((m = re.exec(masked)) !== null) {
@@ -30717,7 +35833,7 @@ ${politicsLines}`;
         const close = findMatchingBraceInText(masked, open);
         re.lastIndex = close === -1 ? m.index + m[0].length : close + 1;
         if (close === -1) continue;
-        if (idRe.test(masked.slice(open + 1, close))) return m[1];
+        if (ownEventIdOfBlock(t.slice(open, close + 1)) === id) return m[1];
       }
     }
     return "";
@@ -30748,7 +35864,54 @@ ${politicsLines}`;
       + "file is country scope, so there is no operative for it to attach to.",
   };
 
-  function setCountryEventInHistory(text, eventId, active, days, hours) {
+  // ⛔ #a-history-event-firing-is-the-authors — EVERY PLACE A HISTORY TEXT FIRES `eventId`, in any form the game reads:
+  // the five event keywords, bare (`country_event = X`) or as a block (`country_event = { id = X … }`, on one line or
+  // several), at any depth — inside a dated block, an `if`, a scope. Found where the comment- and string-masked text
+  // (maskPdxNonCode, offsets kept) has the keyword, so a commented-out line is not a firing; values are read from the
+  // text itself. Each answer gives the statement's span, its brace depth, whether it is on one line, the keys its block
+  // gives besides `id`, and the delay the Events page reads from it (days and hours, as /api/history/event-countries does).
+  const EVENT_FIRE_KEYWORD_RE = /\b(country_event|news_event|state_event|unit_leader_event|operative_leader_event)[ \t]*=[ \t\r\n]*/gi;
+  function eventFiringsInHistory(text, eventId) {
+    const src = String(text == null ? "" : text);
+    const want = String(eventId || "").trim().toLowerCase();
+    if (!want || !src.toLowerCase().includes(want)) return [];
+    const code = maskPdxNonCode(src);
+    const out = [];
+    const re = new RegExp(EVENT_FIRE_KEYWORD_RE.source, "gi");
+    let depth = 0, at = 0, m;
+    while ((m = re.exec(src)) !== null) {
+      for (; at < m.index; at++) { if (code[at] === "{") depth++; else if (code[at] === "}") depth = Math.max(0, depth - 1); }
+      if (code[m.index] !== src[m.index]) continue; // inside a comment or a string
+      const v = m.index + m[0].length;
+      let end = -1, hit = false, days = 0, hours = 0;
+      const keys = [];
+      if (code[v] === "{") {
+        for (let i = v, d = 0; i < code.length; i++) { if (code[i] === "{") d++; else if (code[i] === "}" && --d === 0) { end = i + 1; break; } }
+        if (end === -1) continue;
+        let sts = [];
+        try { sts = splitTopLevelPdxStatements(src.slice(v + 1, end - 1)); } catch (_) { sts = []; }
+        for (const st of sts) {
+          const k = String(st.key || "").toLowerCase();
+          const val = String(st.value == null ? "" : st.value).trim().replace(/^"|"$/g, "");
+          if (k === "id") { if (val.toLowerCase() === want) hit = true; continue; }
+          keys.push(k);
+          if (k === "days" && /^\d+$/.test(val)) days = parseInt(val, 10);
+          else if (k === "hours" && /^\d+$/.test(val)) hours = parseInt(val, 10);
+        }
+      } else {
+        const tok = /^"?([^\s"{}#=]+)"?/.exec(src.slice(v, v + 400));
+        if (tok && tok[1].toLowerCase() === want) { hit = true; end = v + tok[0].length; }
+      }
+      if (!hit) continue;
+      out.push({
+        keyword: m[1].toLowerCase(), start: m.index, end, depth, keys, days, hours,
+        oneLine: !/\n/.test(src.slice(m.index, end)), line: src.slice(0, m.index).split("\n").length,
+      });
+    }
+    return out;
+  }
+
+  function setCountryEventInHistory(text, eventId, active, days, hours, opts) {
     const idEsc = escapeTechKeyForRe(eventId);
     // Matches a bare line OR a single-line block referencing this event id.
     // #no-country-write-without-edit — the removal used to leave the line's newline behind, creating a blank
@@ -30769,30 +35932,72 @@ ${politicsLines}`;
     // history files in the base game and the 15 installed Workshop items that carry a country_event, 71 begin with a
     // BOM and 16 end in blank lines (measured 2026-11-19). So a remove ends the way setEffectInHistoryText's does: the
     // line's own terminator went with the match, and only a last line with no newline after it leaves the one before
-    // it to drop. An Add still rebuilds.
+    // it to drop. An Add no longer rebuilds either (#a-history-event-firing-is-the-authors, below).
     if (!active) {
       const removed = text.replace(anyForm, "");
       return /\n$/.test(text) ? removed : removed.replace(/\r?\n$/, "");
     }
-    let out = text.replace(anyForm, "").trim();
-    if (active) {
-      const d = Number.isFinite(days) && days > 0 ? days : 0;
-      const h = Number.isFinite(hours) && hours > 0 ? hours : 0;
-      let line;
-      if (d > 0 || h > 0) {
-        const parts = [`id = ${eventId}`];
-        if (d > 0) parts.push(`days = ${d}`);
-        if (h > 0) parts.push(`hours = ${h}`);
-        line = `country_event = { ${parts.join(" ")} }`;
-      } else {
-        // Day-one event (no delay): a bare history `country_event = X` lands on the hour-0 day
-        // boundary, which HOI4 does not fire on — the user saw "hour 0 never triggers". Schedule it
-        // 1 hour in so it reliably fires on the first in-game hour tick of day one.
-        line = `country_event = { id = ${eventId} hours = 1 }`;
-      }
-      out = (out ? out + "\n" : "") + line + "\n";
+    const d = Number.isFinite(days) && days > 0 ? days : 0;
+    const h = Number.isFinite(hours) && hours > 0 ? hours : 0;
+    let line;
+    if (d > 0 || h > 0) {
+      const parts = [`id = ${eventId}`];
+      if (d > 0) parts.push(`days = ${d}`);
+      if (h > 0) parts.push(`hours = ${h}`);
+      line = `country_event = { ${parts.join(" ")} }`;
+    } else {
+      // Day-one event (no delay): a bare history `country_event = X` lands on the hour-0 day
+      // boundary, which HOI4 does not fire on — the user saw "hour 0 never triggers". Schedule it
+      // 1 hour in so it reliably fires on the first in-game hour tick of day one.
+      line = `country_event = { id = ${eventId} hours = 1 }`;
     }
-    return out;
+    // ⛔ #a-history-event-firing-is-the-authors — AN ADD LEAVES A FIRING THE FILE ALREADY HAS WHERE IT IS.
+    //
+    // This took every line firing the id out of the file, wherever it sat, and put one back at the end: an Add rebuilt.
+    // The Events page re-sent every owner on every Save, so opening an event and pressing Save with no edit did that to
+    // each country that fires it. The base game's Switzerland fires BBA_SWI_annual_election.00 inside its By Blood Alone
+    // check, `months = 12`, and again in 1939.1.1 with `months = 4`; both went, and one top-level `hours = 1` came back,
+    // so the event fired in every start, an hour in. Road to 56's Albania fires albania.9 twice with their own comments
+    // (#strikes event, #exercises with Italy), and lost the second; Old World Blues fires nf_pfc.1 as a news_event over
+    // several lines, which stayed, and gained a country_event, so it fired twice. Given the post a Save with no edit sent,
+    // it changed all 9 of the base game's country histories that fire an event.
+    //
+    // So a file that already fires the id is left as it is unless a different delay is asked for, read the way the
+    // page reads it (the first firing's days and hours). A changed delay is written in place, and only into a
+    // single top-level one-line country_event that carries nothing but id, days and hours — its indent and its comment
+    // stay. Any other form (inside a block, with months or random_days, a news_event, over several lines, fired more
+    // than once) is the author's to change: the text comes back as it was, with a note naming the file.
+    const fires = eventFiringsInHistory(text, eventId);
+    if (fires.length) {
+      const first = fires[0];
+      const sameDelay = (first.days === d && first.hours === h) || (d === 0 && h === 0 && first.days === 0 && first.hours === 1);
+      if (sameDelay) return text;
+      const only = fires.length === 1 ? first : null;
+      if (only && only.keyword === "country_event" && only.depth === 0 && only.oneLine
+        && only.keys.every((k) => k === "days" || k === "hours")) {
+        return text.slice(0, only.start) + line + text.slice(only.end);
+      }
+      const where = (opts && opts.where) || "this file";
+      const how = fires.length > 1 ? `fires it ${fires.length} times`
+        : first.depth > 0 ? "fires it inside a block (a date, an if, or a scope)"
+          : first.keyword !== "country_event" ? `fires it as a ${first.keyword}`
+            : !first.oneLine ? "fires it over several lines"
+              : `fires it with ${first.keys.filter((k) => k !== "days" && k !== "hours").join(", ")}`;
+      noteWriteWarning(
+        `"${eventId}" keeps the fire date it has in ${where}: the file ${how} (line ${first.line}), and Nova only `
+        + `changes a delay written as one top-level \`country_event = { id = … days = … }\` line. `
+        // ⛔ #an-add-the-inherited-history-has-copies-it — a history the mod only inherits is not copied in to say this, so "that
+        // file" is the base game's or a base mod's, outside the mod: not one to change by hand.
+        + (opts && opts.inherited
+          ? `Your mod has no copy of that file, and Nova made none: to change the fire date there, your mod would need its own `
+            + `copy of the file, which replaces the original entirely.`
+          : `Change it in that file by hand.`),
+      );
+      return text;
+    }
+    // Not fired anywhere yet: one line at the end. Only the end is tidied, so the head of the file stays as it was.
+    const out = text.replace(/\s+$/, "");
+    return (out ? out + "\n" : "") + line + "\n";
   }
 
   app.get("/api/history/startup-status", (req, res) => {
@@ -31001,6 +36206,13 @@ ${politicsLines}`;
         return false;
       };
       const tags = []; let days = 0;
+      // ⛔ #a-spirit-save-grants-only-what-changed — a spirit's chip is a grant in the one block the writer edits: the first
+      // top-level add_ideas before the first dated block (setIdeaInHistoryText's, asked directly). isIdeaActiveInHistory
+      // also counts one inside `if = { limit = { has_dlc = … } }` or in a later top-level block, and a chip for that was a
+      // promise the save could not keep: Save posted it, the writer found nothing in its block and wrote a new one with no
+      // condition, so Sweden's SWE_gustaf_v_idea, which the base game grants only with Arms Against Tyranny, became every
+      // Sweden's. Those countries go beside the chips (alsoAtStart, below): drawn locked, never posted.
+      const notEditable = [];
       if (fs.existsSync(dir)) {
         let files = [];
         try { files = fs.readdirSync(dir); } catch (_e) { files = []; }
@@ -31015,15 +36227,89 @@ ${politicsLines}`;
           }
           const m = f.match(/^([A-Za-z0-9]{2,3})(?=[ _.\-]|$)/);
           const tag = (m ? m[1] : f.replace(/\.txt$/i, "")).toUpperCase();
+          if (itemType === "spirit" && setIdeaInHistoryText(content, itemId, false) === content) {
+            if (!notEditable.includes(tag)) notEditable.push(tag);
+            continue;
+          }
           if (!tags.includes(tag)) tags.push(tag);
         }
       }
       tags.sort();
-      res.json({ tags, days, all: itemActiveInAllCountries(modPath, itemId, itemType) });
+      // #owner-chips-miss-dated-grants — `tags` above are the chips the owner bridge edits and its sync diffs against.
+      // The countries that ALSO start with a spirit, written where those chips do not edit it, come beside them from the
+      // Country card's reader, for the bridge to SHOW and never to send back.
+      const out = { tags, days, all: itemActiveInAllCountries(modPath, itemId, itemType) };
+      if (itemType === "spirit") {
+        out.alsoAtStart = spiritStartersElsewhere(modPath, itemId, tags);
+        // ⛔ #a-spirit-save-grants-only-what-changed — …and a country the chips used to hold whose grant is not in the
+        // writer's block is always among them. The Country card's reader takes every DLC as owned, so a grant behind
+        // `NOT = { has_dlc = … }` (the base game's en_svensk_tiger for Sweden) is one it does not place; it comes as a
+        // maybe, which is what it is for a player without the DLC.
+        const also = out.alsoAtStart || { granted: [], maybe: [], inherited: [], startDate: null };
+        const placed = new Set([...(also.granted || []), ...(also.maybe || [])]);
+        const unplaced = notEditable.filter((tag) => !tags.includes(tag) && !placed.has(tag));
+        if (unplaced.length) out.alsoAtStart = Object.assign({}, also, { maybe: [...(also.maybe || []), ...unplaced].sort() });
+      }
+      res.json(out);
     } catch (err) {
       res.status(400).json({ error: err.message });
     }
   });
+
+  // #owner-chips-miss-dated-grants — THE COUNTRIES THAT START WITH A SPIRIT THE OWNER CHIPS DO NOT HOLD.
+  //
+  // The Spirit maker's chips (public/owner-bridge.js) are the tags above: isIdeaActiveInHistory over the mod's own
+  // history files, which reads `add_ideas = { … }` before the first dated block — the only place set-startup edits.
+  // The base game's Germany grants sour_loser after its 1939.1.1 block, the USA writes `add_ideas = X` and DLC checks,
+  // Millennium Dawn writes its countries inside its 2000.1.1 start block, and a country whose history the mod inherits
+  // is not in the mod's folder at all. So the chips said no country had the spirit, and turning one on wrote a second
+  // grant. Measured on scratch copies with the bridge's own requests: sour_loser answered {"tags":[]} for a mod owning a
+  // copy of Germany, and a GER chip put a second grant at line 441 (Germany's own is at 876); on an empty add-on the
+  // same click first copied Germany's whole 57,904-byte history into the mod. The chips missed 71 of the 259 grants the
+  // base game's Country cards show, in 33 countries, on a mod owning every one of their files; on Millennium Dawn they
+  // held 1 and missed 2,592.
+  //
+  // This asks the Country card's reader (countryStartIdeaIds, #country-card-start-ideas) of every country whose history
+  // the game loads for this mod, its own or inherited, reading the one file findCountryHistoryFile would pick for it;
+  // `maybe` holds the ones behind a condition Nova cannot judge, `inherited` the ones whose file is not the mod's own. A
+  // file that does not name the spirit cannot grant it, so only the files that do are run through the reader. The
+  // chips the bridge edits are left out, and it answers null rather than throw: those chips must never depend on it.
+  function spiritStartersElsewhere(modRoot, ideaId, editable) {
+    try {
+      const have = new Set(editable || []);
+      // Each country's file as findCountryHistoryFile picks it — the highest-priority root holding a file that
+      // countryHistoryFileMatches, and the first such file there — from one listing of each root, not one per country.
+      const picked = new Map();
+      for (const root of getActiveRoots(modRoot, "history/countries").slice().reverse()) {
+        const dir = path.join(root, "history", "countries");
+        let files = [];
+        try { files = fs.readdirSync(dir); } catch (_) { continue; }
+        for (const f of files) {
+          if (!/\.txt$/i.test(f)) continue;
+          // The tag the way the chips above take it from a file name.
+          const m = f.match(/^([A-Za-z0-9]{2,3})(?=[ _.\-]|$)/);
+          const tag = (m ? m[1] : f.replace(/\.txt$/i, "")).toUpperCase();
+          if (have.has(tag) || picked.has(tag)) continue;
+          const found = files.find((x) => countryHistoryFileMatches(x, tag));
+          if (found) picked.set(tag, { path: path.join(dir, found), inMod: root === modRoot, fileName: found });
+        }
+      }
+      const start = getModStartDate(modRoot);
+      const granted = [], maybe = [], inherited = [];
+      for (const tag of [...picked.keys()].sort()) {
+        const hist = picked.get(tag);
+        let text = "";
+        try { text = fs.readFileSync(hist.path, "utf8"); } catch (_) { continue; }
+        if (!text.includes(ideaId)) continue;
+        const got = countryStartIdeaIds(modRoot, tag, { start, hist });
+        const sure = got.ideas.includes(ideaId);
+        if (!sure && !got.unsure.includes(ideaId)) continue;
+        (sure ? granted : maybe).push(tag);
+        if (!got.inMod) inherited.push(tag);
+      }
+      return { granted, maybe, inherited, startDate: start };
+    } catch (_) { return null; }
+  }
 
   // ── "All countries" grant (on_startup → every_country) ─────────────────────────────────────────
   // Granting an item to EVERY country must NOT list 461 tags (it bloats the UI and writes hundreds of
@@ -31132,7 +36418,12 @@ ${politicsLines}`;
       // block is left alone — we only move grants Nova itself could have written.
       if (!isIdeaActiveInHistory(text, oldId)) return;
       let next = setIdeaInHistoryText(text, oldId, false);
-      next = setIdeaInHistoryText(next, newId, true);
+      // ⛔ #a-spirit-save-grants-only-what-changed — the new id goes where the old one came OUT: the first top-level
+      // add_ideas, the one block setIdeaInHistoryText edits. A grant anywhere else (inside a DLC check, in a later
+      // top-level block) is not in that block, so the remove found nothing, and the add then wrote a new unconditional
+      // block for it: renaming the base game's SWE_hungershield gave every Sweden the spirit, with or without Arms Against
+      // Tyranny. Those grants are renamed where they are by renameGrantRefsEverywhere below.
+      if (next !== text) next = setIdeaInHistoryText(next, newId, true);
       if (next !== text) {
         try { safeModWrite(fp, next, "spirit-rename-grant"); changed++; } catch (e) { noteRefWriteFailure(fp, e); }
       }
@@ -31209,8 +36500,18 @@ ${politicsLines}`;
     const ID = /^[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z0-9_]+$/;
     if (!ID.test(oldId) || !ID.test(newId)) return 0;
     const esc = oldId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const bare = new RegExp(`(^|\\n)([^\\n#]*?\\b(?:country_event|news_event|state_event)\\s*=\\s*)${esc}\\b`, "g");
-    const inBlock = new RegExp(`(\\b(?:country_event|news_event|state_event)\\s*=\\s*\\{[^{}]*?\\bid\\s*=\\s*)${esc}\\b`, "g");
+    // Every reference on a line, found on the comment-masked text. #rename-follows-only-the-first-reference-on-a-line
+    const bare = new RegExp(`\\b(?:country_event|news_event|state_event)\\s*=\\s*(${esc})\\b`, "g");
+    const inBlock = new RegExp(`\\b(?:country_event|news_event|state_event)\\s*=\\s*\\{[^{}]*?\\bid\\s*=\\s*(${esc})\\b`, "g");
+    const idsAt = (mask) => {
+      const at = [];
+      for (const re of [bare, inBlock]) {
+        re.lastIndex = 0;
+        let m;
+        while ((m = re.exec(mask)) !== null) at.push(m.index + m[0].length - m[1].length);
+      }
+      return at;
+    };
     const targets = [];
     const histDir = path.join(modRoot, "history", "countries");
     try { for (const f of fs.readdirSync(histDir)) if (/\.txt$/i.test(f)) targets.push(path.join(histDir, f)); } catch (_) {}
@@ -31220,7 +36521,7 @@ ${politicsLines}`;
       let text = "";
       try { text = fs.readFileSync(fp, "utf8"); } catch (_) { continue; }
       if (!text.includes(oldId)) continue;
-      const next = text.replace(bare, (m, lead, head) => lead + head + newId).replace(inBlock, (m, head) => head + newId);
+      const next = renameIdAtMaskedOffsets(text, oldId, newId, idsAt);
       if (next !== text) {
         try { safeModWrite(fp, next, "event-rename-schedule"); changed++; } catch (e) { noteRefWriteFailure(fp, e); }
       }
@@ -31242,7 +36543,15 @@ ${politicsLines}`;
     // …and FOUND with that class too (#recruit-matched-a-longer-token). With `${esc}\b`, renaming Hearts of
     // Minecraft's SRF_Federal-Government rewrote `recruit_character = SRF_Federal-Government-2` to `<new>-2`, a
     // character nowhere, and renaming Novum Vexillum's USA_john_nicholson_jr. found nothing at all.
-    const re = new RegExp(`(^|\\n)([^\\n#]*?\\brecruit_character\\s*=\\s*)${esc}${WHOLE_TOKEN_END}`, "gu");
+    // Every reference on a line, found on the comment-masked text. #rename-follows-only-the-first-reference-on-a-line
+    const re = new RegExp(`\\brecruit_character\\s*=\\s*(${esc})${WHOLE_TOKEN_END}`, "gu");
+    const tokensAt = (mask) => {
+      const at = [];
+      re.lastIndex = 0;
+      let m;
+      while ((m = re.exec(mask)) !== null) at.push(m.index + m[0].length - m[1].length);
+      return at;
+    };
     let changed = 0;
     const targets = [];
     const histDir = path.join(modRoot, "history", "countries");
@@ -31252,7 +36561,7 @@ ${politicsLines}`;
       let text = "";
       try { text = fs.readFileSync(fp, "utf8"); } catch (_) { continue; }
       if (!text.includes(oldToken)) continue;
-      const next = text.replace(re, (m, lead, head) => lead + head + newToken);
+      const next = renameIdAtMaskedOffsets(text, oldToken, newToken, tokensAt);
       if (next !== text) {
         try { safeModWrite(fp, next, "character-rename-recruit"); changed++; } catch (e) { noteRefWriteFailure(fp, e); }
       }
@@ -31275,8 +36584,9 @@ ${politicsLines}`;
       if (!text.includes(oldId)) continue;
       // `add_ideas = <id>` (bare) and `add_ideas = { … <id> … }` (any arity). Comments are left alone: a
       // commented-out reward is not a live one, and rewriting it would resurrect the author's intent wrongly.
-      const next = text.replace(/(^|\n)([^\n#]*?\badd_ideas\s*=\s*)(\{[^{}]*\}|[A-Za-z_][A-Za-z0-9_]*)/g,
-        (m, lead, head, val) => lead + head + val.replace(new RegExp(`\\b${esc}\\b`, "g"), newId));
+      // Every one on a line, found on the comment-masked text. #rename-follows-only-the-first-reference-on-a-line
+      const next = renameIdAtMaskedOffsets(text, oldId, newId, (mask) => offsetsOfIdInKeywordValues(mask,
+        /\badd_ideas\s*=\s*(\{[^{}]*\}|[A-Za-z_][A-Za-z0-9_]*)/g, new RegExp(`()\\b${esc}\\b`, "g")));
       if (next !== text) {
         try { safeModWrite(fp, next, "spirit-rename-focus-reward"); changed++; } catch (e) { noteRefWriteFailure(fp, e); }
       }
@@ -31424,9 +36734,10 @@ ${politicsLines}`;
     // A dotted id ends at a character that is not part of the token — \b alone would match inside `ns.10`
     // when renaming `ns.1`, so the boundary is asserted explicitly on both sides.
     const idRe = new RegExp(`(^|[^A-Za-z0-9_.])${esc}(?![A-Za-z0-9_.])`, "g");
-    const valueRe = new RegExp(`(^|\\n)([^\\n#]*?\\b${kw}\\s*=\\s*)(\\{[^{}]*\\}|[A-Za-z_]${idChars}*)`, "g");
-    const rewrite = (text) => text.replace(valueRe,
-      (m, lead, head, val) => lead + head + val.replace(idRe, (mm, pre) => pre + newId));
+    // EVERY `<kw> = <value>` on a line, found on the comment-masked text, and the original spliced at those offsets.
+    // The old `(^|\n)([^\n#]*?…)` form matched only the first one per line. #rename-follows-only-the-first-reference-on-a-line
+    const valueRe = new RegExp(`\\b${kw}\\s*=\\s*(\\{[^{}]*\\}|[A-Za-z_]${idChars}*)`, "g");
+    const rewrite = (text) => renameIdAtMaskedOffsets(text, oldId, newId, (mask) => offsetsOfIdInKeywordValues(mask, valueRe, idRe));
 
     const targets = [];
     for (const relDir of GRANT_EFFECT_SITES) {
@@ -32091,10 +37402,14 @@ ${politicsLines}`;
     return all(body);
   }
 
-  function countryStartIdeaIds(modRoot, tag) {
+  // `known` is for a caller that asks this of many countries in one request (spiritStartersElsewhere): it hands over the
+  // start date and the file findCountryHistoryFile would pick, worked out once. Asking both again for every country took
+  // 422 ms for an idea Millennium Dawn gives all 393 of its countries, against 134 ms this way. Everyone else passes
+  // nothing and gets what they always did.
+  function countryStartIdeaIds(modRoot, tag, known) {
     const want = String(tag || "").trim().toUpperCase();
-    const start = getModStartDate(modRoot);
-    const hist = findCountryHistoryFile(modRoot, want);
+    const start = known ? known.start : getModStartDate(modRoot);
+    const hist = known ? known.hist : findCountryHistoryFile(modRoot, want);
     if (!hist) return { ideas: [], unsure: [], filePath: null, inMod: false, start };
     let text = "";
     try { text = fs.readFileSync(hist.path, "utf8"); } catch (_) { text = ""; }
@@ -32346,11 +37661,39 @@ ${politicsLines}`;
         re.lastIndex = endIdx + 1;
       }
 
-      res.json({ spirits, filePath: fileInfo.path, inMod: fileInfo.inMod });
+      // #setup-misses-dated-spirits — `spirits` above is the list Country Setup edits and its Save diffs against,
+      // so it stays exactly what it was. What the game ALSO gives at the start, written some way that list does not
+      // hold, comes from the Country card's reader, for the page to SHOW and never to send back.
+      res.json({ spirits, filePath: fileInfo.path, inMod: fileInfo.inMod, alsoAtStart: spiritsGivenElsewhere(modPath, tag, spirits) });
     } catch (err) {
       res.status(400).json({ error: err.message });
     }
   });
+
+  // #setup-misses-dated-spirits — THE NATIONAL SPIRITS A COUNTRY STARTS WITH THAT COUNTRY SETUP'S LIST DOES NOT HOLD.
+  //
+  // That list reads `add_ideas = { … }` before the first dated block, and setIdeaInHistoryText edits only there. The
+  // base game's Germany adds its starting spirits after its 1939.1.1 block, the USA writes `add_ideas = X` and DLC
+  // checks, and Millennium Dawn writes every country inside its 2000.1.1 start block, so the page showed none of
+  // them. countryStartIdeaIds is the card's reader (#country-card-start-ideas); laws, hidden ideas, advisors' tokens
+  // and ids nothing defines are left out, as the card leaves them out. Null when it cannot answer: the list the
+  // page edits must never depend on this one.
+  function spiritsGivenElsewhere(modRoot, tag, listed) {
+    try {
+      const hist = countryStartIdeaIds(modRoot, tag);
+      const have = new Set(listed || []);
+      const wanted = [...hist.ideas, ...hist.unsure].filter((id) => !have.has(id));
+      if (!wanted.length) return { granted: [], maybe: [], startDate: hist.start };
+      const defs = ideaDefinitionsFor(modRoot, new Set(wanted));
+      const lawIds = new Set([...defs.laws.values()].flatMap((L) => L.ideas));
+      const isSpirit = (id) => { const d = defs.info.get(id); return !!d && !d.law && !lawIds.has(id) && d.category !== "hidden_ideas"; };
+      return {
+        granted: hist.ideas.filter((id) => !have.has(id) && isSpirit(id)),
+        maybe: hist.unsure.filter((id) => !have.has(id) && isSpirit(id)),
+        startDate: hist.start,
+      };
+    } catch (_) { return null; }
+  }
 
   // Remove every top-level `YYYY.M.D = { ... }` dated block, leaving only the
   // game-start (1936) top-level statements. Vanilla files place some start
@@ -32537,12 +37880,25 @@ ${politicsLines}`;
     // #country-history-bom
     const bom = String(rawText || "").charCodeAt(0) === 0xfeff ? "﻿" : "";
     const text = bom ? String(rawText).slice(1) : String(rawText || "");
-    // Insert a new statement just before the first dated block (game-start area),
-    // or append if there are none.
+    // What Nova writes goes in the file's own line ending. #a-details-save-reformats-the-whole-history
+    const eol = text.indexOf("\r\n") !== -1 ? "\r\n" : "\n";
+    // Insert a new statement after the head's last line, above the first dated block (game-start area) and
+    // the comment that captions it, or after the file's last line if there is no dated block.
+    //
+    // #a-details-save-reformats-the-whole-history — ONE NEW LINE, ABOVE THE CAPTION. This put the statement
+    // directly above the date line, between `# SETUP THE 1939 SCENARIO` and `1939.1.1 = {` in the base game's
+    // Germany, so that comment headed Nova's line, and it brought a blank line of its own that the whole-file
+    // tidy-up below then had to fold away. The Military writers place their blocks above such a caption since
+    // #head-region-splits-the-date-caption, with the same walk (captionStart); this caller never adopted it.
+    // Only the statement is new: no blank line is added, and the file's own blank lines and ends stay.
     const insertAtStart = (txt, snippet) => {
-      const dm = /(?:^|\n)\s*\d{4}\.\d{1,2}\.\d{1,2}\s*=\s*\{/.exec(txt);
-      if (dm) return txt.substring(0, dm.index) + "\n" + snippet + "\n" + txt.substring(dm.index);
-      return txt.trim() + "\n" + snippet + "\n";
+      const s = String(snippet).replace(/\r?\n/g, eol);
+      const dm = /(^|\n)[ \t]*\d{4}\.\d{1,2}\.\d{1,2}\s*=\s*\{/.exec(txt);
+      const dateIdx = dm ? dm.index + (dm[1] ? dm[1].length : 0) : txt.length;
+      const head = txt.slice(0, dm ? captionStart(txt.slice(0, dateIdx)) : dateIdx);
+      const cut = endOfLastLine(head);
+      if (!head.slice(0, cut).trim()) return txt ? s + eol + txt : s; // nothing above it: the statement opens the file
+      return txt.slice(0, cut) + eol + s + txt.slice(cut);
     };
 
     // The dated blocks that RUN AT GAME START: `YYYY.M.D = { … }` at depth 0 whose date is on or before the
@@ -32794,11 +38150,16 @@ ${politicsLines}`;
         const anyDepth = (String(txt).replace(/#[^\n]*/g, "")
           .match(new RegExp(`(?:^|\\n)[ \\t]*${key}\\s*=\\s*\\{`, "gi")) || []).length;
         if (anyDepth > 0) {
+          // "dated or conditional": Brazil's are in `if = { limit = { has_dlc = … } }` blocks, not dated ones.
+          // #save-details-says-politics-was-not-saved-when-nobody-touched-it
+          // …and no claim about what a block added at the top would do: it "would not replace that one" is true of a dated
+          // block the start runs, not of Brazil's `if` gates in the head, which a block added below them WOULD override for
+          // every player. What is true is that Nova edits a block at the top only. #a-refusal-says-only-what-nova-does
           return {
-            reason: `only inside dated blocks (${anyDepth})`,
-            message: `this country sets ${key} inside a dated block (like \`2000.1.1 = { … }\`) rather than at `
-              + `the top of the file. A block added at the top would be overridden by that one, so nothing was `
-              + `written. Edit the dated block directly in the country's history file.`,
+            reason: `only inside dated or conditional blocks (${anyDepth})`,
+            message: `this country sets ${key} inside a dated or conditional block (like \`2000.1.1 = { … }\` or `
+              + `\`if = { … }\`) rather than at the top of the file, and Nova changes ${key} only in a block at the top, `
+              + `so nothing was written. Edit that block directly in the country's history file.`,
           };
         }
       }
@@ -32832,7 +38193,35 @@ ${politicsLines}`;
     if (details.warSupport !== undefined) out = setOrReplaceKey(out, "set_war_support", details.warSupport);
     if (details.convoys !== undefined) out = setOrReplaceKey(out, "set_convoys", details.convoys);
 
-    if (details.politics) {
+    // #save-details-says-politics-was-not-saved-when-nobody-touched-it — ASK WHETHER IT WAS EDITED FIRST.
+    //
+    // The page sends politics and popularities on every Save Details, as it loaded them from
+    // parseCountryDetailsFromText. For a country that sets them only inside a dated or conditional block
+    // (385 of Millennium Dawn's 393 countries and 10 of the base game's, Brazil's behind a DLC `if`), blockEditability refused
+    // them on every save, and the page said "Saved — but 2 things were left alone" over a save that had done all it
+    // was asked: a Stability edit, or no edit at all. And a value the writer rewrites even when unchanged went into
+    // the file on a save that never touched it: Old World Blues' `election_frequency = 9001`, clamped to 1200 and
+    // re-indented, which on a no-edit save also copied the inherited history into the mod. So each section is
+    // compared with what the page was shown, the reader's answer for this same file: an untouched one is left
+    // alone with no note, and only an edited one goes on to blockEditability and the writer.
+    let shownCache = null;
+    const shown = () => shownCache || (shownCache = parseCountryDetailsFromText(String(rawText || "")));
+    const politicsAsShown = (pol) => {
+      const n = parseInt(pol && pol.electionFrequency, 10);
+      return [String((pol && pol.rulingParty) || "neutrality"), String((pol && pol.electionsAllowed) || "no").toLowerCase(),
+        String((pol && pol.lastElection) || "").trim(), Number.isFinite(n) ? n : 48].join("|");
+    };
+    const politicsEdited = (pol) => politicsAsShown(pol) !== politicsAsShown(shown().politics);
+    // Only the ideologies the page sent can have been edited, and the writer takes only a lower-case id: an ideology
+    // absent from the file was shown as 0.
+    const popularitiesEdited = (pops) => Object.entries(pops).some(([k, v]) => {
+      if (!/^[a-z_][a-z0-9_]*$/.test(String(k))) return false;
+      const was = shown().popularities || {};
+      const n = Number(v);
+      return (Number.isFinite(n) ? n : 0) !== (Object.prototype.hasOwnProperty.call(was, k) ? Number(was[k]) : 0);
+    });
+
+    if (details.politics && politicsEdited(details.politics)) {
       // Sanitise every field — these come from client inputs and are interpolated straight into the country
       // history file. A stray quote/brace in last_election (a free-text field) or a non-numeric frequency would
       // otherwise corrupt set_politics and break HOI4's parse of the country's startup.
@@ -32912,7 +38301,7 @@ ${politicsLines}`;
       }
     }
 
-    if (details.popularities) {
+    if (details.popularities && popularitiesEdited(details.popularities)) {
       // Unchanged values → leave the author's block exactly as written. #no-country-block-rewrite-without-edit
       const onDisk = readNumericBlock(out, "set_popularities");
       const wanted = {};
@@ -32959,14 +38348,22 @@ ${politicsLines}`;
     }
 
     // If not one field actually changed, hand back the original bytes untouched — BOM, blank lines,
-    // trailing newline and all. The tidy-up below (collapsing runs of blank lines, trimming, forcing a
-    // final newline) is there to keep inserts and removals neat; applying it to a file nobody edited
-    // just rewrites the modder's formatting for free. #no-country-block-rewrite-without-edit
+    // trailing newline and all. #no-country-block-rewrite-without-edit
     if (out === text) return rawText;
+    // #a-details-save-reformats-the-whole-history — AN EDIT CHANGES WHAT WAS EDITED, AND NOTHING ELSE.
+    //
+    // This returned `out.replace(/\n{3,}/g, "\n\n").trim()`, so whenever any field changed, every run of blank
+    // lines in the file folded to one and the blank lines at its top and end went: one Stability edit on the
+    // base game's Italy removed 22 blank lines, and on Germany the blank line after the BOM. That tidy-up was
+    // there for insertAtStart, which used to bring blank lines of its own. It writes exactly one line now and
+    // every other path replaces in place, so there is nothing to tidy, and the file keeps its own start and end.
+    // setCountryEventInHistory (#no-country-write-without-edit), the head writers
+    // (#head-region-splits-the-date-caption) and set_technology dropped the same collapse.
+    //
     // Keep the file's own ending. Millennium Dawn ships country files with no trailing newline; adding
     // one made every save a one-byte diff for no reason. #country-history-bom
     const endedWithNewline = /\r?\n$/.test(text);
-    return bom + out.replace(/\n{3,}/g, "\n\n").trim() + (endedWithNewline ? "\n" : "");
+    return bom + (endedWithNewline && !/\n$/.test(out) ? out + eol : out);
   }
 
   // READ-ONLY view of a country's starting Order of Battle (history/units/*.txt): division templates,
@@ -33207,7 +38604,6 @@ ${politicsLines}`;
       if (emptyTpl) return res.status(400).json({ error: `Template "${String((emptyTpl.name != null ? emptyTpl.name : "")).trim() || "(unnamed)"}" has no battalions — add at least one regiment.` });
 
       const unitsDir = path.join(modRoot, "history", "units");
-      fs.mkdirSync(unitsDir, { recursive: true });
       const targetPath = path.join(unitsDir, fileName);
 
       // Preserve from the current highest-precedence copy (mod override, else the dep/vanilla we override).
@@ -33236,6 +38632,27 @@ ${politicsLines}`;
         }
       }
       const newText = unitData.mergeOob(originalText, { templates, divisions });
+      // #an-army-save-that-changes-nothing-writes-nothing — NOTHING CHANGED, SO NOTHING IS WRITTEN AND NOTHING WIRED.
+      //
+      // The page's Save army is on whether or not anything was edited, and this wrote the merged text and then wired
+      // the file into the country's history whatever the merge had done. On a mod over the base game, Germany with
+      // nothing edited copied GER_1936.txt into the mod, byte for byte, where it hides every later base-game change to
+      // that army; Crimea's CRI_khanate_soldiers.txt, which only the restore_crimean_khanate decision loads, was copied
+      // and wired in as the country's start army (`oob = "CRI_khanate_soldiers"`, and the whole history copied into
+      // the mod to hold it); Abkhazia, with no army at all, got an empty ABK_nova.txt and `oob = "ABK_nova"`. So an
+      // unchanged merge (an empty model with no file is one: it merges to "") writes nothing — no copy, no backup, no
+      // folder, no wiring — and answers with how the country is wired now and the fingerprint of the file the model
+      // came from, which is still the file on disk, so the page's next save matches it.
+      if (newText === (originalText || "")) {
+        let histText = "";
+        try { const h = findCountryHistoryFile(modRoot, tag); if (h && h.path) histText = fs.readFileSync(h.path, "utf8"); } catch (_) { histText = ""; }
+        const base = fileName.replace(/\.txt$/i, "");
+        return res.json({
+          ok: true, unchanged: true, file: fileName, templates: templates.length, divisions: divisions.length,
+          oobWired: extractLandOobNames(histText).some((n) => String(n) === String(base)),
+          fingerprint: originalText ? novaFileFingerprint(originalText) : "",
+        });
+      }
       // #the-brace-guard-refuses-paradoxs-own-file — COMPARE AGAINST WHAT WAS THERE, NOT AGAINST PERFECT.
       //
       // A flat balance check made France's, Australia's and Norway's armies unsaveable, because the base
@@ -33268,6 +38685,26 @@ ${politicsLines}`;
       // write, and hand those to safeModWrite so its own line-ending match is a no-op. The fingerprint
       // returned below is then of exactly what landed, computed without reading the file back — a re-read
       // would race another writer, and the editor would re-anchor on someone else's bytes and clobber them.
+      // ⛔ #a-copy-needs-the-mod-it-is-copied-over — an order of battle read from the base game is copied into the mod by the write below,
+      // and the wiring after it copies the country's history when it has no land army line: in a mod whose base mod Nova cannot see, both
+      // are refused here, before either is written
+      if (!fs.existsSync(targetPath)) {
+        let from = "";
+        try {
+          for (const r of getActiveRoots(modRoot, "history/units").filter((x) => x && x !== modRoot).reverse()) {
+            const p = path.join(r, "history", "units", fileName);
+            if (fs.existsSync(p)) { from = p; break; }
+          }
+        } catch (_) { from = ""; }
+        if (from) refuseCopyFromBelow(modRoot, from, `history/units/${fileName}`);
+      }
+      {
+        const hist = findCountryHistoryFile(modRoot, tag);
+        let histNow = "";
+        try { histNow = hist && hist.path ? fs.readFileSync(hist.path, "utf8") : ""; } catch (_) { histNow = ""; }
+        if (hist && !hist.inMod && !extractLandOobNames(histNow).length) refuseCopyFromBelow(modRoot, hist.path, `history/countries/${hist.fileName}`);
+      }
+      fs.mkdirSync(unitsDir, { recursive: true }); // only now, so a save that writes nothing makes no folder either
       const writtenText = matchExistingLineEndings(targetPath, newText);
       safeModWrite(targetPath, writtenText, "army oob save");
 
@@ -33979,10 +39416,15 @@ ${politicsLines}`;
       const notes = [...countryNotes];
       if (found && !found.inMod) {
         const baseText = fs.readFileSync(found.path, "utf8");
-        const wouldBe = updateCountryDetailsInText(baseText, details, notes.length ? [] : notes, modPath);
+        // The dry run's notes are its own. They were collected into `notes` whenever it had none yet, so a save that
+        // went on to write said each of them twice (the run below says them again), and dropped when it had one, so
+        // a save of an undeclared tag that wrote nothing never said what it had left alone.
+        // #save-details-says-politics-was-not-saved-when-nobody-touched-it
+        const dryNotes = [];
+        const wouldBe = updateCountryDetailsInText(baseText, details, dryNotes, modPath);
         if (wouldBe === baseText) {
           // Nothing to write. Do not take ownership of a base-game country to record a change that isn't one.
-          return res.json({ ok: true, notes, unchanged: true, noop: true });
+          return res.json({ ok: true, notes: [...notes, ...dryNotes], unchanged: true, noop: true });
         }
       }
 
@@ -33990,12 +39432,57 @@ ${politicsLines}`;
       const content = fs.readFileSync(filePath, "utf8");
       const updated = updateCountryDetailsInText(content, details, notes, modPath);
 
-      safeModWrite(filePath, updated, "country-history"); // back up the prior history + atomic (was a raw write)
+      // #a-details-save-that-changes-nothing-writes-nothing — no rewrite, and no backup of an unchanged file pushed into the pool.
+      if (updated !== content) safeModWrite(filePath, updated, "country-history"); // back up the prior history + atomic (was a raw write)
       res.json({ ok: true, notes, unchanged: updated === content });
     } catch (err) {
       res.status(400).json({ error: err.message });
     }
   });
+
+  // #second-top-level-add-ideas — A SPIRIT IN ANOTHER TOP-LEVEL add_ideas BLOCK IS NOT BEHIND A CONDITION.
+  //
+  // setIdeaInHistoryText edits only the FIRST depth-zero `add_ideas = { … }` before the first dated block, but a
+  // country history can hold more than one, and Country Setup's list reads them all. The base game's Italy grants
+  // ITA_iri_fake_ns and ITA_re_fake_ns from a second one at line 494, just above its 1939.1.1 block (its first is at
+  // line 34), and Japan does the same: 4 spirits in the base game, and about 180 in Rise of Nations (measured
+  // 2026-11-27). A Remove of one changed nothing, and the note below said the spirit "sits inside a
+  // conditional block", which is false. This finds where it is: the line the id is on in a later depth-zero block
+  // before the first dated block, and the line the first one opens on, or null. The region and the token test are
+  // setIdeaInHistoryText's, and depth is counted as its findTopLevelAddIdeas counts it (`#` comments and quoted
+  // strings do not nest). It only reads and never throws, so the note can never turn this refusal into an error.
+  // The writer is not changed: additions still go to the first block.
+  function laterTopLevelAddIdeasHolding(text, ideaId) {
+    try {
+      const dateM = /(^|\n)([ \t]*)\d{4}\.\d{1,2}\.\d{1,2}\s*=\s*\{/.exec(text);
+      const dateIdx = dateM ? dateM.index + (dateM[1] ? dateM[1].length : 0) : -1;
+      const region = dateIdx !== -1 ? text.slice(0, dateIdx) : text;
+      const head = /add_ideas[ \t]*=[ \t]*\{/iy;
+      const opens = [];
+      let depth = 0;
+      for (let i = 0; i < region.length; i++) {
+        const c = region[i];
+        if (c === "#") { while (i < region.length && region[i] !== "\n") i++; continue; }
+        if (c === '"') { i++; while (i < region.length && region[i] !== '"') { if (region[i] === "\\") i++; i++; } continue; }
+        if (c === "{") { depth++; continue; }
+        if (c === "}") { depth = Math.max(0, depth - 1); continue; }
+        if (depth !== 0 || (c !== "a" && c !== "A")) continue;
+        if (i > 0 && /[A-Za-z0-9_.\-:]/.test(region[i - 1])) continue; // the tail of a longer token
+        head.lastIndex = i;
+        const m = head.exec(region);
+        if (m) opens.push({ at: i, brace: i + m[0].length - 1 });
+      }
+      const lineAt = (idx) => text.slice(0, idx).split("\n").length;
+      for (const o of opens.slice(1)) {
+        const close = findMatchingBraceInText(text, o.brace);
+        if (close === -1) continue;
+        const body = text.substring(o.brace + 1, close).replace(/#.*$/gm, (c) => " ".repeat(c.length));
+        const tok = new RegExp(`(^|\\s)${escapeTechKeyForRe(ideaId)}(?=\\s|$)`).exec(body);
+        if (tok) return { line: lineAt(o.brace + 1 + tok.index + tok[1].length), firstLine: lineAt(opens[0].at) };
+      }
+      return null;
+    } catch (_) { return null; }
+  }
 
   app.post("/api/history/set-startup", (req, res) => {
     try {
@@ -34074,7 +39561,26 @@ ${politicsLines}`;
         }
       }
 
-      const filePath = ensureCountryHistoryFileInMod(modPath, tag);
+      // ⛔ #an-add-the-inherited-history-has-copies-it — THE EDIT IS JUDGED ON THE HISTORY THE MOD INHERITS BEFORE ANYTHING IS COPIED.
+      //
+      // This called ensureCountryHistoryFileInMod first, which copies the base game's or a base mod's file into the mod, and only
+      // then found that the edit changed nothing. An Add the inherited history already has, a character it already recruits or an
+      // event it already fires, so left a byte-identical copy of the country's whole history in the mod, with no backup, and the
+      // reply said `unchanged`: the Characters page's Add to country on a base-game mod put Italy's 54 KB file in for
+      // ITA_benito_mussolini, and the Events page's owner chip put Switzerland's in for BBA_SWI_annual_election.00 (and Millennium
+      // Dawn's France and Israel into an add-on, measured on d4c2b393). That copy is a full override by filename: from then on it
+      // hides every change the base game or the base mod makes to the country. Research's Remove and Add fixed this shape next door
+      // (#remove-tech-copies-the-base-file); this caller only ever guarded a remove.
+      //
+      // So a file the mod does not own is read where it is, and copied in only below, once the edit is known to change it. A
+      // country with no history anywhere still mints its "TAG - Custom.txt" first, as before.
+      const found = findCountryHistoryFile(modPath, tag);
+      const inherited = !!(found && !found.inMod);
+      let filePath = inherited ? found.path : ensureCountryHistoryFileInMod(modPath, tag);
+      // …and a note about that file names where it is: "that file" is not in the mod. #an-add-the-inherited-history-has-copies-it
+      const historyWhere = !inherited ? `history/countries/${path.basename(filePath)}`
+        : isPathUnderRoot(found.path, resolveHoi4GameRoot()) ? `the base game's history/countries/${found.fileName}`
+          : `history/countries/${found.fileName} from a mod yours depends on`;
       const rawText = fs.readFileSync(filePath, "utf8");
       // #country-history-bom — 333 of vanilla's 355 country history files and 304 of Millennium Dawn's 386
       // begin with a UTF-8 BOM, and String.prototype.trim() removes U+FEFF. setEffectInHistoryText
@@ -34096,15 +39602,11 @@ ${politicsLines}`;
       } else if (itemType === "decision") {
         content = setEffectInHistoryText(content, "activate_decision", itemId, active);
       } else if (itemType === "event") {
-        const hasDelay = (Number.isFinite(eventDays) && eventDays > 0) || (Number.isFinite(eventHours) && eventHours > 0);
-        if (active && hasDelay) {
-          // Delayed: country_event = { id = X days = N hours = H }. Remove any prior line for this id
-          // first (bare or block) so toggling delay on/off doesn't duplicate.
-          content = setCountryEventInHistory(content, itemId, false);
-          content = setCountryEventInHistory(content, itemId, true, eventDays, eventHours);
-        } else {
-          content = setCountryEventInHistory(content, itemId, active);
-        }
+        // Delayed or not, one call: the add writes a changed delay in place where it can, and leaves a firing the author
+        // wrote in any other form as it is, saying so (#a-history-event-firing-is-the-authors). This removed every line
+        // firing the id first and then added one, so a gated or commented firing went whenever a delay was sent.
+        content = setCountryEventInHistory(content, itemId, active, eventDays, eventHours,
+          { where: historyWhere, inherited });
       } else if (itemType === "character") {
         // Bridge a maker-defined character into a country: HOI4 recruits a character (leader/
         // advisor/general defined in common/characters) via recruit_character in the country's
@@ -34138,7 +39640,16 @@ ${politicsLines}`;
           const masked = content.replace(/#.*$/gm, (m) => " ".repeat(m.length));
           const at = masked.search(new RegExp(`\\b${escapeTechKeyForRe(itemId)}\\b`));
           const lineNo = at === -1 ? 0 : masked.slice(0, at).split("\n").length;
-          noteWriteWarning(
+          // #second-top-level-add-ideas — or it is at the top level, in a block after the first one, which the
+          // writer does not edit: say that, and where, instead of calling it a condition.
+          const later = laterTopLevelAddIdeasHolding(content, itemId);
+          if (later) noteWriteWarning(
+            `"${itemId}" is still granted to ${tag} — nothing was removed. It is in another top-level add_ideas ` +
+            `block of history/countries/${path.basename(filePath)} (line ${later.line}), and Nova only adds to and ` +
+            `removes from the first one (line ${later.firstLine}). Open the file and take the line out of that ` +
+            `block by hand.`,
+          );
+          else noteWriteWarning(
             `"${itemId}" is still granted to ${tag} — nothing was removed. It is not declared at the top ` +
             `level of history/countries/${path.basename(filePath)}${lineNo ? ` (line ${lineNo})` : ""}: it ` +
             `sits inside a conditional block, for example ` +
@@ -34147,8 +39658,12 @@ ${politicsLines}`;
             `players on that side of it. Open the file and take the line out of that block by hand.`,
           );
         }
-        return res.json({ ok: true, unchanged: true, refWarning: drainRefWriteWarning() });
+        // `inherited`: the history that already says so is the base game's or a base mod's, and nothing was copied from it.
+        return res.json({ ok: true, unchanged: true, ...(inherited ? { inherited: true } : {}), refWarning: drainRefWriteWarning() });
       }
+      // The edit changes the history, so now the mod takes its own copy of an inherited one (#an-add-the-inherited-history-has-copies-it).
+      // The copy holds the bytes `content` was edited from.
+      if (inherited) filePath = ensureCountryHistoryFileInMod(modPath, tag);
       // Restore the BOM, and keep the file's original "ends with a newline or not" rather than forcing one.
       const endedWithNewline = /\r?\n$/.test(original);
       const out = bom + content.replace(/\r?\n+$/, "") + (endedWithNewline ? "\n" : "");
@@ -35187,6 +40702,7 @@ ${politicsLines}`;
         if (cachedData.fingerprint === fingerprint && Array.isArray(cachedData.result) && (!writes || cachedData.writes === writes)
           && (writes || !savedInTheTickOf(persistentCachePath, fileTimes))) {
           techScanCache.set(cacheKey, { fingerprint, writes, result: cachedData.result });
+          noteIconCacheHit(persistentCachePath, fileTimes); // #the-cache-forgot-what-it-uses
           return cachedData.result;
         }
       } catch (_) {}
@@ -35810,8 +41326,10 @@ ${politicsLines}`;
     // scan semantics or the record shape. #equip-same-filename
     // v16: getStat + statsAll now strip line comments, so a `#`-commented stat is no longer read as live (MD's
     // AA_Equipment showed phantom combat values); and the first scalar after a nested block is now captured.
+    // v17: year and build_cost_ic too — a commented-out one is no longer authored. #equipment-rewrite-revives-commented-stats
+    // v18: topLevelKeys, and an archetype that is not the first statement of its line is read. #a-stat-that-shares-its-line-is-the-equipments-own
     const fileTimes = [];
-    const fingerprint = "equipscan-v16|" + fingerprintDirs(dirs, fileTimes);
+    const fingerprint = "equipscan-v18|" + fingerprintDirs(dirs, fileTimes);
     // ⛔ #a-same-tick-write-keeps-its-stamp — …and Nova's own writes under those folders, beside the fingerprint (collectAllTechnologies
     // says why, and what the next launch asks instead). invalidateEquipmentCaches drops only the entry in memory: the saved one was
     // taken back under the same fingerprint.
@@ -35829,6 +41347,7 @@ ${politicsLines}`;
         if (cachedData.fingerprint === fingerprint && typeof cachedData.result === "object" && cachedData.result !== null && (!writes || cachedData.writes === writes)
           && (writes || !savedInTheTickOf(persistentCachePath, fileTimes))) {
           equipScanCache.set(cacheKey, { fingerprint, writes, result: cachedData.result });
+          noteIconCacheHit(persistentCachePath, fileTimes); // #the-cache-forgot-what-it-uses
           return cachedData.result;
         }
       } catch (_) {}
@@ -35887,13 +41406,26 @@ ${politicsLines}`;
               const blockText = b.blockText;
               const equipId = b.equipId;
               
-              const yearM = /year\s*=\s*([0-9]+)/.exec(blockText);
+              // #equipment-rewrite-revives-commented-stats — year and build_cost_ic are read from a copy with every comment
+              // and string blanked (same length), like every stat getStat reads below. They were read from the raw text,
+              // so Rise of Nations' `# build_cost_ic = 36` — a cost the author switched off — came back as an authored 36,
+              // shown in the box and written as a live line by the next save of a tech that unlocks it. The resources
+              // regex stays on the raw text on purpose: that is what carries the base game's `#oil = 1` through a rebuild.
+              const codeText = maskPdxNonCode(blockText);
+              const yearM = /year\s*=\s*([0-9]+)/.exec(codeText);
               const year = yearM ? Number(yearM[1]) : 1936;
               
-              // Anchor to line-start so the `archetype` inside `is_archetype = yes` doesn't leak in as
-              // archetype = "yes" (there's no word boundary between the `_` and `archetype`). A real
-              // variant always declares `archetype = <base>` on its own line.
-              const archetypeM = /(?:^|\n)\s*archetype\s*=\s*([A-Za-z0-9_]+)/.exec(blockText);
+              // A whole token, not preceded by an identifier char, so the `archetype` inside `is_archetype = yes` doesn't leak
+              // in as archetype = "yes" (there's no word boundary between the `_` and `archetype`).
+              //
+              // #an-archetype-that-shares-its-line-is-read — it was anchored to the start of a line instead, so a one-line
+              // block whose archetype is not its first statement, `X = { year = 1936 archetype = Y soft_attack = 4 }`, read
+              // as having none. The Research page then showed an empty box and sent "" back, the writer emits no archetype
+              // for "", and a cost typed for X deleted `archetype = Y` from the file. No installed corpus ships that shape
+              // (0 of 3,662 blocks in eight), but Nova's own edits write a typed box onto a one-line block's line. Read like
+              // `type` and `picture` below, on the masked text, so a commented-out archetype is still not read: across those
+              // eight corpora this reads every block the same as before.
+              const archetypeM = /(?:^|[^A-Za-z0-9_])archetype\s*=\s*([A-Za-z0-9_]+)/.exec(codeText);
               const archetype = archetypeM ? archetypeM[1] : "";
               const isArchetype = /(^|\n)\s*is_archetype\s*=\s*yes/i.test(blockText);
               // Whole-token `type` (not preceded by an identifier char, so `turret_type_slot` / `armor_type_slot`
@@ -35917,7 +41449,7 @@ ${politicsLines}`;
               // on real weapons; the old numbers-only pattern simply did not match, so the block counted as
               // "did not declare a build cost" and the editor showed the invented 0.5 — which the next save
               // then wrote to disk as the weapon's actual production cost. #keep-equipment-stat-vars
-              const buildCostM = /build_cost_ic\s*=\s*(@?[A-Za-z0-9_.\-]+)/.exec(blockText);
+              const buildCostM = /build_cost_ic\s*=\s*(@?[A-Za-z0-9_.\-]+)/.exec(codeText);
               const buildCostRaw = buildCostM ? buildCostM[1] : "";
               const buildCostResolved = buildCostRaw
                 ? (buildCostRaw[0] === "@" ? atVars[buildCostRaw.slice(1)] : Number(buildCostRaw))
@@ -35998,6 +41530,12 @@ ${politicsLines}`;
                 // (MD missiles, custom drones), carries every stat it declares. #arsenal-generic-stats
                 statsAll: topLevelScalarStats(blockText, atVars, _statVars),
                 statVars: _statVars, // @var token per stat, so the writer can put it back #keep-equipment-stat-vars
+                // #a-stat-that-shares-its-line-is-the-equipments-own — the key of every statement at the block's own level,
+                // whether or not it starts its line. statsAll is read line by line and sees only a line's FIRST statement,
+                // so it cannot say whether the block itself declares a stat — and Nova's own edit puts a typed box onto the
+                // line of a one-line block (Millennium Dawn's techs unlock 58 such blocks first, `GNSS1 = { archetype =
+                // Missile }`). The Research save asks this before it drops a stat as one only a nested block holds.
+                topLevelKeys: [...new Set(splitTopLevelPdxStatements(blockText).map((st) => st.key))],
                 missions: parseAllowMissionTypes(blockText),
                 oneUseOnly: /(?:^|\n)\s*one_use_only\s*=\s*yes/.test(blockText),
                 isArchetype,
@@ -36229,6 +41767,56 @@ ${politicsLines}`;
       if (matched) out.push(child.id);
     });
     return [...new Set(out)];
+  }
+
+  // #extra-folder-token-moves-without-its-definition — the main folder's rule (#tech-var-moves-without-its-definition)
+  // for the folder blocks after the first, which ride through extraScript verbatim. A position written as an @token the
+  // file being written does not declare is replaced by the number the catalogue resolved it to: the tech's extraFolders,
+  // matched by folder name, in order. Copy Generic Tree wrote the base game's `@mothership_x` (BBA) and `@1943` / `@1945`
+  // (NSB) into custom_technologies.txt, which declares none of them, and HOI4 resolves an unknown token to 0: the second
+  // placement of seven of its techs (reinforced_wings_mothership, the sp_armored_lc_* four…) moved to x = 0 or y = 0. A
+  // token the file declares stays, as it does in the main folder, and nothing inside a comment is touched.
+  function literalizeUndeclaredExtraFolderTokens(script, extraFolders, declared) {
+    const text = String(script || "");
+    if (!declared || text.indexOf("@") === -1 || !Array.isArray(extraFolders) || !extraFolders.length) return text;
+    const code = maskPdxNonCode(text);
+    const taken = new Set();
+    const edits = [];
+    const fre = /\bfolder\s*=\s*\{/g;
+    let fm;
+    while ((fm = fre.exec(code)) !== null) {
+      const open = code.indexOf("{", fm.index);
+      const close = findMatchingBraceInText(code, open);
+      if (close === -1) break;
+      fre.lastIndex = close + 1;
+      const body = code.slice(open + 1, close);
+      // The key is found in the mask (so never in a comment), its value read from the text: the mask blanks a quoted
+      // value, and the reader (parseOneFolderBody) takes `name = "support_folder"` as that folder.
+      const nk = /\bname\s*=/.exec(body);
+      const nm = nk ? /^\s*"?([A-Za-z0-9_]+)"?/.exec(text.slice(open + 1 + nk.index + nk[0].length, close)) : null;
+      if (!nm) continue;
+      const k = extraFolders.findIndex((f, i) => !taken.has(i) && f && f.folderName === nm[1]);
+      if (k === -1) continue;
+      taken.add(k);
+      const ef = extraFolders[k];
+      const pm = /\bposition\s*=\s*\{/.exec(body);
+      if (!pm) continue;
+      const pOpen = open + 1 + body.indexOf("{", pm.index);
+      const pClose = findMatchingBraceInText(code, pOpen);
+      if (pClose === -1 || pClose > close) continue;
+      const pos = code.slice(pOpen + 1, pClose);
+      for (const [axis, pv, v] of [["x", ef.posVarX, ef.x], ["y", ef.posVarY, ef.y]]) {
+        const am = new RegExp(`\\b${axis}\\s*=\\s*(@[A-Za-z0-9_]+)`).exec(pos);
+        if (!am || declared.has(am[1].slice(1))) continue;
+        // Only the token the catalogue read here, and only a number it resolved it to.
+        if (!pv || pv.token !== am[1] || !Number.isFinite(Number(v))) continue;
+        const at = pOpen + 1 + am.index + am[0].length - am[1].length;
+        edits.push({ at, end: at + am[1].length, to: String(Number(v)) });
+      }
+    }
+    let out = text;
+    for (const e of edits.sort((a, b) => b.at - a.at)) out = out.slice(0, e.at) + e.to + out.slice(e.end);
+    return out;
   }
 
   function serializeTechnology(tech, allTechs, targetVarNames) {
@@ -36722,13 +42310,20 @@ ${politicsLines}`;
     // The author's spelling of a number, used only while the VALUE has not moved. #equipment-stat-text-reformatted
     const st = (equip.statTexts && typeof equip.statTexts === "object") ? equip.statTexts : null;
     const numText = (key, v) => (st && st[key] != null && Number(st[key]) === Number(v)) ? st[key] : formatHoi4Number(v);
+    // A stat the mod authored as an @variable goes back as that variable, unless the user changed the
+    // number. #keep-equipment-stat-vars
+    const sv = (equip.statVars && typeof equip.statVars === "object") ? equip.statVars : null;
+    const asVar = (key, v) => (sv && sv[key] && sv[key].token && Number(sv[key].value) === Number(v)) ? sv[key].token : null;
     stats.forEach(s => {
       if (statsAllKeys && statsAllKeys.has(s)) return; // emitted below from statsAll (edited value wins)
       const val = equip[mapping[s]];
       if (val === undefined || val === null) return;
       // build_cost_ic is the other stat the parser defaults (0.5) — same rule as year above.
       if (s === "build_cost_ic" && !writeDefaulted("build_cost_ic", val, 0.5)) return;
-      out += `\t\t${s} = ${numText(s, val)}\n`;
+      // #equipment-managed-stat-loses-its-variable — the token above was put back only for statsAll, and the
+      // editor never sends these eight there: they are its own boxes, posted as top-level fields. So
+      // `soft_attack = @sa` became `soft_attack = 6.5` on a save that changed nothing but the name.
+      out += `\t\t${s} = ${asVar(s, val) || numText(s, val)}\n`;
     });
 
     if (equip.resources && Object.keys(equip.resources).length > 0) {
@@ -36741,16 +42336,12 @@ ${politicsLines}`;
 
     if (statsAllExtra) {
       const skipEmit = new Set(["year", "archetype", "resources"]); // handled explicitly above
-      // A stat the mod authored as an @variable goes back as that variable, unless the user changed the
-      // number. #keep-equipment-stat-vars
-      const sv = (equip.statVars && typeof equip.statVars === "object") ? equip.statVars : null;
       Object.entries(statsAllExtra).forEach(([k, v]) => {
         if (skipEmit.has(k)) return;
         if (v === undefined || v === null || v === "") return;
-        const asVar = sv && sv[k] && sv[k].token && Number(sv[k].value) === Number(v) ? sv[k].token : null;
         // Sanitize a NUMERIC value (incl. an overflow like "1e999" → Infinity) through formatHoi4Number, but pass a
         // genuine non-numeric token (Number → NaN) through untouched so the generic editor can't corrupt it to "0". #num-finite
-        out += `\t\t${k} = ${asVar || (isNaN(Number(v)) ? v : numText(k, v))}\n`;
+        out += `\t\t${k} = ${asVar(k, v) || (isNaN(Number(v)) ? v : numText(k, v))}\n`;
       });
     }
 
@@ -36925,7 +42516,13 @@ ${politicsLines}`;
       [...String(existing || "").replace(/#.*$/gm, "").matchAll(/(?:^|\n)\s*@([A-Za-z0-9_]+)\s*=\s*-?[0-9.]+/g)]
         .map((m) => m[1])
     );
-    const serialized = serializeTechnology(tech, allTechs, targetVarNames);
+    // #extra-folder-token-moves-without-its-definition — the extra folders' tokens resolved for THIS file before the
+    // serializer sees the tech. serializeTechnology itself never reads extraFolders (test-a-tech-in-two-tabs-is-drawn-in-both.js:
+    // it owns the first folder block only); this changes numbers inside the folder blocks extraScript already carries,
+    // and writes no folder block of its own. The tech is copied only when something changed.
+    const extraScript = typeof tech.extraScript === "string"
+      ? literalizeUndeclaredExtraFolderTokens(tech.extraScript, tech.extraFolders, targetVarNames) : tech.extraScript;
+    const serialized = serializeTechnology(extraScript === tech.extraScript ? tech : { ...tech, extraScript }, allTechs, targetVarNames);
     let finalContent = "";
     if (!existing || !existing.trim()) {
       finalContent = `technologies = {\n${serialized}}\n`;
@@ -37089,7 +42686,8 @@ ${politicsLines}`;
       }
     }
     const abs = path.join(activeRoot, "common", "units", "equipment", safeFile);
-    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    // (The folder is made just before the write below, not here: a save that changes nothing returns before it, and left an
+    // add-on an empty common/units/equipment. #an-equipment-save-writes-no-name-it-had)
 
     let existing = "";
     if (fs.existsSync(abs)) {
@@ -37100,14 +42698,8 @@ ${politicsLines}`;
       // content. Writing only the edited block would create a same-basename shadow file that, by HOI4's
       // same-filename replacement, REPLACES the whole dependency file and DELETES every other weapon it
       // defined. Copy-then-upsert preserves them (same contract as overriding inherited ideas). #dep-equip-preserve
-      try {
-        const seedRoots = [...(resolveModDependencyRoots(activeRoot) || []), resolveHoi4GameRoot()];
-        for (const r of seedRoots) {
-          if (!r) continue;
-          const depAbs = path.join(r, "common", "units", "equipment", safeFile);
-          if (fs.existsSync(depAbs)) { existing = fs.readFileSync(depAbs, "utf8"); break; }
-        }
-      } catch (_) {}
+      // ⛔ #a-copy-needs-the-mod-it-is-copied-over — the same seed as seedEquipmentFileFromBase, refused as it is
+      existing = seedEquipmentFileFromBase(activeRoot, safeFile, "");
     }
 
     // #keep-equipment-stat-vars — the writer puts an @variable back only when it is told which stats were
@@ -37155,12 +42747,18 @@ ${politicsLines}`;
               // Carry forward any hand-added advanced stats/modules the thin model doesn't capture.
               const oldInner = existing.substring(tBrace + 1, tClose);
               const merged = mergePreservedEquipmentBlock(serialized.trim(), oldInner, equip.clearStats);
+              // …and write it as an edit of the block on disk, not a replacement of it: only the statements that
+              // changed are rewritten, in place. null means the change cannot be put that way; the merged block is
+              // written as before. #an-equipment-edit-changes-only-its-own-lines
+              const splicedInner = spliceEquipmentBlockEdits(oldInner, merged);
               const keyStart = existing.lastIndexOf(equip.id, tBrace);
               // Same fuzzer-found drift class as events/decisions/characters: the tail already starts with the
               // newline that followed the old block — only add one when it's genuinely missing.
               const tail = existing.substring(tClose + 1);
               const brk = /^\r?\n/.test(tail) ? "" : "\n";
-              if (keyStart !== -1 && keyStart >= openIdx) {
+              if (splicedInner !== null) {
+                finalContent = existing.substring(0, tBrace + 1) + splicedInner + existing.substring(tClose);
+              } else if (keyStart !== -1 && keyStart >= openIdx) {
                 finalContent = existing.substring(0, keyStart) + merged + brk + tail;
               } else {
                 finalContent = existing.substring(0, tBrace) + merged + brk + tail;
@@ -37212,6 +42810,7 @@ ${politicsLines}`;
     // CRLF file left that block LF and every other line CRLF. 170 of the corpus's 243 equipment files are
     // CRLF. Normalise to the file's OWN ending here, at the one place that writes it.
     if (/\r\n/.test(String(existing || ""))) finalContent = finalContent.replace(/\r?\n/g, "\r\n");
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
     safeModWrite(abs, finalContent, "equipment-save"); // backup + atomic + not-game-root (was a raw unguarded write)
     return safeFile;
   }
@@ -37396,16 +42995,21 @@ ${politicsLines}`;
   // same seeding, extracted so they can share it: returns the dependency-or-vanilla file's text when the mod
   // does not have its own copy yet, else "".
   function seedEquipmentFileFromBase(activeRoot, safeFile, subdir) {
+    const parts = ["common", "units", "equipment"].concat(subdir ? [subdir] : []);
+    let found = "";
     try {
-      const parts = ["common", "units", "equipment"].concat(subdir ? [subdir] : []);
       const seedRoots = [...(resolveModDependencyRoots(activeRoot) || []), resolveHoi4GameRoot()];
       for (const r of seedRoots) {
         if (!r) continue;
         const depAbs = path.join(r, ...parts, safeFile);
-        if (fs.existsSync(depAbs)) return fs.readFileSync(depAbs, "utf8");
+        if (fs.existsSync(depAbs)) { found = depAbs; break; }
       }
-    } catch (_) {}
-    return "";
+    } catch (_) { found = ""; }
+    if (!found) return "";
+    // ⛔ #a-copy-needs-the-mod-it-is-copied-over — the seed IS the copy: refused, outside the catch above, so a refusal is never taken
+    // for "no base file" and a stub written that would delete the base file in game
+    refuseCopyFromBelow(activeRoot, found, [...parts, safeFile].join("/"));
+    try { return fs.readFileSync(found, "utf8"); } catch (_) { return ""; }
   }
 
   function writeEquipmentFamilyToFile(activeRoot, relativeFile, blocks, ids) {
@@ -37416,12 +43020,12 @@ ${politicsLines}`;
     }
     const safeFile = sanitizeModFileName(String(relativeFile || ""), NOVA_DEFAULT_EQUIPMENT_FILE);
     const abs = path.join(activeRoot, "common", "units", "equipment", safeFile);
-    fs.mkdirSync(path.dirname(abs), { recursive: true });
     // Seed from the base file this one would REPLACE, or the mod ships a stub that deletes it.
     // #equipment-writer-shadows-vanilla
     const existing = fs.existsSync(abs)
       ? fs.readFileSync(abs, "utf8")
       : seedEquipmentFileFromBase(activeRoot, safeFile, "");
+    fs.mkdirSync(path.dirname(abs), { recursive: true });   // after the seed, whose refusal makes nothing (#a-copy-needs-the-mod-it-is-copied-over)
     const add = blocks.join("");
     let finalContent;
     if (!existing || !existing.trim()) {
@@ -37464,13 +43068,17 @@ ${politicsLines}`;
     fs.mkdirSync(path.dirname(locPath), { recursive: true });
     if (!fs.existsSync(locPath)) writeUtf8BomFile(locPath, "l_english:\n");
     let locTxt = ensureOrRepairLocalizationHeader(readLocalizationTextForWrite(locPath));
-    const line = `${id}:0 "${escapeLocalizationValue(name)}"`;
-    const re = locLineRegExp(id);
-    // Replacement FUNCTION, not a string: a name may contain `$`, and in a replacement string `$&`/`$'`/`$1`
+    const escaped = escapeLocalizationValue(name);
+    const line = `${id}:0 "${escaped}"`;
+    // Never a replacement string: a name may contain `$`, and in a replacement string `$&`/`$'`/`$1`
     // are backreferences that would splice the matched loc line into the value and corrupt the yml. #dollar-replace
-    locTxt = re.test(locTxt) ? locTxt.replace(re, (_m, _p, trail) => line + (trail || "")) : `${locTxt.replace(/\s*$/, "")}\n${line}\n`;
+    // #loc-writer-keeps-the-line — and an existing line keeps its indent and version digit: this runs on every save that
+    // sends a name, so rebuilding the line made a diff of a save that changed nothing.
+    const inPlace = setLocLineValue(locTxt, id, escaped);
+    locTxt = inPlace !== null ? inPlace : `${locTxt.replace(/\s*$/, "")}\n${line}\n`;
     writeUtf8BomFile(locPath, locTxt);
     try { bumpLocalizationWriteEpoch(); } catch (_) {}
+    return locPath;   // the file written, for a caller that says where (#a-save-names-the-files-it-wrote)
   }
 
   // #unnamed-designer-content — NAME WHAT NOVA CREATES, BUT NEVER RENAME WHAT IS ALREADY NAMED.
@@ -37486,6 +43094,16 @@ ${politicsLines}`;
     let names = {};
     try { const l = getLocalizationMap(activeRoot); names = (l && l.names) || {}; } catch (_) {}
     for (const [key, value] of entries) if (names[key] === undefined) upsertEquipmentLoc(activeRoot, key, value);
+  }
+
+  // The name the Equipment list shows for a loc value: a value that is EXACTLY one "$OTHER_KEY$" token is resolved through
+  // `names` (five levels deep, a key nothing defines read as its words), anything else is shown as it is. One function for
+  // the list and for /api/equipment/save, which has to know what the name box showed (#an-equipment-save-writes-no-name-it-had).
+  function equipmentListName(names, val, depth = 0) {
+    if (typeof val !== "string" || depth > 5) return val;
+    const m = val.match(/^\$([A-Za-z0-9_.]+)\$$/);
+    if (!m) return val;
+    return names[m[1]] != null ? equipmentListName(names, names[m[1]], depth + 1) : m[1].replace(/_/g, " ");
   }
 
   // A readable display name for an id the modder typed, for the forms that collect no name field at all
@@ -37506,12 +43124,7 @@ ${politicsLines}`;
       // HOI4 loc supports nested "$OTHER_KEY$" aliases (a modular chassis names itself after a plain
       // equipment). Resolve a value that is EXACTLY one such token so the arsenal shows the real name, not
       // the literal "$tac_bomber_equipment$". Only fires on the pure-alias form; §color/[scope] names untouched.
-      const resolveLoc = (val, depth = 0) => {
-        if (typeof val !== "string" || depth > 5) return val;
-        const m = val.match(/^\$([A-Za-z0-9_.]+)\$$/);
-        if (!m) return val;
-        return names[m[1]] != null ? resolveLoc(names[m[1]], depth + 1) : m[1].replace(/_/g, " ");
-      };
+      const resolveLoc = (val) => equipmentListName(names, val);
       const enabledBy = {};
       try {
         for (const t of (collectAllTechnologies(activeRoot, gameRoot) || [])) {
@@ -37520,9 +43133,23 @@ ${politicsLines}`;
           }
         }
       } catch (_) {}
+      // ⛔ #an-upgrade-is-offered-only-what-it-can-attach-to — `ownFile`: the equipment's file is in THIS mod's own
+      // common/units/equipment, the one test attachUpgradeToEquipment makes before it writes. `isMod` is true for a dependency's
+      // equipment too, so ＋ New upgrade in an add-on offered every row of the base mod (1,551 in Rise of Nations, 817 in Millennium
+      // Dawn), and every one ticked came back "its file … is not in this mod". One lookup per file name, not per row.
+      const inModFile = new Map();
+      const ownFile = (e) => {
+        if (!e.isMod || !e.fileName) return false;
+        if (!inModFile.has(e.fileName)) {
+          let here = false;
+          try { here = fs.statSync(path.join(activeRoot, "common", "units", "equipment", e.fileName)).isFile(); } catch (_) { here = false; }
+          inModFile.set(e.fileName, here);
+        }
+        return inModFile.get(e.fileName);
+      };
       const items = Object.values(all).map((e) => ({
         id: e.id, name: (names[e.id] != null ? resolveLoc(names[e.id]) : null), year: e.year, archetype: e.archetype || "",
-        isArchetype: !!e.isArchetype, isMod: !!e.isMod, fileName: e.fileName || "",
+        isArchetype: !!e.isArchetype, isMod: !!e.isMod, ownFile: ownFile(e), fileName: e.fileName || "",
         type: e.type || "", isChassis: !!e.isChassis, designer: e.designer || null, dlc: e.dlc || null,
         picture: e.picture || "", moduleSlots: e.moduleSlots || null,
         buildCostIc: e.buildCostIc, defense: e.defense, breakthrough: e.breakthrough,
@@ -37679,10 +43306,33 @@ ${politicsLines}`;
         if (cs.size) equip.clearStats = [...cs];
       }
       const writtenTo = writeEquipmentToFile(activeRoot, equip.fileName, equip);
-      if (b.name && String(b.name).trim()) upsertEquipmentLoc(activeRoot, id, String(b.name).trim());
+      // ⛔ #an-equipment-save-writes-no-name-it-had — THE NAME IS WRITTEN ONLY WHEN IT IS NOT THE NAME THE BOX SHOWED.
+      //
+      // The editor sends its Display name box on every Save, and this wrote it every time. For equipment named by the base
+      // game or a base mod, a Save that changed nothing made localisation/english/custom_equipment_l_english.yml in the mod,
+      // restating the inherited name — Millennium Dawn's infantry_weapons_2 "Small Arms 1975" in an add-on, Rise of Nations'
+      // infantry_equipment_2 — a second definition that stops following the layer below; for a name the mod defines, it
+      // rewrote the mod's own file with a backup. The other makers ask first (#a-plain-save-writes-no-localisation), and so
+      // does this now: against the mod's own line when it has one, else what the list showed, resolved the way it does.
+      let wroteName = false, nameWrittenTo = "";
+      const name = b.name ? String(b.name).trim() : "";
+      if (name) {
+        let locNames = {};
+        try { const l = getLocalizationMap(activeRoot); locNames = (l && l.names) || {}; } catch (_) {}
+        const shown = (v) => equipmentListName(locNames, v);
+        const own = findModLocalizationEntry(activeRoot, id);
+        const same = own ? locTextUnchanged(own.value, name, { raw: true, resolve: shown })
+          : locTextUnchanged(locNames[id], name, { resolve: shown });
+        if (!same) { nameWrittenTo = path.basename(String(upsertEquipmentLoc(activeRoot, id, name) || "")); wroteName = true; }
+      }
       invalidateEquipmentCaches(activeRoot, gameRoot); // list AND the upgrade stat vocabulary re-read fresh
       // Report where the bytes LANDED, not where they were requested. #write-note-never-drained
-      res.json({ ok: true, id, file: writtenTo || equip.fileName, requestedFile: equip.fileName });
+      // `unchanged`: neither the equipment's block nor its name was written (writeEquipmentToFile returns no file then).
+      // ⛔ #a-save-names-the-files-it-wrote — …and which files did land: `writtenTo`, the equipment file, null when its block already
+      // said the same; `nameWrittenTo`, the localisation file the name went into, when it was written. `file` named the equipment file
+      // either way, so a rename in an add-on, which writes only the name, was reported as saved into a file the add-on does not have.
+      res.json({ ok: true, id, file: writtenTo || equip.fileName, requestedFile: equip.fileName, writtenTo: writtenTo || null,
+        ...(nameWrittenTo ? { nameWrittenTo } : {}), ...(!writtenTo && !wroteName ? { unchanged: true } : {}) });
     } catch (e) { res.json({ ok: false, error: e.message }); }
   });
 
@@ -37753,6 +43403,17 @@ ${politicsLines}`;
       for (const m of (cur.missions || [])) {
         if (!VALID_AIR_MISSIONS.includes(String(m)) && !missions.includes(String(m))) missions.push(String(m));
       }
+      // ⛔ #save-roles-with-no-change-copies-the-base-file — THE SAME ROLES ARE NOT A CHANGE: NOTHING IS WRITTEN OR COPIED.
+      //
+      // The page posts every ticked box, so a Save roles with no box touched sent the roles the airframe already has, and this
+      // route rewrote the file anyway — with a backup, and, for a base mod's aircraft in an add-on, by first copying the base mod's
+      // WHOLE file into the add-on: Millennium Dawn's MD_plane_airframes.txt (140 KB) then sat frozen in the add-on, replacing the
+      // base mod's by name, for a click that changed nothing, and the page said "✓ Saved to the mod." Compared as a set, since the
+      // page sends its boxes in its own order, not the file's.
+      const had = new Set((cur.missions || []).map(String));
+      if (missions.length === had.size && missions.every((m) => had.has(m))) {
+        return res.json({ ok: true, id, missions: (cur.missions || []).map(String), unchanged: true });
+      }
 
       const safeFile = sanitizeModFileName(String(cur.fileName || ""));
       if (!safeFile) return res.json({ ok: false, error: "This equipment has no source file on record." });
@@ -37788,15 +43449,23 @@ ${politicsLines}`;
       const tClose = findMatchingBraceInText(existing, tBrace);
       if (tBrace === -1 || tClose === -1) return res.json({ ok: false, error: "That archetype block is malformed." });
 
+      // #save-roles-mixes-line-endings — the roles are written in the file's own line ending. safeModWrite matches the ending of a
+      // file already on disk, but a file seeded from the base mod is not on disk yet, so a "\n" block left a CRLF copy mixed (683
+      // CRLF and 11 LF in Old World Blues' air_blimp_eq.txt). writeEquipmentToFile does the same (#equipment-save-mixes-line-endings).
+      const eol = existing.indexOf("\r\n") !== -1 ? "\r\n" : "\n";
       let inner = stripAllowMissionType(existing.substring(tBrace + 1, tClose));
       if (missions.length) {
-        let block = `\t\tallow_mission_type = {\n`;
-        for (const m of missions) block += `\t\t\t${m}\n`;
-        block += `\t\t}\n`;
-        inner = "\n" + block + inner.replace(/^\r?\n/, ""); // insert as the first key, serializeAirArchetype layout
+        let block = `\t\tallow_mission_type = {${eol}`;
+        for (const m of missions) block += `\t\t\t${m}${eol}`;
+        block += `\t\t}${eol}`;
+        inner = eol + block + inner.replace(/^\r?\n/, ""); // insert as the first key, serializeAirArchetype layout
       }
       const out = existing.substring(0, tBrace + 1) + inner + existing.substring(tClose);
       if (!bracesAreBalanced(out)) return res.json({ ok: false, error: "Refusing to write: the result is not brace-balanced." });
+      // #save-roles-in-an-add-on-with-no-equipment-folder — an add-on that has never saved equipment has no common/units/equipment,
+      // and every Save roles there failed with a raw ENOENT on the temp file (the seed above reads the base mod's file;
+      // #archetype-missions-add-on-cannot-edit, the seed's other half). Made here, once the write is certain.
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
       safeModWrite(abs, out, "equipment-missions");
       invalidateEquipmentCaches(activeRoot, gameRoot);
       res.json({ ok: true, id, missions });
@@ -38264,12 +43933,12 @@ ${politicsLines}`;
     // without an extension would write an invisible file. Mirror the upgrade/chassis/mio writers. #mio-txt-ext
     const safeFile = safeRaw.toLowerCase().endsWith(".txt") ? safeRaw : safeRaw + ".txt";
     const abs = path.join(activeRoot, "common", "units", "equipment", "modules", safeFile);
-    fs.mkdirSync(path.dirname(abs), { recursive: true });
     // Seed from the base file this one would REPLACE — a stub at modules/00_tank_modules.txt deletes
     // vanilla's 2,276 lines. #equipment-writer-shadows-vanilla
     let existing = fs.existsSync(abs)
       ? fs.readFileSync(abs, "utf8")
       : seedEquipmentFileFromBase(activeRoot, safeFile, "modules");
+    fs.mkdirSync(path.dirname(abs), { recursive: true });   // after the seed, whose refusal makes nothing (#a-copy-needs-the-mod-it-is-copied-over)
     const serialized = serializeEquipmentModule(module);
     // Redefining a module id is a legit OVERRIDE, but HOI4 replaces the whole block by id, so a stripped Nova block
     // silently drops the inherited module's un-modeled fields (xp_cost/dependencies/critical_parts/can_convert_from/
@@ -38516,12 +44185,12 @@ ${politicsLines}`;
     const safeFile = sanitizeModFileName(String(relativeFile || ""), "nova_custom_upgrades.txt");
     const upgFile = safeFile.toLowerCase().endsWith(".txt") ? safeFile : safeFile + ".txt";
     const abs = path.join(activeRoot, "common", "units", "equipment", "upgrades", upgFile);
-    fs.mkdirSync(path.dirname(abs), { recursive: true });
     // Seed from the base file this one would REPLACE — a stub at upgrades/land_upgrades.txt takes vanilla's
     // 111 upgrades down to one. #equipment-writer-shadows-vanilla
     let existing = fs.existsSync(abs)
       ? fs.readFileSync(abs, "utf8")
       : seedEquipmentFileFromBase(activeRoot, upgFile, "upgrades");
+    fs.mkdirSync(path.dirname(abs), { recursive: true });   // after the seed, whose refusal makes nothing (#a-copy-needs-the-mod-it-is-copied-over)
     const serialized = serializeEquipmentUpgrade(upgrade);
     // Same inherited-override strip class as modules: overriding a vanilla/dep upgrade id would drop its un-modeled
     // NESTED blocks (linear_cost/level_requirements). Seed from the inherited definition when the id isn't already in
@@ -38749,10 +44418,12 @@ ${politicsLines}`;
       }
       const attachNotes = attachResult.skipped.map((s) => `${s.id} was not given this upgrade: ${s.why}.`);
       if (!attachResult.attached.length) {
+        // …and "Pick the equipment it belongs to" only when none was picked: after a pick that was refused, the lines above say
+        // why each one was. #an-upgrade-is-offered-only-what-it-can-attach-to
         attachNotes.push(
           `"${id}" is defined, but no equipment lists it yet, so the game will never offer it. HOI4 only shows an ` +
-          `upgrade on a design if the equipment declares it — mechanized = { … upgrades = { ${id} } … }. ` +
-          `Pick the equipment it belongs to and Nova will write that line for you.`,
+          `upgrade on a design if the equipment declares it — mechanized = { … upgrades = { ${id} } … }.` +
+          (wanted.length ? "" : ` Pick the equipment it belongs to and Nova will write that line for you.`),
         );
       }
       res.json({
@@ -38866,6 +44537,23 @@ ${politicsLines}`;
     }
     return null;
   }
+  // Every entry findTopLevelEntry would find for `id` in the whole of `content`, in order — not just the first: where each key
+  // starts. The company rename renames the first where it stands and cuts the next out of each file, so a file holding the
+  // old id twice is refused before anything is written (#one-id-twice-in-one-file).
+  function topLevelEntryOffsets(content, id) {
+    const out = [];
+    const text = String(content == null ? "" : content);
+    let from = 0;
+    for (;;) {
+      const hit = findTopLevelEntry(text, from, text.length, id);
+      if (!hit) break;
+      out.push(hit.keyStart);
+      const close = findMatchingBraceInText(text, hit.braceStart);
+      if (close <= hit.braceStart) break; // never stall on an unclosed entry
+      from = close + 1;
+    }
+    return out;
+  }
   // Upsert a single `<id> = { … }` entry (pre-serialized, one-tab indent) into the file's equipments={} block.
   function upsertEquipmentEntry(content, id, serialized) {
     if (!content || !content.trim()) return `equipments = {\n${serialized}\n}\n`;
@@ -38941,12 +44629,12 @@ ${politicsLines}`;
     const safeFile = sanitizeModFileName(String(relativeFile || ""), "nova_custom_chassis.txt");
     const chassisFile = safeFile.toLowerCase().endsWith(".txt") ? safeFile : safeFile + ".txt";
     const abs = path.join(activeRoot, "common", "units", "equipment", chassisFile);
-    fs.mkdirSync(path.dirname(abs), { recursive: true });
     // Seed from the base file this one would REPLACE — a stub at tank_chassis.txt deletes vanilla's 1,489
     // lines and every tank_chassis* entry with them. #equipment-writer-shadows-vanilla
     let content = fs.existsSync(abs)
       ? fs.readFileSync(abs, "utf8")
       : seedEquipmentFileFromBase(activeRoot, chassisFile, "");
+    fs.mkdirSync(path.dirname(abs), { recursive: true });   // after the seed, whose refusal makes nothing (#a-copy-needs-the-mod-it-is-copied-over)
     content = upsertEquipmentEntry(content, archetype.id, serializeChassisArchetype(archetype));
     content = upsertEquipmentEntry(content, tier.tierId, serializeChassisTier(tier));
     if (!bracesAreBalanced(content)) throw new Error("Refusing to write: the chassis file would not be brace-balanced.");
@@ -39494,10 +45182,16 @@ ${politicsLines}`;
     // The editor sends no per-trait previous token, so the fallback is POSITION: the traits come back in the
     // order they were read. ⚠️ Guarded, because a positional guess that is wrong grafts one trait's script
     // onto another — it is only used when the disk trait at that index has a token that is NOT among the
-    // tokens being written, which is exactly what a rename looks like and what an add, a delete or a
-    // reorder does not.
+    // tokens being written AND the trait now standing there has a token the old block did NOT have. That
+    // pair is what a rename looks like, and what an add, a delete or a reorder does not.
+    // ⛔ #mio-trait-delete-grafts-onto-the-next — the second half was missing. Deleting a trait with the
+    // editor's "× remove" moves the next one up into its index, and its token is not new; when that next
+    // trait had nothing of its own to keep, it was taken for a rename of the deleted one, given the deleted
+    // one's script, and every `all_parents` / `mutually_exclusive` naming the deleted trait was pointed at
+    // it. So every old token is recorded, whether or not it has anything to keep.
     map.byOrder = [];
     const order = map.byOrder;
+    map.allTokens = new Set();
     try {
       const outerHead = pdxHeadLineComment(mioInnerOf(oldRaw));
       for (const st of splitTopLevelPdxStatements(outerHead.body)) {
@@ -39513,6 +45207,7 @@ ${politicsLines}`;
         const tokSt = subs.find((s) => s.key === "token");
         const token = tokSt ? String(tokSt.value || "").trim() : "";
         if (!token) continue;
+        map.allTokens.add(token); // #mio-trait-delete-grafts-onto-the-next
         const keep = [];
         // ⛔ #mio-trait-second-block-dropped — A KEY THE SERIALIZER REGENERATES IS REGENERATED ONCE.
         //
@@ -39541,13 +45236,134 @@ ${politicsLines}`;
         }
         // …and the notes written last inside the trait, which lead nothing.
         for (const c of pdxTrailingCommentBlock(inner.body)) keep.push(c);
-        const rec = { lines: keep, head: inner.comment, token, order: map.size };
-        if (keep.length || inner.comment) map.set(token, rec);
+        // …and the notes on the keys the serializer regenerates, which the loop above skips together with
+        // their statement. #mio-trait-notes-dropped
+        const owned = mioOwnedKeyNotes(subs, MIO_TRAIT_OWNED_KEYS);
+        const rec = { lines: keep, head: inner.comment, token, order: map.size, owned };
+        const worth = !!(keep.length || inner.comment || owned.length);
+        if (worth) map.set(token, rec);
         // …and the same record by POSITION, for the rename case below.
-        order.push(keep.length || inner.comment ? rec : null);
+        order.push(worth ? rec : null);
       }
     } catch (_) {}
     return map;
+  }
+  // ⛔ #mio-trait-notes-dropped — A NOTE ON A KEY THE SERIALIZER REGENERATES WENT WITH THE OLD STATEMENT.
+  //
+  // Inside a trait, mioTraitLines rewrites token, name, icon, position, relative_position_id, any_parent and
+  // the two bonus blocks from the editor's model, and mioOldTraitExtras skipped those statements WITH their
+  // notes. So a no-edit save of the base game's own 00_generic_organization.txt lost 10 notes in 6 of its 30
+  // organizations: `token = generic_mio_trait_anti_tank_rifle #elephant gun`, `position = { x=1 y=2 } #MM: …`,
+  // `air_bombing = 0.05 #MM: Not working` inside an equipment_bonus, and a held-back
+  // `#production_bonus = { … }` parked a blank line above an equipment_bonus. Measured over the install (557
+  // organizations) and every installed Workshop mod (2,544): the notes sit above such a key, at the end of its
+  // line, or inside a bonus block, above or after a stat line or after the last one — and the starting trait's
+  // name and bonus blocks carry the same shapes.
+  //
+  // Read here, per key (the FIRST occurrence, the one the serializer regenerates; later ones ride the preserve
+  // tail with their notes), and put back on the regenerated key by reattachMioOwnedKeyNotes — the same
+  // placements mergePreservedMioBlock already restores at organization level. A note inside a one-line block
+  // (`any_parent = { a b }`) has no line of its own to return to; the corpora hold none.
+  function mioOwnedKeyNotes(subs, ownedKeys) {
+    const out = [];
+    const seen = new Set();
+    for (const s of subs || []) {
+      if (!ownedKeys.has(s.key) || seen.has(s.key)) continue;
+      seen.add(s.key);
+      const rec = { key: s.key, detached: s.detachedComment || null, lead: s.leadComment || null, trail: s.trailComment || "", head: "", stats: [], tail: [] };
+      const v = String(s.value || "").trim();
+      if (v.startsWith("{") && v.includes("#")) {
+        const inner = pdxHeadLineComment(mioInnerOf(v));
+        rec.head = inner.comment;
+        const occ = Object.create(null);
+        for (const st of splitTopLevelPdxStatements(inner.body)) {
+          const nth = occ[st.key] = (occ[st.key] === undefined ? 0 : occ[st.key] + 1);
+          if (!st.op) continue; // a bare token in a list has no line of its own
+          if (st.detachedComment || st.leadComment || st.trailComment) {
+            rec.stats.push({ key: st.key, nth, detached: st.detachedComment || null, lead: st.leadComment || null, trail: st.trailComment || "" });
+          }
+        }
+        rec.tail = pdxTrailingCommentBlock(inner.body);
+      }
+      if (rec.detached || rec.lead || rec.trail || rec.head || rec.stats.length || rec.tail.length) out.push(rec);
+    }
+    return out;
+  }
+  // Put those notes back. `T` runs from the trait's own `trait = {` line (or `initial_trait = {`) to its closing
+  // brace, so its keys sit at depth 1. Every position is looked up again after each insertion, on the
+  // comment-masked text, so one note cannot throw the next one's offsets. A key the save no longer writes takes
+  // its notes with it, as at organization level: burying them on an unrelated line is not preservation.
+  function reattachMioOwnedKeyNotes(T, notes) {
+    let out = String(T);
+    // The statement on the line at `at`: its value's braces, when it is a block.
+    const blockOf = (text, at) => {
+      const mask = maskPdxNonCode(text);
+      const nl = mask.indexOf("\n", at);
+      const lineEnd = nl === -1 ? mask.length : nl;
+      const eq = mask.indexOf("=", at);
+      if (eq === -1 || eq > lineEnd) return null;
+      let i = eq + 1;
+      while (i < lineEnd && (mask[i] === " " || mask[i] === "\t")) i += 1;
+      if (mask[i] !== "{") return null;
+      const close = matchBraceForward(mask, i);
+      return close === -1 ? null : { open: i, close, multiLine: mask.slice(i, close).includes("\n") };
+    };
+    // Does the line holding offset `pos - 1` already end in a note? Then a second one would stack.
+    const noted = (text, pos) => {
+      const ls = text.lastIndexOf("\n", Math.max(0, pos - 1)) + 1;
+      const le = text.indexOf("\n", pos);
+      return text.slice(ls, le === -1 ? text.length : le).includes("#");
+    };
+    const above = (text, at, indent, detached, lead) => {
+      let ins = "";
+      if (detached && detached.length) ins += detached.map((c) => (c ? indent + c : "")).join("\n") + "\n\n";
+      if (lead && lead.length) ins += lead.map((c) => indent + c).join("\n") + "\n";
+      return ins ? text.slice(0, at) + ins + text.slice(at) : text;
+    };
+    const spotOf = (key) => pdxKeyStatementAtDepth(out, key, 1, 0);
+    for (const n of notes || []) {
+      if (!spotOf(n.key)) continue;
+      // Inside the block first: the stat lines, then the notes written after the last one, then the note on
+      // the block's own opening line.
+      for (const st of n.stats) {
+        const sp = spotOf(n.key);
+        const b = sp && blockOf(out, sp.at);
+        if (!b || !b.multiLine) break;
+        let piece = out.slice(sp.at, b.close + 1);
+        const s2 = pdxKeyStatementAtDepth(piece, st.key, 1, st.nth);
+        if (!s2) continue; // that stat is gone, and its notes with it
+        if (st.trail && !noted(piece, s2.codeEnd)) piece = piece.slice(0, s2.codeEnd) + "   " + st.trail + piece.slice(s2.codeEnd);
+        piece = above(piece, s2.at, s2.indent || "\t", st.detached, st.lead);
+        out = out.slice(0, sp.at) + piece + out.slice(b.close + 1);
+      }
+      if (n.tail.length) {
+        const sp = spotOf(n.key);
+        const b = sp && blockOf(out, sp.at);
+        if (b && b.multiLine) {
+          const closeLine = out.lastIndexOf("\n", b.close) + 1;
+          const indent = (/^[ \t]*/.exec(out.slice(closeLine)) || [""])[0] + "\t";
+          out = out.slice(0, closeLine) + n.tail.map((c) => (c ? indent + c : "")).join("\n") + "\n" + out.slice(closeLine);
+        }
+      }
+      if (n.head) {
+        const sp = spotOf(n.key);
+        const b = sp && blockOf(out, sp.at);
+        if (b && b.multiLine && !noted(out, b.open + 1)) out = out.slice(0, b.open + 1) + " " + n.head + out.slice(b.open + 1);
+      }
+      // …then the note after the statement, at the end of its LAST line (after the closing brace of a block)…
+      if (n.trail) {
+        const sp = spotOf(n.key);
+        const b = blockOf(out, sp.at);
+        const endAt = b ? b.close + 1 : sp.codeEnd;
+        if (!noted(out, endAt)) out = out.slice(0, endAt) + "   " + n.trail + out.slice(endAt);
+      }
+      // …and the notes above it, the detached block still a blank line away.
+      if (n.detached || n.lead) {
+        const sp = spotOf(n.key);
+        out = above(out, sp.at, sp.indent || "\t\t", n.detached, n.lead);
+      }
+    }
+    return out;
   }
   // Splice each same-token old trait's preserved statements into the regenerated trait block, just before its close
   // brace. The serialized block has no comments/strings-with-braces, so matchBraceForward is exact on it. Preserved
@@ -39556,7 +45372,8 @@ ${politicsLines}`;
     const extras = mioOldTraitExtras(oldRaw);
     if (!extras.size && !(extras.byOrder || []).some(Boolean)) return newBlock;
     // Every token the rebuild is about to write, so a positional fallback can tell a RENAME (the old token
-    // is gone from the new set) from an add, a delete or a reorder (it is not).
+    // is gone from the new set, and the new one is not in the old: extras.allTokens) from an add, a delete
+    // or a reorder (it is not).
     const newTokens = new Set();
     for (const mm of String(newBlock).matchAll(/(^|\n)\s*token\s*=\s*([^\s{}]+)/g)) newTokens.add(mm[2].trim());
     let result = newBlock, from = 0, index = -1;
@@ -39574,10 +45391,13 @@ ${politicsLines}`;
       const tokM = /\btoken\s*=\s*([^\s{}]+)/.exec(result.slice(open + 1, close));
       let rec = tokM ? extras.get(tokM[1].trim()) : null;
       // #mio-trait-rename-drops-everything — the token is new, so try the trait that stood in this position,
-      // but only if ITS token has genuinely gone from the block.
+      // but only if ITS token has genuinely gone from the block, and this one's token is genuinely new to it:
+      // a token the old block already had is a trait that moved up past a deleted one, not a rename of it.
+      // #mio-trait-delete-grafts-onto-the-next
       if (!rec) {
         const byPos = (extras.byOrder || [])[index];
-        if (byPos && byPos.token && !newTokens.has(byPos.token)) {
+        const isNewToken = !!tokM && !(extras.allTokens && extras.allTokens.has(tokM[1].trim()));
+        if (byPos && byPos.token && !newTokens.has(byPos.token) && isNewToken) {
           rec = byPos;
           if (tokM) renames.push([byPos.token, tokM[1].trim()]);
         }
@@ -39597,6 +45417,22 @@ ${politicsLines}`;
       if (rec && rec.head) {
         result = result.slice(0, open + 1) + " " + rec.head + result.slice(open + 1);
         from += rec.head.length + 1;
+      }
+      // #mio-trait-notes-dropped — …and the notes on the keys the serializer regenerated, last, on the finished
+      // trait, so the offsets above are untouched. Its close is found again on the comment-masked text: the
+      // notes injected above can carry braces of their own (`#production_bonus = {`).
+      if (rec && rec.owned && rec.owned.length) {
+        const tStart = m.index + m[1].length;
+        const rel = matchBraceForward(maskPdxNonCode(result.slice(open)), 0);
+        if (rel >= 0) {
+          const end = open + rel + 1;
+          const was = result.slice(tStart, end);
+          const now = reattachMioOwnedKeyNotes(was, rec.owned);
+          if (now !== was) {
+            result = result.slice(0, tStart) + now + result.slice(end);
+            from = tStart + now.length;
+          }
+        }
       }
     }
     // …and every REFERENCE to a renamed token follows it. A trait's prerequisites name their parents by
@@ -39623,6 +45459,7 @@ ${politicsLines}`;
   function injectPreservedInitialTrait(newBlock, oldRaw) {
     let keep = [];
     let headNote = "";
+    let owned = [];
     try {
       const oldInit = splitTopLevelPdxStatements(pdxHeadLineComment(mioInnerOf(oldRaw)).body).find((s) => s.key === "initial_trait");
       if (!oldInit) return newBlock;
@@ -39632,6 +45469,9 @@ ${politicsLines}`;
       const inner = pdxHeadLineComment(mioInnerOf(oldInit.value));
       headNote = inner.comment;
       const subs = splitTopLevelPdxStatements(inner.body);
+      // …and the notes on its name and bonus blocks, which the loop below skips with the statement — 8 across the
+      // installed Workshop mods, e.g. `reliability = 0.03 # Maybe IC cost …`. #mio-trait-notes-dropped
+      owned = mioOwnedKeyNotes(subs, INITIAL_TRAIT_OWNED_KEYS);
       for (const s of subs) {
         if (INITIAL_TRAIT_OWNED_KEYS.has(s.key)) continue;
         const text = String(s.text).trim();
@@ -39642,15 +45482,27 @@ ${politicsLines}`;
       }
       for (const c of pdxTrailingCommentBlock(inner.body)) keep.push(c);
     } catch (_) {}
-    if (!keep.length && !headNote) return newBlock;
+    // #mio-trait-notes-dropped — the owned keys' notes go back last, on the finished block, whose close is found
+    // again on the comment-masked text because the statements kept above can carry notes with braces in them.
+    const withOwned = (block) => {
+      if (!owned.length) return block;
+      const m2 = /(^|\n)(\t*)initial_trait\s*=\s*\{/.exec(block);
+      if (!m2) return block;
+      const o = block.indexOf("{", m2.index);
+      const rel = o < 0 ? -1 : matchBraceForward(maskPdxNonCode(block.slice(o)), 0);
+      if (rel < 0) return block;
+      const s0 = m2.index + m2[1].length, end = o + rel + 1;
+      return block.slice(0, s0) + reattachMioOwnedKeyNotes(block.slice(s0, end), owned) + block.slice(end);
+    };
+    if (!keep.length && !headNote) return withOwned(newBlock);
     const m = /(^|\n)(\t*)initial_trait\s*=\s*\{/.exec(newBlock);
-    if (!m) return newBlock;
+    if (!m) return withOwned(newBlock);
     if (!keep.length) {
       const o2 = newBlock.indexOf("{", m.index);
-      return o2 < 0 ? newBlock : newBlock.slice(0, o2 + 1) + " " + headNote + newBlock.slice(o2 + 1);
+      return withOwned(o2 < 0 ? newBlock : newBlock.slice(0, o2 + 1) + " " + headNote + newBlock.slice(o2 + 1));
     }
     const open = newBlock.indexOf("{", m.index), close = open >= 0 ? matchBraceForward(newBlock, open) : -1;
-    if (open < 0 || close < 0) return newBlock;
+    if (open < 0 || close < 0) return withOwned(newBlock);
     const tabs = (m[2] ? m[2].length : 0) + 1;
     const inject = "\n" + keep.map((s) => reindentPdxStatement(s, tabs)).join("\n");
     const lineStart = newBlock.lastIndexOf("\n", close);
@@ -39660,7 +45512,7 @@ ${politicsLines}`;
       const o2 = out.indexOf("{", m.index);
       if (o2 >= 0) out = out.slice(0, o2 + 1) + " " + headNote + out.slice(o2 + 1);
     }
-    return out;
+    return withOwned(out);
   }
   function mergePreservedMioBlock(newBlock, oldRaw) {
     try {
@@ -39732,12 +45584,16 @@ ${politicsLines}`;
         const br = block.indexOf("{");
         if (br !== -1) block = block.slice(0, br + 1) + " " + oldHead.comment + block.slice(br + 1);
       }
+      // #mio-orgkey-trailing-comment — …and the note at the end of a CARRIED statement's own line. The pass
+      // above covers only keys the serializer re-emits, so `task_capacity = 12 # capacity note` or Road to 56's
+      // `name = renault_bel # R56` came through without its note. The splitter keeps the note out of `.text`,
+      // so it goes back after the statement, the way mioOldTraitExtras already does inside a trait.
       const keep = oldSts
         .filter((s) => !newKeys.has(s.key) && !MIO_OWNED_KEYS.has(s.key))
         .flatMap((s) => [
           ...(s.detachedComment || []).map((c) => (c ? "\t" + c : "")),
           ...(s.leadComment || []).map((c) => "\t" + c),
-          reindentPdxStatement(s.text, 1),
+          reindentPdxStatement(s.text, 1) + (s.trailComment ? "   " + s.trailComment : ""),
         ]);
       // …and the notes written LAST, which lead nothing and so were attached to no statement at all. 51
       // across the corpora, 18 in vanilla. pdxTrailingCommentBlock is the helper the option reader already
@@ -39768,6 +45624,36 @@ ${politicsLines}`;
       return before + trailing.join("\n") + "\n" + block.slice(lastClose);
     } catch (_) { return newBlock; }
   }
+  // ⛔ #mio-save-rebuilds-designer-twin — WHERE ELSE DOES THE GAME ALREADY LOAD AN IDEA WITH THIS ID?
+  //
+  // Every root the game loads common/ideas from for this mod (the base game, the dependencies and the mod itself,
+  // replace_path honoured by getActiveRoots), highest priority first, so a file a higher root ships at the same
+  // path is skipped in the roots below it: HOI4 replaces it wholesale. Nova's own twin file is "elsewhere" in no
+  // root, since the mod's copy is the one being written and it shadows any other. A text test first, so only a
+  // file that names the id is parsed. Returns { root, file } or null.
+  function mioIdeaDefinedElsewhere(activeRoot, ideaId) {
+    let roots = [];
+    try { roots = getActiveRoots(activeRoot, "common/ideas").slice().reverse(); } catch (_) { return null; }
+    const shadowed = new Set(["nova_companies.txt"]);
+    for (const root of roots) {
+      const dir = path.join(root, "common", "ideas");
+      if (!fs.existsSync(dir)) continue;
+      const files = [];
+      try { walkTxtFilesForIdeaVerify(dir, files, IDEA_VERIFY_TXT_FILE_CAP); } catch (_) { continue; }
+      const here = [];
+      for (const f of files) {
+        const rel = path.relative(dir, f).split(path.sep).join("/");
+        if (shadowed.has(rel.toLowerCase())) continue;
+        here.push(rel.toLowerCase());
+        let txt = "";
+        try { txt = fs.readFileSync(f, "utf8"); } catch (_) { continue; }
+        if (!txt.includes(ideaId)) continue;
+        if (collectIdeaBlocksFromText(txt).some((it) => it && it.ideaId === ideaId)) return { root, file: `common/ideas/${rel}` };
+      }
+      for (const r of here) shadowed.add(r);
+    }
+    return null;
+  }
   // Returns the basename ACTUALLY written — it may differ from the caller's, see the shadow guard below.
   function writeMioToFile(activeRoot, relFile, mio) {
     const safeFileRaw = sanitizeModFileName(String(relFile || ""), "nova_mio.txt");
@@ -39792,14 +45678,26 @@ ${politicsLines}`;
     // nested sub-key of an EARLIER org (allowed / initial_trait / equipment_type / trait / position / …, several of
     // which appear in EVERY org) must NOT overwrite that nested block — mirror the module/upgrade/chassis writers. #top-level-upsert
     const found = findTopLevelEntry(existing, 0, existing.length, mio.id);
+    // #mio-rename-rebuilds-the-company — a rename merges against the block it renames: in place when that block
+    // is in this file (the serialized header already carries the new id), and appended, merged, when the
+    // company is also moving to another file (the route's rename sweep then removes the old block there).
+    const renameFrom = !found && mio.__renameFrom ? mio.__renameFrom : null;
+    const oldHit = renameFrom ? findTopLevelEntry(existing, 0, existing.length, renameFrom.id) : null;
     if (found) {
       const braceEnd = findMatchingBraceInText(existing, found.braceStart);
       if (braceEnd < 0) throw new Error("The existing MIO block is not brace-balanced.");
       const oldRaw = existing.slice(found.keyStart, braceEnd + 1);
       const merged = mergePreservedMioBlock(serialized, oldRaw);
       out = existing.slice(0, found.keyStart) + merged + existing.slice(braceEnd + 1);
+    } else if (oldHit) {
+      const braceEnd = findMatchingBraceInText(existing, oldHit.braceStart);
+      if (braceEnd < 0) throw new Error("The existing MIO block is not brace-balanced.");
+      const merged = mergePreservedMioBlock(serialized, existing.slice(oldHit.keyStart, braceEnd + 1));
+      out = existing.slice(0, oldHit.keyStart) + merged + existing.slice(braceEnd + 1);
+      mio.__renamedInPlace = true;
     } else {
-      out = existing.replace(/\s*$/, "") + (existing.trim() ? "\n\n" : "") + serialized + "\n";
+      const block = renameFrom ? mergePreservedMioBlock(serialized, renameFrom.raw) : serialized;
+      out = existing.replace(/\s*$/, "") + (existing.trim() ? "\n\n" : "") + block + "\n";
     }
     if (!bracesAreBalanced(out)) throw new Error("Refusing to write: the MIO file would not be brace-balanced.");
     safeModWrite(abs, out, "mio-save");
@@ -39817,15 +45715,16 @@ ${politicsLines}`;
     fs.mkdirSync(path.dirname(locPath), { recursive: true });
     if (!fs.existsSync(locPath)) writeUtf8BomFile(locPath, "l_english:\n");
     let locTxt = ensureOrRepairLocalizationHeader(readLocalizationTextForWrite(locPath));
-    const rex = locLineRegExp(key);
-    // Replacement FUNCTION, not a string — a `$` in the company/trait name is otherwise a backreference. #dollar-replace
+    // Never a replacement string — a `$` in the company/trait name is otherwise a backreference. #dollar-replace
     //
     // …and the line's own PREFIX is kept: group 1 is the indentation, the key, the colon and the version
     // suffix, so replacing only the quoted value leaves the author's ` ` indent and their `:1` alone.
     // Rebuilding the line from scratch un-indented every entry it touched and forced every version to :0 —
-    // legal, but a diff on every save for nothing.
-    locTxt = rex.test(locTxt)
-      ? locTxt.replace(rex, (_m, prefix, trail) => `${prefix}"${escapeLocalizationValue(name)}"` + (trail || ""))
+    // legal, but a diff on every save for nothing. That is now setLocLineValue's job, for every writer
+    // (#loc-writer-keeps-the-line).
+    const inPlace = setLocLineValue(locTxt, key, escapeLocalizationValue(name));
+    locTxt = inPlace !== null
+      ? inPlace
       : `${locTxt.replace(/\s*$/, "")}\n ${key}:0 "${escapeLocalizationValue(name)}"\n`;
     writeUtf8BomFile(locPath, locTxt);
     try { bumpLocalizationWriteEpoch(); } catch (_) {}
@@ -39885,8 +45784,37 @@ ${politicsLines}`;
       // it the ONLY answer: 868 organizations (67 vanilla) had the author's own key overwritten and 1,484
       // (450 vanilla) gained a block they never had. Server-side for the same reason readMioAllowedBlock is —
       // the browser never has the block, and a guard the client cannot carry is not a guard.
+      //
+      // ⛔ #mio-rename-rebuilds-the-company — A RENAME IS THE SAME COMPANY UNDER A NEW ID, SO IT IS DONE IN PLACE.
+      //
+      // Every read here that keeps what the author wrote (readMioOnDisk, readMioAllowedBlock, and writeMioToFile's
+      // merge against the block on disk) looked the company up by the NEW id, which a rename has nowhere on disk. So
+      // the writer appended a block built from the editor's fields alone and the rename sweep below cut the old one
+      // out: renaming the base game's ENG_vauxhall_organization (copied into a mod) kept its icon and include, gained
+      // `allowed = { always = yes }` and an invented starting trait, and lost its DLC-gated `allowed`, all of
+      // `visible` and all of `available`; renaming Millennium Dawn's GRE_eas_materiel_manufacturer lost 47
+      // limit_to_equipment_type, 48 on_complete, 48 ai_will_do and 40 all_parents, and moved it to the end of the
+      // file. The same-id save has kept all of that for a long time; the rename was the one caller that never did.
+      //
+      // So when the mod defines the previous id and not the new one, these reads take the OLD block, and
+      // writeMioToFile renames that block's key and runs the normal merge against it, where it stands.
+      const prevMioId = String(b.previousId || "").trim();
+      const isMioRename = !!(prevMioId && prevMioId !== id && MIO_ID_RE.test(prevMioId));
+      const renameSrc = (() => {
+        if (!isMioRename) return null;
+        try {
+          const ids = scanModMioIds(activeRoot);
+          const was = ids.find((e) => e.id === prevMioId);
+          if (!was || ids.some((e) => e.id === id)) return null;
+          const txt = fs.readFileSync(path.join(activeRoot, "common", "military_industrial_organization", "organizations", was.file), "utf8");
+          const hit = findTopLevelEntry(txt, 0, txt.length, prevMioId);
+          const close = hit ? findMatchingBraceInText(txt, hit.braceStart) : -1;
+          return close > 0 ? { id: prevMioId, file: was.file, raw: txt.slice(hit.keyStart, close + 1) } : null;
+        } catch (_) { return null; }
+      })();
+      const diskMioId = renameSrc ? prevMioId : id;
       const onDisk = (() => {
-        try { return readMioOnDisk(activeRoot, id); } catch (_) { return null; }
+        try { return readMioOnDisk(activeRoot, diskMioId); } catch (_) { return null; }
       })();
       const diskInitial = onDisk && onDisk.initial;
       const initial = {
@@ -39900,8 +45828,13 @@ ${politicsLines}`;
         // wreckage into four fragments. test-mio.js caught it, and it was right: an unvalidated field nobody
         // sends is not a feature, it is a hole. The disk value is a bareword or a quoted literal because it
         // came out of a file that parses.
-        name: (diskInitial && diskInitial.present ? diskInitial.name : "")
-          || (diskInitial && diskInitial.present ? "" : id + "_initial"),
+        name: (() => {
+          const kept = (diskInitial && diskInitial.present ? diskInitial.name : "")
+            || (diskInitial && diskInitial.present ? "" : id + "_initial");
+          // #mio-rename-rebuilds-the-company — a starting trait named by Nova's own convention moves with the
+          // company (its localisation is moved below), or the kept key would name a line the rename removes.
+          return renameSrc && kept === prevMioId + "_initial" ? id + "_initial" : kept;
+        })(),
         equipmentBonus: cleanBonus(b.initial && b.initial.equipmentBonus),
         productionBonus: cleanBonus(b.initial && b.initial.productionBonus),
       };
@@ -39961,8 +45894,9 @@ ${politicsLines}`;
       // …and whether the organization had a starting trait AT ALL, so an existing one that never declared
       // it does not gain an empty one. #mio-initial-trait-invented
       mio.__onDisk = onDisk;
+      mio.__renameFrom = renameSrc; // #mio-rename-rebuilds-the-company
       try {
-        const prevAllowed = readMioAllowedBlock(activeRoot, id);
+        const prevAllowed = readMioAllowedBlock(activeRoot, diskMioId);
         if (prevAllowed && !mioAllowedIsSimple(prevAllowed)) {
           const prevFirstTag = (/original_tag\s*=\s*([A-Za-z][A-Za-z0-9]{2})/.exec(prevAllowed) || [])[1] || "";
           // Unchanged tag means the user never touched the gate — keep every condition it had. A changed tag
@@ -39986,6 +45920,21 @@ ${politicsLines}`;
           return res.json({ ok: false, error: `An organization "${id}" is already defined by the base game or a dependency. Overriding an inherited company isn't supported yet (it would drop fields Nova doesn't model) — pick a different id.` });
         }
       } catch (_) {}
+      // ⛔ #one-id-twice-in-one-file — a rename renames the first block holding the old id where it stands, and the sweep below
+      // cuts the next one out of each file: in a file defining the old id twice, that is the copy nobody opened (the page loads
+      // every card of the id from the first block). Refused before anything is written.
+      if (isMioRename) {
+        const orgDir = path.join(activeRoot, "common", "military_industrial_organization", "organizations");
+        let names = [];
+        try { names = fs.readdirSync(orgDir).filter((x) => x.endsWith(".txt")); } catch (_) { names = []; }
+        for (const f of names) {
+          let txt = null;
+          try { txt = fs.readFileSync(path.join(orgDir, f), "utf8"); } catch (_) { continue; }
+          const twice = idDefinedMoreThanOnceError(`The organization ${prevMioId}`, `common/military_industrial_organization/organizations/${f}`,
+            txt, topLevelEntryOffsets(txt, prevMioId), "saved");
+          if (twice) return res.json({ ok: false, error: twice.message });
+        }
+      }
       const file = writeMioToFile(activeRoot, b.fileName || "nova_mio.txt", mio);
 
       // #mio-rename-clones — this handler had NO previous-id concept at all: req.body was never read for one and
@@ -39995,9 +45944,10 @@ ${politicsLines}`;
       // identical manufacturers, both with the same display name, equipment_type and traits, and the sidebar
       // listed both. Its loc keys were duplicated too. Every sibling maker already does this — spirits
       // (previousIdeaId), characters (previousToken), decisions and technologies (previousId).
-      let renamedFrom = null;
-      const prevMioId = String(b.previousId || "").trim();
-      if (prevMioId && prevMioId !== id && MIO_ID_RE.test(prevMioId)) {
+      // #mio-rename-rebuilds-the-company — renamed IN PLACE: the old block is the new one now, so the sweep below
+      // finds no copy of it in that file and only removes copies elsewhere.
+      let renamedFrom = mio.__renamedInPlace ? prevMioId : null;
+      if (isMioRename) {
         try {
           const orgDir = path.join(activeRoot, "common", "military_industrial_organization", "organizations");
           for (const f of (fs.existsSync(orgDir) ? fs.readdirSync(orgDir).filter((x) => x.endsWith(".txt")) : [])) {
@@ -40015,9 +45965,26 @@ ${politicsLines}`;
           }
           // The company's own keys only. Trait tokens are independent ids the user controls, so they are not
           // derived from the company id and must not be swept up in its rename.
+          let keptMioLoc = false;
           if (renamedFrom) {
-            for (const k of [prevMioId, prevMioId + "_desc", prevMioId + "_initial"]) {
-              try { removeExactKeyLocalizationLines(activeRoot, k); } catch (_) {}
+            // #mio-rename-rebuilds-the-company — …and the company's localisation MOVES to the new id, in every
+            // language and where each line stands. Deleting it and writing the English name afresh lost every
+            // translation of the name and description. A key the written block still names (`name = <old id>`)
+            // stays where it is, or the block would name a line that is gone.
+            const stillNamed = new Set([(onDisk && onDisk.nameKey) || "", initial.name || ""].filter(Boolean));
+            const moves = [];
+            for (const [from, to] of [[prevMioId, id], [prevMioId + "_desc", id + "_desc"]]) {
+              if (stillNamed.has(from)) { keptMioLoc = true; continue; }
+              moves.push({ from, to });
+            }
+            // The starting trait's key moves only when the trait itself was renamed with the company (Nova's own
+            // `<id>_initial`, above). Under any other name it names nothing and goes, as it always did.
+            const initialMoves = !!(renameSrc && diskInitial && diskInitial.present && diskInitial.name === prevMioId + "_initial");
+            if (initialMoves) moves.push({ from: prevMioId + "_initial", to: id + "_initial" });
+            // Every key in one pass: each .yml written once, with one backup (#a-rename-takes-one-backup-per-file).
+            try { moveModLocKeys(activeRoot, moves); } catch (_) {}
+            if (!initialMoves) {
+              try { removeExactKeyLocalizationLines(activeRoot, prevMioId + "_initial"); } catch (_) {}
             }
             // #mio-rename-leaves-idea-twin — the "also works without AAT" option writes a second definition of
             // the company as a legacy `designer = yes` IDEA in common/ideas/nova_companies.txt. Removing only
@@ -40025,8 +45992,9 @@ ${politicsLines}`;
             // companies — the same clone the org fix addressed, one file over, and invisible because the twin
             // has no UI of its own. Its loc keys are the same ones stripped just above, so the leftover idea
             // showed with no name at all.
+            // …keeping the localisation when the organization still names a key of the old id (moved otherwise).
             try {
-              deleteIdeaDefinitionFromIdeasFile(activeRoot, "nova_companies.txt", prevMioId, "", "", false);
+              deleteIdeaDefinitionFromIdeasFile(activeRoot, "nova_companies.txt", prevMioId, "", "", keptMioLoc);
             } catch (_) {}
           }
         // #a-write-that-failed-reported-nothing — a failure here must never undo the save that already
@@ -40078,17 +46046,60 @@ ${politicsLines}`;
           const category = String(b.companyType).trim().toLowerCase();
           // idea `picture = X` maps to sprite GFX_idea_X, so strip the prefix off the MIO icon; a missing/odd sprite
           // only renders a placeholder in-game (never hides the company), so a plain default is safe.
-          const pic = (String(b.icon || "").trim().replace(/^GFX_idea_/i, "")) || "generic_tank_manufacturer_1";
-          const effects = [allowedTag ? `allowed = {\n\toriginal_tag = ${allowedTag}\n}` : `allowed = {\n\talways = yes\n}`];
-          const rb = researchCategories.filter((c) => /^CAT_/i.test(c)).slice(0, 4);
-          if (rb.length) effects.push(`research_bonus = {\n${rb.map((c) => `\t${c} = 0.10`).join("\n")}\n}`);
-          effects.push(`ai_will_do = {\n\tfactor = 1\n}`);
-          upsertIdeaDefinitionInIdeasFile(
-            activeRoot, "nova_companies.txt", id, pic, String(b.name || id).trim() || id, desc,
-            "localisation/english/nova_companies_l_english.yml", effects, "create", "",
-            category, "150", "10", "", ""
-          );
-          ideaFallback = { ok: true, category, file: "common/ideas/nova_companies.txt" };
+          // ⛔ #mio-save-rebuilds-designer-twin — THE TWIN IS WRITTEN ONLY WHERE NOTHING ELSE DEFINES THE IDEA, AND AN
+          // EXISTING TWIN KEEPS WHAT WAS WRITTEN INTO IT BY HAND.
+          //
+          // The editor always asks for the twin, and the duplicate-id guard above looks at organization ids only. So
+          // saving a company whose id is already a designer idea elsewhere (Millennium Dawn ships every company in both
+          // forms, GRE_eas_materiel_manufacturer in zz_defence_companies.txt) wrote a second definition of that idea
+          // into nova_companies.txt, which the game reports as "Duplicate idea" and resolves by keeping one copy. And
+          // every save rebuilt the twin from the company, so a `traits = { … }` or a `modifier = { … }` added to it by
+          // hand went at the next save. The spirit import has guarded the first case since #idea-import-base-game-duplicate.
+          const elsewhere = mioIdeaDefinedElsewhere(activeRoot, id);
+          if (elsewhere) {
+            const sameRoot = (r) => !!r && path.resolve(elsewhere.root).toLowerCase() === path.resolve(r).toLowerCase();
+            let gameRoot = "";
+            try { gameRoot = resolveHoi4GameRoot() || ""; } catch (_) { gameRoot = ""; }
+            const where = sameRoot(activeRoot) ? `your mod's ${elsewhere.file}`
+              : sameRoot(gameRoot) ? `the base game's ${elsewhere.file}`
+              : `${readModNameFromDescriptor(elsewhere.root) || path.basename(elsewhere.root)}'s ${elsewhere.file}`;
+            // A copy an earlier save left is named, not deleted: one of the two may carry edits, and which one the
+            // game keeps is not Nova's to decide (the spirit import's rule for its stale duplicates).
+            let earlier = false;
+            try {
+              const twinFile = resolveCommonIdeasTxtUnderActiveRoot(activeRoot, "nova_companies.txt");
+              earlier = fs.existsSync(twinFile) && !!extractIdeaBlockTextFromFile(fs.readFileSync(twinFile, "utf8"), id);
+            } catch (_) { earlier = false; }
+            ideaFallback = {
+              ok: false, skipped: true, category, file: elsewhere.file,
+              reason: `No copy for play without Arms Against Tyranny was written: "${id}" is already an idea in ${where}, and a second definition would be a duplicate idea in game.`
+                + (earlier ? ` A copy an earlier save wrote into common/ideas/nova_companies.txt is still there; delete it so the idea is defined once.` : ""),
+            };
+          } else {
+            // The twin as it stands, when there is one: only the sections the company owns are rewritten (its
+            // `allowed` and `research_bonus`), and its cost, removal cost, ledger and traits go back as they are.
+            let twin = "";
+            try {
+              const twinFile = resolveCommonIdeasTxtUnderActiveRoot(activeRoot, "nova_companies.txt");
+              if (fs.existsSync(twinFile)) twin = extractIdeaBlockTextFromFile(fs.readFileSync(twinFile, "utf8"), id) || "";
+            } catch (_) { twin = ""; }
+            const twinSts = twin ? splitTopLevelPdxStatements(mioInnerOf(twin)) : [];
+            const twinValue = (k) => { const s = twinSts.find((x) => x.key === k); return s ? String(s.value || "").trim() : ""; };
+            const twinTraits = twinValue("traits").replace(/^\{/, "").replace(/\}$/, "").replace(/#[^\r\n]*/g, " ").trim().replace(/\s+/g, " ");
+            const pic = (String(b.icon || "").trim().replace(/^GFX_idea_/i, "")) || "generic_tank_manufacturer_1";
+            const effects = [allowedTag ? `allowed = {\n\toriginal_tag = ${allowedTag}\n}` : `allowed = {\n\talways = yes\n}`];
+            const rb = researchCategories.filter((c) => /^CAT_/i.test(c)).slice(0, 4);
+            if (rb.length) effects.push(`research_bonus = {\n${rb.map((c) => `\t${c} = 0.10`).join("\n")}\n}`);
+            if (!twin) effects.push(`ai_will_do = {\n\tfactor = 1\n}`);
+            upsertIdeaDefinitionInIdeasFile(
+              activeRoot, "nova_companies.txt", id, pic, String(b.name || id).trim() || id, desc,
+              "localisation/english/nova_companies_l_english.yml", effects, "create", "",
+              category, twin ? twinValue("cost") : "150", twin ? twinValue("removal_cost") : "10",
+              twin ? twinValue("ledger") : "", twin ? twinTraits : "",
+              twin ? ["allowed", "research_bonus"] : null
+            );
+            ideaFallback = { ok: true, category, file: "common/ideas/nova_companies.txt" };
+          }
         } catch (e) { ideaFallback = { ok: false, error: e.message }; }
       }
       // Stat-name warnings ride the existing write-warning channel. WARN, never block: the vocabulary is
@@ -40846,35 +46857,142 @@ ${politicsLines}`;
     const splitIdx = dateM ? dateM.index + (dateM[1] ? dateM[1].length : 0) : content.length;
     return parseVariantRegion(splitVariantRegion(content.slice(0, splitIdx)).region);
   }
-  function writeCountryVariants(modRoot, tag, variants) {
+  // #head-region-splits-the-date-caption — WHERE NOVA PUTS A BLOCK INTO A COUNTRY-HISTORY HEAD.
+  //
+  // The head is everything above the first dated block, and comment lines above that block caption it: `# SETUP THE
+  // 1939 SCENARIO` directly above `1939.1.1 = {` in the base game's Germany, `### 1939 SETUP ###` a blank line above it
+  // in its Czechoslovakia (11 of its 253 country files with a dated block have a comment there; 8 directly above). The
+  // variant, stockpile and naval/air writers split the file at the date line, so their region went in between the
+  // caption and its block, and Create named variant put its block there too. They also collapsed every run of three or
+  // more newlines across the whole head (6 blank lines gone from Germany's on its first stockpile save), trimmed the
+  // trailing spaces off the head's last line and rewrote the end of the file.
+  //
+  // So the caption — the comment lines between the head's last line and the date line — stays with the dated block, and
+  // Nova's block goes above it. Two limits keep it to what is a caption: a comment group directly under the head's last
+  // line, with a blank line between it and the date line, belongs to that line (a commented-out `#recruit_character`
+  // below the live ones, as an Algeria of a Workshop mod has), not to the block; and a Nova marker line ends the walk,
+  // so a region of Nova's own is never taken for a caption. Only the lines around the region change.
+  const NOVA_HEAD_MARKER = /^#\s*(?:>>>|<<<)\s*NOVA\b|^#\s*NOVA-/;
+  // Where the trailing blank lines of `text` begin: before the line ending of its last line with anything on it, so
+  // that line keeps its own trailing spaces.
+  function endOfLastLine(text) {
+    const t = text.replace(/\s+$/, "").length;
+    if (t === text.length) return t;
+    const nl = text.indexOf("\n", t);
+    if (nl === -1) return text.length;
+    return nl > t && text[nl - 1] === "\r" ? nl - 1 : nl;
+  }
+  // Where the caption of the first dated block starts in `pre`, the text above its date line (pre.length = none).
+  function captionStart(pre) {
+    const run = [];                               // the comment and blank lines directly above the date line, top-down
+    let cur = pre.length;
+    while (cur > 0) {
+      const at = cur - 1 <= 0 ? 0 : pre.lastIndexOf("\n", cur - 2) + 1;  // the line that ends at pre[cur - 1]
+      if (at >= cur) break;                                             // the walk must always move up
+      const line = pre.slice(at, cur - 1).trim();
+      if (line && (!line.startsWith("#") || NOVA_HEAD_MARKER.test(line))) break;
+      run.unshift({ at, comment: !!line });
+      cur = at;
+    }
+    let i = 0;
+    if (run.length && run[0].comment) {           // a group directly under the line above (or at the top of the file)…
+      let j = 0;
+      while (j < run.length && run[j].comment) j++;
+      if (j < run.length) i = j;                  // …that stops short of the date line stays with that line
+    }
+    while (i < run.length && !run[i].comment) i++;
+    return i < run.length ? run[i].at : pre.length;
+  }
+  // Put `region` ("" = none) into a country-history file's head in place of the one `split` finds there: above the
+  // caption of the first dated block, and directly above `aboveMarker` when the head holds it (#var-before-sp), else
+  // after the head's last line. Returns the new text, the text above the date line with no region in it, and the tail
+  // from the date line on, which is never touched.
+  function placeHeadRegion(content, split, region, aboveMarker) {
+    const s = String(content || "");
+    const dateM = /(^|\n)[ \t]*\d{4}\.\d{1,2}\.\d{1,2}\s*=\s*\{/.exec(s);
+    const dateIdx = dateM ? dateM.index + (dateM[1] ? dateM[1].length : 0) : s.length;
+    const pre = s.slice(0, dateIdx), tail = s.slice(dateIdx);
+    const capAt = dateM ? captionStart(pre) : pre.length;
+    const caption = pre.slice(capAt);
+    let head = pre.slice(0, capAt);
+    const old = split ? split(head) : null;
+    if (old && old.region) {
+      const after = old.after.replace(/^[ \t]+(?=\r?\n|$)/, "");
+      head = old.before.trim() ? old.before.slice(0, endOfLastLine(old.before)) + after : after.replace(/^(?:[ \t]*\r?\n)+/, "");
+    }
+    const headNoRegion = head + caption;
+    if (!region) return { text: headNoRegion + tail, headNoRegion, tail };
+    let placed;
+    const mk = aboveMarker ? head.indexOf(aboveMarker) : -1;
+    if (mk !== -1) {
+      const above = head.slice(0, mk);
+      placed = (above.trim() ? above.slice(0, endOfLastLine(above)) + "\n\n" : "") + region + "\n\n" + head.slice(mk);
+    } else {
+      const cut = endOfLastLine(head);
+      const code = head.slice(0, cut), gap = head.slice(cut);
+      const below = (caption || tail) ? ((gap.match(/\n/g) || []).length >= 2 ? gap : "\n\n") : (gap || "\n");
+      placed = (code.trim() ? code + "\n\n" : "") + region + below;
+    }
+    return { text: placed + caption + tail, headNoRegion, tail };
+  }
+  // #a-history-one-brace-short-refuses-every-military-write — EDIT A COUNTRY'S HISTORY, OR REFUSE HAVING WRITTEN NOTHING.
+  //
+  // The starting-stockpile, variant and naval/air writers asked whether the whole history came out brace-balanced, not
+  // whether their edit had made it worse, so every one of them refused a country whose shipped history does not balance:
+  // the base game's Norway (90 `{`, 89 `}` — its `1939.1.1 = {` is closed by the end of the file) and Old World Blues'
+  // LOS (4 `{`, 5 `}`). And each refusal came after ensureCountryHistoryFileInMod had copied the inherited history into the mod, where it
+  // shadows the original by filename: a refused stockpile left the base game's whole 'NOR - Norway.txt' behind.
+  //
+  // So `edit` (the text without its BOM → the new text) is judged first on the history the mod would start from — its own
+  // file, else the one ensureCountryHistoryFileInMod would copy in — before anything is copied or minted, and then on the
+  // file as it is in the mod, which is what gets written. Refused only when the edit leaves the braces worse than it found
+  // them (braceEditMadeItWorse, the land OOB save's judge).
+  function countryHistoryEditRefusal(tag, content, out) {
+    return braceEditMadeItWorse(content, out)
+      ? `Refusing to write: this edit would leave ${tag}'s country history unbalanced — ${describeBraceImbalanceText(out)}. Nothing was written.`
+      : "";
+  }
+  // → the history's path when the edit changes nothing in it, else "" (#a-history-edit-that-changes-nothing-writes-nothing).
+  function checkCountryHistoryEdit(modRoot, tag, edit) {
+    const found = findCountryHistoryFile(modRoot, tag);
+    // ⛔ #a-copy-needs-the-mod-it-is-copied-over — the copy ensureCountryHistoryFileInMod would make, refused here, before the naval/air
+    // save writes its order of battle
+    if (found && !found.inMod) refuseCopyFromBelow(modRoot, found.path, `history/countries/${found.fileName}`);
+    const raw = found && found.path ? fs.readFileSync(found.path, "utf8") : "";
+    const content = raw.charCodeAt(0) === 0xFEFF ? raw.slice(1) : raw;
+    const out = edit(content);
+    const why = countryHistoryEditRefusal(tag, content, out);
+    if (why) throw new Error(why);
+    // Compared as safeModWrite would write it, BOM and all, in the file's own line ending: the head regions are built with "\n".
+    const bom = content.length !== raw.length ? "﻿" : "";
+    return found && found.path && matchExistingLineEndings(found.path, bom + out) === raw ? found.path : "";
+  }
+  // ⛔ #a-history-edit-that-changes-nothing-writes-nothing — an edit that leaves the history as it is writes nothing and copies
+  // nothing in. Saving a starting stockpile again unchanged rewrote 'NOR - Norway.txt' with the same bytes and a backup; in an
+  // add-on over a base mod whose history already held that stockpile, it copied the base mod's whole history into the add-on,
+  // where it hides every later change of the base mod's by filename. `info.unchanged` tells a caller that asks.
+  function writeCountryHistoryEdit(modRoot, tag, edit, reason, info) {
+    const same = checkCountryHistoryEdit(modRoot, tag, edit); // before ensureCountryHistoryFileInMod copies or mints anything
+    if (same) { if (info) info.unchanged = true; return same; }
     const filePath = ensureCountryHistoryFileInMod(modRoot, tag);
     const raw = fs.readFileSync(filePath, "utf8");
     const bom = raw.charCodeAt(0) === 0xFEFF ? "﻿" : "";
     const content = bom ? raw.slice(1) : raw;
-    const dateM = /(^|\n)[ \t]*\d{4}\.\d{1,2}\.\d{1,2}\s*=\s*\{/.exec(content);
-    const splitIdx = dateM ? dateM.index + (dateM[1] ? dateM[1].length : 0) : content.length;
-    const { before, after } = splitVariantRegion(content.slice(0, splitIdx));
-    const tail = content.slice(splitIdx).trim();
-    const headNoRegion = (before + after).replace(/\n{3,}/g, "\n\n").trim();
-    const region = buildVariantRegion(variants);
-    let head = headNoRegion;
-    if (region) {
-      // The variant region MUST precede the stockpile region: HOI4 runs the country-history head top-to-bottom,
-      // and add_equipment_to_stockpile { variant_name } only resolves a variant CREATED above it (every real
-      // mod authors it this way). So insert the variant region right BEFORE the stockpile region when one is
-      // present, instead of appending at the end — otherwise re-saving a variant flipped the file to
-      // [stockpile, variant] and the country silently got no starting equipment for that entry. #var-before-sp
-      const spIdx = head.indexOf(NOVA_SP_START);
-      if (spIdx !== -1) {
-        head = (head.slice(0, spIdx).replace(/\s*$/, "") + "\n\n" + region + "\n\n" + head.slice(spIdx)).replace(/\n{3,}/g, "\n\n").trim();
-      } else {
-        head = head ? head + "\n\n" + region : region;
-      }
-    }
-    const out = (head || "") + (tail ? (head ? "\n\n" : "") + tail : "") + "\n";
-    if (!bracesAreBalanced(out)) throw new Error("Refusing to write: the country history would not be brace-balanced.");
-    safeModWrite(filePath, bom + out, "equipment variant save");
+    const out = edit(content);
+    const why = countryHistoryEditRefusal(tag, content, out);
+    if (why) throw new Error(why);
+    safeModWrite(filePath, bom + out, reason);
     return filePath;
+  }
+  function writeCountryVariants(modRoot, tag, variants) {
+    // The variant region MUST precede the stockpile region: HOI4 runs the country-history head top-to-bottom,
+    // and add_equipment_to_stockpile { variant_name } only resolves a variant CREATED above it (every real
+    // mod authors it this way). So insert the variant region right BEFORE the stockpile region when one is
+    // present, instead of appending at the end — otherwise re-saving a variant flipped the file to
+    // [stockpile, variant] and the country silently got no starting equipment for that entry. #var-before-sp
+    // …and above the comment lines that caption the first dated block, not between them. #head-region-splits-the-date-caption
+    return writeCountryHistoryEdit(modRoot, tag,
+      (content) => placeHeadRegion(content, splitVariantRegion, buildVariantRegion(variants), NOVA_SP_START).text, "equipment variant save");
   }
 
   // ── Starting equipment STOCKPILE (add_equipment_to_stockpile) ──────────────────────────────────────
@@ -41030,23 +47148,11 @@ ${politicsLines}`;
     if (content.charCodeAt(0) === 0xFEFF) content = content.slice(1);
     return scanUnmanagedStockpile(content);
   }
-  function writeCountryStockpile(modRoot, tag, entries) {
-    const filePath = ensureCountryHistoryFileInMod(modRoot, tag);
-    const raw = fs.readFileSync(filePath, "utf8");
-    const bom = raw.charCodeAt(0) === 0xFEFF ? "﻿" : "";
-    const content = bom ? raw.slice(1) : raw;
-    const dateM = /(^|\n)[ \t]*\d{4}\.\d{1,2}\.\d{1,2}\s*=\s*\{/.exec(content);
-    const splitIdx = dateM ? dateM.index + (dateM[1] ? dateM[1].length : 0) : content.length;
-    const { before, after } = splitStockpileRegion(content.slice(0, splitIdx));
-    const tail = content.slice(splitIdx).trim();
-    const headNoRegion = (before + after).replace(/\n{3,}/g, "\n\n").trim();
-    const region = buildStockpileRegion(entries);
-    let head = headNoRegion;
-    if (region) head = head ? head + "\n\n" + region : region;
-    const out = (head || "") + (tail ? (head ? "\n\n" : "") + tail : "") + "\n";
-    if (!bracesAreBalanced(out)) throw new Error("Refusing to write: the country history would not be brace-balanced.");
-    safeModWrite(filePath, bom + out, "equipment stockpile save");
-    return filePath;
+  function writeCountryStockpile(modRoot, tag, entries, info) {
+    // Above the comment lines that caption the first dated block, and nothing else in the file rewritten.
+    // #head-region-splits-the-date-caption …judged before anything is copied in. #a-history-one-brace-short-refuses-every-military-write
+    return writeCountryHistoryEdit(modRoot, tag,
+      (content) => placeHeadRegion(content, splitStockpileRegion, buildStockpileRegion(entries), "").text, "equipment stockpile save", info);
   }
 
   // The ships / aircraft a naval or air OOB can actually field — the "add a ship / add a plane" list, fixed.
@@ -41231,8 +47337,9 @@ ${politicsLines}`;
         }
         entries.push({ type, variant_name: variantName || undefined, amount, producer: producer || undefined });
       }
-      const file = writeCountryStockpile(activeRoot, tag, entries);
-      res.json({ ok: true, tag, count: entries.length, file: path.basename(file), ...(stockpileWarnings.length ? { warnings: stockpileWarnings } : {}) });
+      const wrote = {}; // `unchanged`: the history already says this, and nothing was written (#a-history-edit-that-changes-nothing-writes-nothing)
+      const file = writeCountryStockpile(activeRoot, tag, entries, wrote);
+      res.json({ ok: true, tag, count: entries.length, file: path.basename(file), ...(wrote.unchanged ? { unchanged: true } : {}), ...(stockpileWarnings.length ? { warnings: stockpileWarnings } : {}) });
     } catch (e) { res.json({ ok: false, error: e.message }); }
   });
 
@@ -41331,25 +47438,22 @@ ${politicsLines}`;
     }
     return [...new Set(dates)];
   }
+  // The same head the variant and stockpile writers use: above the date block's caption, nothing else rewritten.
+  // #head-region-splits-the-date-caption
+  function placeOobRefs(content, refs) { return placeHeadRegion(content, splitOobRefRegion, buildOobRefRegion(refs), ""); }
+  // …and the judgement writeOobRefs makes, on its own, so the naval/air save can make it before it writes the OOB file.
+  // #a-history-one-brace-short-refuses-every-military-write
+  function checkOobRefs(modRoot, tag, refs) {
+    checkCountryHistoryEdit(modRoot, tag, (content) => placeOobRefs(content, refs).text);
+  }
   function writeOobRefs(modRoot, tag, refs) {
-    const filePath = ensureCountryHistoryFileInMod(modRoot, tag);
-    const raw = fs.readFileSync(filePath, "utf8");
-    const bom = raw.charCodeAt(0) === 0xFEFF ? "﻿" : "";
-    const content = bom ? raw.slice(1) : raw;
-    const splitIdx = headSplitIndex(content);
-    const { before, after } = splitOobRefRegion(content.slice(0, splitIdx));
-    const tail = content.slice(splitIdx).trim();
-    const headNoRegion = (before + after).replace(/\n{3,}/g, "\n\n").trim();
+    let placed = null; // the placement of the text that is written (the edit's last run)
+    const filePath = writeCountryHistoryEdit(modRoot, tag, (content) => (placed = placeOobRefs(content, refs)).text, "naval/air oob reference");
+    const { headNoRegion, tail } = placed;
     const foreign = { naval: refs.naval ? hasForeignOobRef(headNoRegion, "naval") : false, air: refs.air ? hasForeignOobRef(headNoRegion, "air") : false };
     // #the-oob-reference-a-dated-block-overrules — the dated blocks live in `tail`, which this function
     // carries through verbatim. They run after the head, so they win.
     const overruledBy = { naval: refs.naval ? datedOobRefDates(tail, "naval") : [], air: refs.air ? datedOobRefDates(tail, "air") : [] };
-    const region = buildOobRefRegion(refs);
-    let head = headNoRegion;
-    if (region) head = head ? head + "\n\n" + region : region;
-    const out = (head || "") + (tail ? (head ? "\n\n" : "") + tail : "") + "\n";
-    if (!bracesAreBalanced(out)) throw new Error("Refusing to write: the country history would not be brace-balanced.");
-    safeModWrite(filePath, bom + out, "naval/air oob reference");
     return { filePath, foreign, overruledBy };
   }
 
@@ -41518,7 +47622,6 @@ ${politicsLines}`;
       }
 
       const filePath = resolveNavalAirFile(activeRoot, tag, domain, b.fileName);
-      fs.mkdirSync(path.dirname(filePath), { recursive: true });
       let existing = ""; if (fs.existsSync(filePath)) existing = fs.readFileSync(filePath, "utf8");
       const bom = existing.charCodeAt(0) === 0xFEFF ? "﻿" : "";
       if (bom) existing = existing.slice(1);
@@ -41533,23 +47636,52 @@ ${politicsLines}`;
       if (navalSev(navalAfter) > navalSev(navalBefore)) {
         throw new Error(`Refusing to write ${path.basename(filePath)}: this edit would leave the file unbalanced — ${describeBraceImbalanceText(out)}. Nothing was written.`);
       }
-      safeModWrite(filePath, bom + out, "naval/air OOB save");
       // Wire the country history to reference the file (else it never loads), merging with any existing
       // Nova ref for the OTHER domain so writing a navy doesn't drop a previously-wired air reference.
       const refName = path.basename(filePath).replace(/\.txt$/i, "");
       const refs = Object.assign({}, readOobRefs(activeRoot, tag), { [domain === "air" ? "air" : "naval"]: refName });
+      // #a-history-one-brace-short-refuses-every-military-write — the history is judged BEFORE the OOB file is written. It was
+      // judged after, so a refused reference left the fleet in history/units with nothing loading it, and every retry added
+      // the fleet again: two refused saves of one destroyer for Norway, two fleet blocks in NOR_nova_navy.txt.
+      checkOobRefs(activeRoot, tag, refs);
+      fs.mkdirSync(path.dirname(filePath), { recursive: true }); // only now, so a refused save leaves no folder either
+      safeModWrite(filePath, bom + out, "naval/air OOB save");
       const { foreign, overruledBy } = writeOobRefs(activeRoot, tag, refs);
       // #the-oob-reference-a-dated-block-overrules — say it, rather than report a green success for a
       // reference the game will throw away. This is the whole of Millennium Dawn's navy and air force.
       const overDates = (overruledBy && overruledBy[domain === "air" ? "air" : "naval"]) || [];
       if (overDates.length) {
         const which = domain === "air" ? "air" : "naval";
-        warnings.push(
-          `${tag} also sets its ${which} order of battle inside ${overDates.map((d) => `${d} = { }`).join(" and ")}, ` +
-          `which run${overDates.length === 1 ? "s" : ""} after the reference Nova just wrote and win${overDates.length === 1 ? "s" : ""} on any ` +
-          `start date later than that — this mod's own start date included, because a start date carries an hour ` +
-          `(2000.1.1.12 is later than 2000.1.1). Remove or edit that line in ${tag}'s history file for these units to appear.`,
-        );
+        // ⛔ #a-later-dated-oob-block-is-not-this-start — EACH DATED BLOCK IS JUDGED AGAINST THE DATE THE MOD STARTS ON.
+        //
+        // Every dated block was reported as winning "on this mod's own start date", with "Remove or edit that line … for these
+        // units to appear". True of Millennium Dawn's 2000.1.1 block, which its 2000.1.1.12 start runs; not of the base game's
+        // 1939.1.1 blocks (a 1936.1.1.12 start never runs them: only a game started on the 1939 bookmark does), nor of Rise of
+        // Nations' 1919, 1933, 1936 and 1940 blocks under its 1900 start. There the units DO appear at the start, and the advice
+        // was to take out a block that is the right order of battle for the later bookmark. A block on or before the start (a
+        // start carries an hour, so 2000.1.1 is before 2000.1.1.12) keeps the warning; a later one is said to be what a later
+        // bookmark gets. overruledByDates still lists them all.
+        let start = null;
+        try { start = modBookmarkStart(activeRoot); } catch (_) { start = null; }
+        const later = start && Number.isFinite(start.key) ? overDates.filter((d) => historyDateKey(d) > start.key) : [];
+        const atStart = overDates.filter((d) => !later.includes(d));
+        const blocks = (ds) => ds.map((d) => `${d} = { }`).join(" and ");
+        if (atStart.length) {
+          warnings.push(
+            `${tag} also sets its ${which} order of battle inside ${blocks(atStart)}, ` +
+            `which run${atStart.length === 1 ? "s" : ""} after the reference Nova just wrote and win${atStart.length === 1 ? "s" : ""} on any ` +
+            `start date later than that — this mod's own start date included, because a start date carries an hour ` +
+            `(2000.1.1.12 is later than 2000.1.1). Remove or edit that line in ${tag}'s history file for these units to appear.`,
+          );
+        }
+        if (later.length) {
+          const first = later.slice().sort((a, b) => historyDateKey(a) - historyDateKey(b))[0];
+          warnings.push(
+            `${tag} also sets its ${which} order of battle inside ${blocks(later)}, which ${later.length === 1 ? "is" : "are"} after ` +
+            `this mod's start (${start.date})` + (atStart.length ? "" : ", so a game started on this mod's start date gets these units") +
+            `; a game started on a later bookmark, from ${first} on, gets the order of battle set in ${later.length === 1 ? "that block" : "those blocks"} instead.`,
+          );
+        }
       }
       res.json({ ok: true, tag, domain, file: path.basename(filePath), fleets: spec.fleets.length, airWings: spec.airWings.length, ref: refName, replacedExisting: !!foreign[domain === "air" ? "air" : "naval"], ...(overDates.length ? { overruledByDates: overDates } : {}), ...(warnings.length ? { warnings } : {}) });
     } catch (e) { res.json({ ok: false, error: e.message }); }
@@ -41888,7 +48020,9 @@ ${politicsLines}`;
             ? block.replace(new RegExp(`(\\bversion_name\\s*=\\s*)"${esc(oldName)}"`), (m, p1) => `${p1}"${newName}"`)
             : block.replace(new RegExp(`\\s*\\bversion_name\\s*=\\s*"${esc(oldName)}"`), "");
         });
-        if (out !== text && local && bracesAreBalanced(out)) { safeModWrite(p, out, "force_equipment_variants variant reconcile"); filesChanged++; pins += local; }
+        // Worse than it was, not unbalanced at all: FRA_1936.txt and four more of the base game's OOB files are a brace short,
+        // and a copy in the mod skipped its pins, which then named a design that no longer exists. #a-history-one-brace-short-refuses-every-military-write
+        if (out !== text && local && !braceEditMadeItWorse(text, out)) { safeModWrite(p, out, "force_equipment_variants variant reconcile"); filesChanged++; pins += local; }
       }
     // #a-write-that-failed-reported-nothing — this returns { filesChanged, pins } and the caller reports
     // them as done. A discarded write makes both under-count silently, so the modder is told a variant
@@ -42071,7 +48205,9 @@ ${politicsLines}`;
         }
       }
       const out = raw.slice(0, block.start) + "create_equipment_variant = {" + body + "}" + raw.slice(block.end);
-      if (!bracesAreBalanced(out)) return res.json({ ok: false, error: "Refusing to write: the edit would unbalance the file's braces." });
+      // Worse than it was, not unbalanced at all: Norway's history is a brace short as the base game ships it, and the copy in
+      // the mod is still a brace short. #a-history-one-brace-short-refuses-every-military-write
+      if (braceEditMadeItWorse(raw, out)) return res.json({ ok: false, error: `Refusing to write: the edit would unbalance the file's braces — ${describeBraceImbalanceText(out)}. Nothing was written.` });
       safeModWrite(filePath, out, "equipment variant in-place edit");
       variantScanCache.clear();
       // Re-point every pin (stockpile + cross-country force_equipment_variants) to the renamed design — only when
@@ -42137,7 +48273,7 @@ ${politicsLines}`;
         }
       }
       const out = raw.slice(0, start) + raw.slice(end);
-      if (!bracesAreBalanced(out)) return res.json({ ok: false, error: "Refusing to write: removal would unbalance the file's braces." });
+      if (braceEditMadeItWorse(raw, out)) return res.json({ ok: false, error: `Refusing to write: removal would unbalance the file's braces — ${describeBraceImbalanceText(out)}. Nothing was written.` }); // #a-history-one-brace-short-refuses-every-military-write
       safeModWrite(filePath, out, "equipment variant removal");
       variantScanCache.clear();
       // Unpin every dangling pin left by this removal (stockpile + cross-country force_equipment_variants), unless a
@@ -42170,16 +48306,13 @@ ${politicsLines}`;
       const blockText = eq.dlc
         ? `if = {\n\tlimit = { has_dlc = "${eq.dlc}" }\n\t` + inner.replace(/\n/g, "\n\t") + "\n}"
         : inner;
-      const filePath = ensureCountryHistoryFileInMod(activeRoot, tag);
-      const raw0 = fs.readFileSync(filePath, "utf8");
-      const bom = raw0.charCodeAt(0) === 0xFEFF ? "﻿" : "";
-      const content = bom ? raw0.slice(1) : raw0;
       // Insert before the first date block (variants are start-of-game effects), else append.
-      const dateM = /(^|\n)[ \t]*\d{4}\.\d{1,2}\.\d{1,2}\s*=\s*\{/.exec(content);
-      const at = dateM ? dateM.index + (dateM[1] ? dateM[1].length : 0) : content.length;
-      const out = content.slice(0, at).replace(/\n*$/, "\n\n") + blockText + "\n\n" + content.slice(at);
-      if (!bracesAreBalanced(out)) return res.json({ ok: false, error: "Refusing to write: the country file would not be brace-balanced." });
-      safeModWrite(filePath, bom + out, "named equipment variant");
+      // …and above Nova's starting-stockpile region when the head has one: a stockpile entry pinned to this variant by
+      // name only resolves a variant created above it (#var-before-sp, which writeCountryVariants has always kept and
+      // this writer never adopted — so a stockpile saved first, as Nova's own warning invites, handed out nothing).
+      // Never between the first dated block and the comment lines above it. #head-region-splits-the-date-caption
+      // …and judged, as the other head writers are, before anything is copied in. #a-history-one-brace-short-refuses-every-military-write
+      const filePath = writeCountryHistoryEdit(activeRoot, tag, (content) => placeHeadRegion(content, null, blockText, NOVA_SP_START).text, "named equipment variant");
       variantScanCache.clear();
       res.json({ ok: true, tag, name, file: path.basename(filePath), dlc: eq.dlc || null });
     } catch (e) { res.json({ ok: false, error: e.message }); }
@@ -42224,6 +48357,7 @@ ${politicsLines}`;
         spriteMapCache.clear(); staticSpriteMapCache.clear(); filteredSpriteCache.clear();
         globalIconFileCacheMap.clear(); countryLocCache.clear(); _baseModTechCache.clear();
         geminiModelCache.clear();
+        decisionLocCaches.clear(); // #a-decision-title-fixed-outside-nova-is-not-written-back
         if (mapData && typeof mapData.clearMapLayerCache === "function") mapData.clearMapLayerCache();
       } catch (_) {}
       res.json({ ok: true, removed, dir: ICON_CACHE_DIR });
@@ -42312,13 +48446,16 @@ ${politicsLines}`;
         // path-based companion the write paths actually use. Answering "not vanilla" there would have
         // replaced one disagreement with another — the page would not offer to enable vanilla editing for a
         // write that needs exactly that, and the modder would get the raw refusal and no way forward.
-        // The flag is the union both guards enforce: AT the game root or anywhere under it.
+        // The flag is the union both guards enforce: AT the game root or anywhere under it — and, since the guards refuse every
+        // copy of the game Nova knows of (#a-game-copy-not-in-use-is-still-the-game), at or under any of them, and at or inside a
+        // folder that holds the game's program and is no mod (isAnyGameFolder, gameFolderAroundPath).
         //
         // `modSelected` is the other half, and it is not the same question: modPath() is read out of
         // localStorage, while every endpoint falls back to getActiveRoot(), so an empty box does not mean
         // there is no active mod. The page conflated "nothing selected" with "this is vanilla" and offered
         // to turn the guard off for it; its own sibling three thousand lines away says "Pick a mod first."
-        isVanilla: !!(activeModRoot && gameRoot && isPathUnderRoot(activeModRoot, gameRoot)),
+        isVanilla: !!(activeModRoot && (isAnyGameFolder(activeModRoot) || isUnderAnyRoot(activeModRoot, gameFoldersToProtect())
+          || !!gameFolderAroundPath(activeModRoot))),
         modSelected: !!activeModRoot,
         // #nova-does-not-find-the-game — with no game folder, a mod with no map of its own has nothing to draw, and the page says
         // that Nova did not find the game, not that the game has no map
@@ -42354,13 +48491,20 @@ ${politicsLines}`;
   // a same-size rewrite in the same clock tick still moves it.
   function servedProvincesBmp(modRoot) {
     const gameRoot = resolveHoi4GameRoot();
-    const candidates = [];
     const activeModRoot = modRoot && modRoot !== DEV_ROOT ? modRoot : null;
-    if (activeModRoot) candidates.push(path.join(activeModRoot, "map", "provinces.bmp"));
-    // Dependencies in reverse-declared order (last-declared wins, matching buildMapModel's definition layer).
-    if (activeModRoot) for (const dep of resolveDependencyRootsForAssets(activeModRoot).slice().reverse()) candidates.push(path.join(dep, "map", "provinces.bmp"));
-    if (gameRoot) candidates.push(path.join(gameRoot, "map", "provinces.bmp"));
-    return candidates.find((p) => { try { return fs.existsSync(p); } catch (_) { return false; } }) || "";
+    // ⛔ #a-replaced-map-folder-is-drawn-by-its-own-files — THE BITMAP THAT LOADS FOR THE MOD, the one the model draws its world by
+    // (buildMapModel's worldBitmap): mapData.provincesBmpSource — the mod's own, else the highest layer below that ships one (dependencies
+    // last-declared first, then the base game), and none past a replace_path="map", the mod's own or a dependency's. This list was
+    // [mod, dependencies, base game] and heard no replace_path: a mod with that line and no provinces.bmp of its own was served the base
+    // game's, which the game does not load for it, and the page drew those shapes against the mod's own definition.csv. Where no layer
+    // declares the line the answer is the path it always was. Country Setup's minimap asks this too.
+    if (activeModRoot) {
+      try { return mapData.provincesBmpSource({ modRoot: activeModRoot, gameRoot, dependencyRoots: resolveDependencyRootsForAssets(activeModRoot) }).src || ""; }
+      catch (_) { return ""; }
+    }
+    // no mod selected: the base game's own
+    const own = gameRoot ? path.join(gameRoot, "map", "provinces.bmp") : "";
+    try { return own && fs.existsSync(own) ? own : ""; } catch (_) { return ""; }
   }
   function provincesBmpVersion(modRoot) {
     try {
@@ -42409,11 +48553,9 @@ ${politicsLines}`;
       const gameRoot = resolveHoi4GameRoot();
       const activeModRoot = modRoot && modRoot !== DEV_ROOT ? modRoot : null;
       const depRoots = activeModRoot ? resolveDependencyRootsForAssets(activeModRoot) : [];
-      const candidates = [];
-      if (activeModRoot) candidates.push(path.join(activeModRoot, "map", "provinces.bmp"));
-      if (activeModRoot) for (const dep of depRoots.slice().reverse()) candidates.push(path.join(dep, "map", "provinces.bmp"));
-      if (gameRoot) candidates.push(path.join(gameRoot, "map", "provinces.bmp"));
-      const bmpPath = candidates.find((p) => { try { return fs.existsSync(p); } catch (_) { return false; } });
+      // the bitmap the Map page draws, by its one resolution (#a-replaced-map-folder-is-drawn-by-its-own-files): this route kept its own
+      // copy of that list, which heard no replace_path either
+      const bmpPath = servedProvincesBmp(modRoot);
       if (!bmpPath) return res.status(404).json({ ok: false, error: "provinces.bmp not found." });
 
       const ctx = await getThumbContext(activeModRoot, gameRoot, depRoots, bmpPath);
@@ -42628,7 +48770,14 @@ ${politicsLines}`;
           const modCsv = path.join(modRoot, "map", "definition.csv");
           if (fs.existsSync(modCsv)) csv = fs.readFileSync(modCsv, "utf8");
           else {
-            for (const r of [...(dependencyRoots || []), gameRoot].filter(Boolean)) {
+            // ⛔ #a-type-change-to-water-is-judged-by-the-row-that-loads — the layer below as setProvinceDefinition reads the row it
+            // rewrites: mapData.layersBelow, the last-declared dependency first and none past a replace_path="map" (the mod's own too).
+            // This read [...dependencies, base game] in DECLARED order and heard no replace_path, so on an add-on over two base mods
+            // that both ship a definition.csv it judged the first-declared one's row, where the game, the model and the writer take the
+            // last-declared's: a land province it called sea was retyped without the guard and the cleanups below. Under the mod's own
+            // line with no definition.csv of its own it judged the hidden base row instead, and the flip took the province out of its
+            // state and its region while its own row write was refused.
+            for (const r of mapData.layersBelow(modRoot, gameRoot, dependencyRoots, "map")) {
               const p = path.join(r, "map", "definition.csv");
               if (fs.existsSync(p)) { csv = fs.readFileSync(p, "utf8"); break; }
             }
@@ -42958,6 +49107,8 @@ ${politicsLines}`;
   // 5.8 s → 3.4 s. The scope is synchronous and ends with the handler, so nothing is cached between presses.
   app.get("/api/map/validate", (req, res) => {
     try {
+      const named = (req.query.modPath || "").trim();   // ⛔ #a-gone-mod-folder-called-healthy — not the layers below it
+      if (named && !fs.existsSync(named)) return res.status(400).json({ ok: false, error: modFolderIsGoneMessage(named) });
       return mapData.readOnlyMapPass(() => {
       const modRoot = (req.query.modPath || "").trim() || getActiveRoot();
       const gameRoot = resolveHoi4GameRoot();
@@ -43105,6 +49256,17 @@ ${politicsLines}`;
       if (!modRoot || modRoot === DEV_ROOT) throw new Error("Select a mod first.");
       checkActiveRootNotGameRoot(modRoot);
       const gameRoot = resolveHoi4GameRoot(), dependencyRoots = resolveDependencyRootsForAssets(modRoot);
+      // ⛔ #a-copy-needs-the-mod-it-is-copied-over — …AND AUTO-FIX, WHICH JUDGES THE MOD BY THE LAYERS BELOW IT: over a base mod Nova
+      // cannot see, those are the base game's. On an add-on naming Millennium Dawn by its old name and owning Millennium Dawn's Germany
+      // and 64-Bretagne.txt, one click moved Germany's capital from 45 to 64 (the base game's Brandenburg; Millennium Dawn's Bretagne,
+      // French) and took Millennium Dawn's naval bases and an air base out of Bretagne: the mod's own files changed to fit a map the game
+      // does not load under it. The copy guard sees none of that, since nothing is copied. Refused before anything is read, as 🌍 Generate
+      // a world is; both buttons show the answer's error.
+      {
+        const refused = missingBaseModToolRefusal(modRoot, gameRoot,
+          "Auto-fix would check your mod against the base game's map instead, and change your own files to fit it.");
+        if (refused) return res.status(400).json(refused);
+      }
       // ⛔ #an-auto-fixs-names-are-in-its-copies (B6-20) — ONE BACKUP SCOPE FOR THE CLICK AND THE NAMES IT WRITES. autoFixMap copies
       // every file it rewrites into one folder outside the mod, and its line says "Changed N files. A copy of all of them was saved
       // first … at: <folder>". The names below were written AFTER its scope had closed, so on a generated world one click rewrote 10
@@ -43199,6 +49361,12 @@ ${politicsLines}`;
       const dryRun = body.dryRun === true;
       if (!dryRun && body.confirm !== true) throw new Error("Send dryRun: true to see the plan, or confirm: true to write it.");
       const gameRoot = resolveHoi4GameRoot(), dependencyRoots = resolveDependencyRootsForAssets(modRoot);
+      // ⛔ #a-copy-needs-the-mod-it-is-copied-over — refused up front in a mod whose base mod Nova cannot see, as Auto-fix is; the plan
+      // too, which would be drawn over the base game's map
+      {
+        const refused = missingBaseModToolRefusal(modRoot, gameRoot, "Redraw regions would draw the regions over the base game's map instead, and copy its files into your mod.");
+        if (refused) return res.status(400).json(refused);
+      }
       // #a-generated-world-names-its-places — the states Nova named itself, on new land (#a-renamed-state-keeps-its-regions-name):
       // their land regions take their names
       // ⛔ #a-redraw-keeps-the-modders-names — and a region that stays where it is keeps a name key of the modder's
@@ -43370,6 +49538,12 @@ ${politicsLines}`;
       if (!modRoot || modRoot === DEV_ROOT) throw new Error("Select a mod before blanking the map.");
       checkActiveRootNotGameRoot(modRoot);
       const gameRoot = resolveHoi4GameRoot(), dependencyRoots = resolveDependencyRootsForAssets(modRoot);
+      // ⛔ #a-copy-needs-the-mod-it-is-copied-over — refused up front in a mod whose base mod Nova cannot see, as Auto-fix is: it deletes the
+      // mod's state files and then copies the base game's supply_nodes.txt, railways.txt and the rest in, and forgets records outside the mod
+      {
+        const refused = missingBaseModToolRefusal(modRoot, gameRoot, "Delete map would blank the base game's map instead, and copy its files into your mod.");
+        if (refused) return res.status(400).json(refused);
+      }
       // ⛔ #a-region-name-is-judged-before-its-states-go — the region names no record covers, judged while their states stand
       let judged = null;
       try { judged = regionNameJudgments(modRoot, { gameRoot, dependencyRoots }); } catch (_) { judged = null; }
@@ -43397,6 +49571,11 @@ ${politicsLines}`;
       const modRoot = (req.body && req.body.modPath ? String(req.body.modPath) : "").trim() || getActiveRoot();
       if (!modRoot || modRoot === DEV_ROOT) throw new Error("Select a mod before generating land.");
       checkActiveRootNotGameRoot(modRoot);
+      // ⛔ #a-copy-needs-the-mod-it-is-copied-over — refused up front in a mod whose base mod Nova cannot see, as Auto-fix is
+      {
+        const refused = missingBaseModToolRefusal(modRoot, resolveHoi4GameRoot(), "Generate land would build on the base game's map instead, and copy its files into your mod.");
+        if (refused) return res.status(400).json(refused);
+      }
       const b = req.body || {};
       // ⛔ #generate-land-is-gated-only-in-the-browser — THE DIALOG WAS THE WHOLE GATE.
       //
@@ -44392,7 +50571,9 @@ ${politicsLines}`;
     return !reaches(tech.id);
   }
 
-  function persistTechnologySave(activeRoot, tech, equipment, allTechs, gridboxWillBeAdded) {
+  // countryTag: the country the Research page is viewing, as its catalogue request named it — the name it showed came from that
+  // country's chain, so the save asks the same chain (#research-save-writes-fallback-localisation).
+  function persistTechnologySave(activeRoot, tech, equipment, allTechs, gridboxWillBeAdded, countryTag) {
     if (!tech || !tech.id) return;
     // Both save endpoints come through here, so the check is adopted by both rather than by one of them.
     try {
@@ -44472,15 +50653,15 @@ ${politicsLines}`;
     // Neither the map nor the value is enough on its own. Ask the reader what the file says now, and treat
     // a value that MOVED as authored — the same question /api/equipment/save answers with the map its own
     // client builds. A brand-new equipment has nothing on disk, so everything it names is authored.
+    let curAll = {};
+    const given = (v) => v !== undefined && v !== null && v !== "";
+    const moved = (sent, was) => {
+      if (!given(sent)) return false;
+      const n = Number(sent), m = Number(was);
+      return Number.isFinite(n) && Number.isFinite(m) ? n !== m : String(sent) !== String(was);
+    };
     if (equipList.length) {
-      let curAll = {};
       try { curAll = collectAllEquipments(activeRoot, resolveHoi4GameRoot()) || {}; } catch (_) { curAll = {}; }
-      const given = (v) => v !== undefined && v !== null && v !== "";
-      const moved = (sent, was) => {
-        if (!given(sent)) return false;
-        const n = Number(sent), m = Number(was);
-        return Number.isFinite(n) && Number.isFinite(m) ? n !== m : String(sent) !== String(was);
-      };
       for (const e of equipList) {
         const cur = curAll[e.id];
         const curA = (cur && cur.authoredStats && typeof cur.authoredStats === "object") ? cur.authoredStats : null;
@@ -44492,8 +50673,74 @@ ${politicsLines}`;
           : { year: given(e.year), build_cost_ic: given(e.buildCostIc) };
       }
     }
+    // #an-unedited-equipment-is-not-written — A SAVE WRITES THE EQUIPMENT IT CHANGED, NOT EVERY ONE IT CAN NAME.
+    //
+    // A batch carries every equipment its techs enable, and save-batch pulls each saved tech's prerequisite PARENTS in
+    // too, so most of what arrives here is the catalogue's own entry, sent back untouched. Handing those to the writer was
+    // never neutral, because the writer REBUILDS a block from its model: the base game's fighter_equipment_0 — early_fighter's
+    // weapon, in the batch of every fighter1 save — declares naval_strike_attack and naval_strike_targetting twice, and
+    // the model holds each key once, so a save that changed nothing rewrote that block. 20 of the base game's 308
+    // equipment blocks repeat a key.
+    //
+    // A generated tier is the sharpest case. duplicate_archetypes makes the CAS, naval-bomber and suicide airframes from
+    // small_plane_airframe in the ENGINE — no file defines them — and the catalogue synthesises them too, marked
+    // generatedFrom (#generated-tier-listed-as-authored). With no block to find, the writer APPENDED one: a no-edit save of
+    // basic_small_airframe added 69 lines to x_plane_airframes.txt, thin copies without the module_slots, priority and
+    // abbreviation of their source, which the game then keeps over the tier it generates.
+    //
+    // So an entry that says exactly what the catalogue says is not written at all, and a generated tier only when a stat
+    // the editor owns moved (its resources included: an edit typed into a box is never dropped). An edit still reaches the
+    // writer, which keeps every un-modelled key of the block it changes.
+    const CORE_EQUIP_FIELDS = ["buildCostIc", "defense", "breakthrough", "reliability", "softAttack", "hardAttack", "apAttack", "airAttack"];
+    const sameValue = (a, b) => (given(a) && given(b) ? !moved(a, b) : given(a) === given(b));
+    const sameMap = (a, b) => {
+      const flat = (o) => JSON.stringify(Object.entries(o && typeof o === "object" ? o : {})
+        .map(([k, v]) => [k, Number.isFinite(Number(v)) ? Number(v) : String(v)])
+        .sort((x, y) => (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0)));
+      return flat(a) === flat(b);
+    };
+    const coreMoved = (e, cur) => moved(e.year, cur.year) || String(e.archetype || "") !== String(cur.archetype || "")
+      || CORE_EQUIP_FIELDS.some((k) => moved(e[k], cur[k])) || !sameMap(e.resources, cur.resources);
+    const unchangedFromCatalogue = (e, cur) => !!cur
+      && String(e.fileName || NOVA_DEFAULT_EQUIPMENT_FILE).toLowerCase() === String(cur.fileName || "").toLowerCase()
+      && String(e.archetype || "") === String(cur.archetype || "")
+      && sameValue(e.year, cur.year)
+      && CORE_EQUIP_FIELDS.every((k) => sameValue(e[k], cur[k]))
+      && sameMap(e.resources, cur.resources)
+      && (e.statsAll === undefined || sameMap(e.statsAll, cur.statsAll))
+      && !(Array.isArray(e.clearStats) && e.clearStats.length);
+    // #an-unedited-nested-stat-is-not-the-equipments-own — …and of an equipment that IS written, only the stats it owns. The
+    // reader takes a stat from anywhere in the block, so the base game's light_tank_chassis_0 reads soft_attack, hard_attack
+    // and air_attack -0.05 out of its `module_add_stats_multiplier = { … }`: 10 of its tank chassis do, the stats of 8
+    // techs' first equipment. The page sends the entry back as loaded, so one typed cost wrote all three as the chassis' own
+    // top-level stats beside it — air_attack too, now that the page sends it (it had no box, and was dropped). A stat the
+    // block does not declare at its top level, sent back unmoved, is not the equipment's: it is not written. A value that
+    // moved is an edit, and is.
+    //
+    // ⛔ #a-stat-that-shares-its-line-is-the-equipments-own — "declares at its top level" is asked of the block's own STATEMENTS
+    // (topLevelKeys), not of statsAll alone: statsAll is read line by line and sees only a line's first statement. A typed box
+    // goes onto the line of a one-line block, so on Millennium Dawn's `GNSS1 = { archetype = Missile }` a cost, then a
+    // reliability, then a soft attack, each typed in a save of its own, left `{ archetype = Missile build_cost_ic = 100
+    // soft_attack = 5 }`: the third save took the reliability for a nested-only stat and dropped it, and the next took the
+    // soft attack. statsAll still counts as well — it holds what duplicate_archetypes sets on a tier it generates.
+    const NESTED_ONLY_GUARD = [["defense", "defense"], ["breakthrough", "breakthrough"], ["reliability", "reliability"],
+      ["softAttack", "soft_attack"], ["hardAttack", "hard_attack"], ["apAttack", "ap_attack"], ["airAttack", "air_attack"]];
+    const ownStatsOnly = (e, cur) => {
+      if (!cur || !cur.statsAll || typeof cur.statsAll !== "object") return e;
+      const ownKeys = new Set(Array.isArray(cur.topLevelKeys) ? cur.topLevelKeys : []);
+      let out = e;
+      for (const [f, k] of NESTED_ONLY_GUARD) {
+        if (!given(e[f]) || ownKeys.has(k) || Object.prototype.hasOwnProperty.call(cur.statsAll, k) || moved(e[f], cur[f])) continue;
+        if (out === e) out = { ...e };
+        out[f] = undefined;
+      }
+      return out;
+    };
     for (const e of equipList) {
-      writeEquipmentToFile(activeRoot, e.fileName || NOVA_DEFAULT_EQUIPMENT_FILE, e);
+      const cur = curAll[e.id];
+      if (unchangedFromCatalogue(e, cur)) continue;
+      if (cur && cur.generatedFrom && !coreMoved(e, cur)) continue;
+      writeEquipmentToFile(activeRoot, e.fileName || NOVA_DEFAULT_EQUIPMENT_FILE, ownStatsOnly(e, cur));
     }
     // Only register a sprite when there's an ACTUAL image to point at (the user uploaded/copied a
     // .dds to gfx/interface/technologies/<id>.dds). If iconKey is just an existing sprite the user
@@ -44541,34 +50788,93 @@ ${politicsLines}`;
     // an edited string no longer equals what the layers below resolve to. Same guard the decisions and
     // events makers already carry ("rather than taking ownership of an inherited key by restating it").
     let inheritedTechLoc = null;
+    const inheritedLoc = () => {
+      if (!inheritedTechLoc) {
+        const fl = getLocalizationMap(activeRoot) || {};
+        inheritedTechLoc = { names: fl.names || {}, descriptions: fl.descriptions || {} };
+      }
+      return inheritedTechLoc;
+    };
     const inheritedSays = (key, val) => {
       try {
-        if (!inheritedTechLoc) {
-          const fl = getLocalizationMap(activeRoot) || {};
-          inheritedTechLoc = { names: fl.names || {}, descriptions: fl.descriptions || {} };
-        }
-        const bucket = key.endsWith("_desc") ? inheritedTechLoc.descriptions : inheritedTechLoc.names;
+        const il = inheritedLoc();
+        const bucket = key.endsWith("_desc") ? il.descriptions : il.names;
         const rawInherited = bucket[key];
         if (rawInherited == null) return false;
-        return resolveLocReferences(rawInherited, inheritedTechLoc.names) === val;
+        // #research-save-writes-fallback-localisation — against the WHOLE map, as the catalogue resolved it. A reference may
+        // name a description: the base game's `iw_small_airframe_desc: "$small_plane_airframe_0_desc$"`. Resolved against
+        // the names alone it never expanded, so it never matched, and a save that changed nothing froze the expanded text
+        // into the mod's own file (#a-reference-to-a-description-never-resolved is the same mistake, one reader over).
+        // #research-save-trims-what-it-shows — …and as the page sends it back: it reads its name and description boxes with
+        // .trim(), so a text that ends with a space or a line break never matched, and a save that changed nothing wrote the
+        // trimmed copy into the mod. The base game's concentrated_industry_desc ends with two line breaks; 3 of the base
+        // game's techs show such a name or description, 33 of Millennium Dawn's, 30 of Rise of Nations' and 103 of Old World
+        // Blues'. locTextUnchanged, which judges the mod's own copy, already compares trimmed.
+        const shown = resolveLocReferences(rawInherited, il);
+        return shown === val || String(shown).trim() === String(val).trim();
+      } catch (_) { return false; }
+    };
+    // #research-save-writes-fallback-localisation — …and a name the catalogue BORROWED. A tech with no name of its own for
+    // the country being viewed shows the first name down a chain (the /api/technologies/catalog handler): the country's key
+    // for the tech, the country's key for one of its equipment, the tech's own key, an equipment's key, and last the bare
+    // id. Only the first and the third are the tech's. Writing a borrowed name back under the tech's key changes nothing on
+    // screen for that country, and makes the mod own a key it never wrote — and for every OTHER country it is a rename.
+    // With Germany selected, a save that changed nothing wrote `fighter1:0 "Messerschmitt Bf 109"` and
+    // `infantry_weapons1:0 "Karabiner 98k"` into the mod, and the same for the prerequisite parent each batch pulls in
+    // (`early_fighter:0 "Heinkel He 51"`), so every country's Fighter I became the Bf 109 (with Germany viewed, 143 of the
+    // base game's 553 technologies show a German weapon's name). With no country it wrote `fighter1:0 "Fighter I"` (its weapon's) and
+    // `AST_war_carriers_tech:0 "AST_war_carriers_tech"` (the id). A value other than the borrowed one is an edit, written.
+    const viewedCountry = String(countryTag || "").trim();
+    const borrowedName = () => {
+      const il = inheritedLoc();
+      const realName = (id) => { const n = il.names[id]; return (n && n !== id) ? n : null; };
+      const enabled = Array.isArray(tech.enableEquipments) ? tech.enableEquipments : [];
+      const chain = [];
+      if (viewedCountry) {
+        chain.push([`${viewedCountry}_${tech.id}`, true]);
+        for (const eqId of enabled) chain.push([`${viewedCountry}_${eqId}`, false]);
+      }
+      chain.push([tech.id, true]);
+      for (const eqId of enabled) chain.push([eqId, false]);
+      for (const [k, own] of chain) {
+        const n = realName(k);
+        if (n) return own ? null : resolveLocReferences(n, il);
+      }
+      return tech.id;
+    };
+    const onlyTheFallback = (key, val) => {
+      try {
+        const il = inheritedLoc();
+        // trimmed, as the page sends it (#research-save-trims-what-it-shows)
+        if (key === nameKey) { const b = borrowedName(); return b !== null && String(b).trim() === String(val).trim(); }
+        // any other key: the bare id shown in place of a name no layer has
+        return val === key && il.names[key] == null && il.descriptions[key] == null;
       } catch (_) { return false; }
     };
     const upsertLoc = (key, val) => {
-      const line = `${key}:0 "${escapeLocalizationValue(val)}"`;
+      const escaped = escapeLocalizationValue(val);
+      const line = `${key}:0 "${escaped}"`;
       const existing = findModLocalizationEntry(activeRoot, key);
       // Not in this mod at all, and the layers below already say exactly this → leave it be.
       if (!existing && inheritedSays(key, val)) return;
+      // …or borrowed: then it is not this key's text, whether or not the mod has the key (a mod's own generic name is the
+      // one a borrowed country name would overwrite).
+      if (onlyTheFallback(key, val)) return;
       if (existing) {
-        if (existing.value === escapeLocalizationValue(val)) return; // unchanged — write nothing at all
-        const re = locLineRegExp(key);
+        // unchanged — write nothing at all. Compared unescaped (#a-plain-save-writes-no-localisation), so a name with bare
+        // inner quotes, read whole now, is not rewritten with `\"` by a save that changed nothing.
+        // #research-save-writes-fallback-localisation — and compared as SHOWN, the way the events and decisions makers already
+        // compare: a mod's own `x_desc: "$y_desc$"` (92 of Millennium Dawn's tech descriptions hold a reference) is shown expanded, so the
+        // raw text never equalled what came back and a save that changed nothing froze the expansion over the reference.
+        if (locTextUnchanged(existing.value, val, { raw: true, resolve: (v) => resolveLocReferences(v, inheritedLoc()) })) return;
         let txt = readLocalizationTextForWrite(existing.file);
-        const next = txt.replace(re, (_m, _p, trail) => line + (trail || ""));
-        if (next !== txt) writeUtf8BomFile(existing.file, next);
+        const next = setLocLineValue(txt, key, escaped); // #loc-writer-keeps-the-line
+        if (next !== null && next !== txt) writeUtf8BomFile(existing.file, next);
         return;
       }
       ensureFallback();
-      const re = locLineRegExp(key);
-      locTxt = re.test(locTxt) ? locTxt.replace(re, (_m, _p, trail) => line + (trail || "")) : `${locTxt.replace(/\s*$/, "")}\n${line}\n`;
+      const inPlace = setLocLineValue(locTxt, key, escaped);
+      locTxt = inPlace !== null ? inPlace : `${locTxt.replace(/\s*$/, "")}\n${line}\n`;
     };
     if (previousId && previousId !== tech.id) {
       // Drop the old id's loc WHEREVER it lives, not just in the fallback file — a renamed tech whose
@@ -44596,10 +50902,24 @@ ${politicsLines}`;
     const nameKey = (!renamed && isCountryKeyFor(tech.nameKey, tech.id)) ? tech.nameKey : tech.id;
     const descKey = (!renamed && isCountryKeyFor(tech.descriptionKey, `${tech.id}_desc`))
       ? tech.descriptionKey : `${tech.id}_desc`;
+    // #research-save-stamps-tech-fields-on-equipment — AN EQUIPMENT'S NAME IS WRITTEN WHEN IT CHANGED, NOT WHEN IT ARRIVED.
+    //
+    // The Research page has no name box for the equipment: the name it sends is the one the catalogue loaded, or — for an
+    // equipment Nova minted for a new tech — the tech's name. The page used to send the TECH's name for every equipment it
+    // showed, so a save that changed nothing wrote `rocket_interceptor_equipment_1:0 "Rocket Engines"` over the base game's
+    // "Rocket Interceptor I", and `sam_missile_equipment:0 "Samoa"` on Millennium Dawn (its SAM tech's name resolves through
+    // Samoa's tag). Ask what the catalogue resolves for the id — the same lookup it showed — BEFORE anything below writes,
+    // and write only a name that differs. Before, not after: Millennium Dawn gives 319 techs and the equipment they unlock
+    // ONE id, so one loc key; renaming such a tech writes that key first, and the equipment's name — the one it loaded —
+    // compared with what is on disk by then would write the old name straight back over the rename.
+    const loadedEquipName = (id) => {
+      try { const il = inheritedLoc(); return resolveLocReferences(il.names[id] || id, il); } catch (_) { return null; }
+    };
+    const eqNameChanged = new Map(equipList.map((e) => [e.id, !!e.name && String(e.name) !== loadedEquipName(e.id)]));
     if (tech.name) upsertLoc(nameKey, tech.name);
     if (tech.description) upsertLoc(descKey, tech.description);
     for (const e of equipList) {
-      if (e.name) upsertLoc(e.id, e.name);
+      if (eqNameChanged.get(e.id)) upsertLoc(e.id, e.name);
     }
     // Only if something was actually routed to the fallback file — otherwise a save that changed no
     // names must not create or rewrite it (#loc-update-in-place).
@@ -44802,26 +51122,14 @@ ${politicsLines}`;
       } else {
         // Same base-selection rule as injectCustomFolderIntoTechTreeGui: an add-on must start from its
         // DEPENDENCY's gui, never vanilla's, or it overrides the base mod's whole research screen.
-        const depRoots = resolveDependencyRootsForAssets(modRoot);
-        // …and "never vanilla's" has to survive the dependency not being INSTALLED. resolveDependencyRoots
-        // returns nothing for a declared-but-missing dependency, so the list silently falls through to
-        // vanilla — and copying vanilla's research screen into, say, a Millennium Dawn add-on replaces MD's
-        // entire tech tree. Refuse instead: reordering tabs is not worth that, and the user can fix the real
-        // problem (install the base mod) in a way a silent fallback would have hidden. #research-tab-reorder
-        let declaresDeps = false;
-        try {
-          const dtxt = fs.readFileSync(path.join(modRoot, "descriptor.mod"), "utf8");
-          const db = /\bdependencies\s*=\s*\{([\s\S]*?)\}/.exec(dtxt);
-          declaresDeps = !!(db && (db[1].match(/"([^"]+)"/g) || []).length);
-        } catch (_) {}
-        if (declaresDeps && !depRoots.length) {
-          throw new Error(
-            "This mod depends on another mod that is not installed, so Nova cannot tell which research screen " +
-            "to start from. Copying the base game's would replace the base mod's entire tech tree. " +
-            "Install the mod it depends on, then reorder the tabs."
-          );
-        }
-        const baseRoots = [...depRoots, gameRoot].filter(Boolean);
+        // …and "never vanilla's" has to survive the dependency not being INSTALLED: refuse instead. Reordering tabs is not
+        // worth replacing the base mod's entire tech tree, and the user can fix the real problem (install the base mod) in a
+        // way a silent fallback would have hidden. #research-tab-reorder
+        // ⛔ #an-addon-of-an-addon-reads-the-mod-under-it — and the mods under it are the CHAIN, as the GET above reads them
+        // (baseGuiSourceRoots). This built its list from the names the descriptor lists, so over a mod with no research GUI of
+        // its own it copied the base game's screen over the one the game shows, though the strip it reordered was that one's.
+        const { roots: baseRoots, missingBaseMods, missingUnder } = baseGuiSourceRoots(modRoot, gameRoot);
+        if (missingBaseMods.length) throw baseModMissingError(missingBaseMods, "this mod's research screen", missingUnder);
         let baseGui = "";
         for (const r of baseRoots) {
           const c = path.join(r, "interface", "countrytechtreeview.gui");
@@ -44944,8 +51252,8 @@ ${politicsLines}`;
       else {
         // #addon-copies-vanillas-gui — refuse rather than fall through to vanilla when the base mod this
         // add-on declares is not installed; that copy overrides the base mod's whole research screen.
-        const { roots: baseRoots, missingBaseMods } = baseGuiSourceRoots(modRoot, gameRoot);
-        if (missingBaseMods.length) throw baseModMissingError(missingBaseMods, "this mod's research screen");
+        const { roots: baseRoots, missingBaseMods, missingUnder } = baseGuiSourceRoots(modRoot, gameRoot);
+        if (missingBaseMods.length) throw baseModMissingError(missingBaseMods, "this mod's research screen", missingUnder);
         let baseGui = "";
         for (const r of baseRoots) { const c = path.join(r, "interface", "countrytechtreeview.gui"); if (fs.existsSync(c)) { baseGui = c; break; } }
         if (!baseGui) throw new Error(`Could not find a base countrytechtreeview.gui to copy. ${gameFolderRetryHint()}`);
@@ -45027,7 +51335,8 @@ ${politicsLines}`;
       // line with a trailing comment was missed here too, and a duplicate appended to
       // zz_nova_research_labels_l_english.yml.
       const keyRe = locLineRegExp(key);
-      const quoted = `"${escapeLocalizationValue(value)}"`;
+      const escaped = escapeLocalizationValue(value);
+      const quoted = `"${escaped}"`;
       const locDir = path.join(modRoot, "localisation");
       // Gather the mod's own english loc files (recursively — MD nests them under language subfolders).
       const englishFiles = [];
@@ -45042,22 +51351,51 @@ ${politicsLines}`;
       })(locDir);
       const filesWithKey = englishFiles.filter((f) => { try { return keyRe.test(fs.readFileSync(f, "utf8")); } catch (_) { return false; } });
       const newLine = ` ${key}:0 ${quoted}`;
+      // ⛔ #legacy-encoded-loc-clobbered, in this branch too — every file this rename rewrites is read through the guard, ALL of
+      // them before ANY is written. The in-place branch read with "utf8", so a Windows-1252 file came back with every accented
+      // character elsewhere in it turned into "�", saved as UTF-8, and the answer was ok. The override branch below and
+      // upsertCustomFolderNameLoc already read through readLocalizationTextForWrite; this one never adopted it. Checking every
+      // file first means a second bad file cannot leave the first already rewritten: the refusal writes nothing.
+      const readForWrite = new Map(filesWithKey.map((f) => [f, readLocalizationTextForWrite(f)]));
+      const NOVA_LABELS = "zz_nova_research_labels_l_english.yml";
+      const novaOrdinary = path.join(locDir, "english", NOVA_LABELS);
+      // ⛔ #a-research-name-loses-to-a-replace-folder — a layer below names this label from a replace folder (Old World Blues does
+      // 19 of its section labels), and no copy in the mod is in one: outside a replace folder the mod's name certainly loses to
+      // that line, so it goes into the mod's own localisation/english/replace/. The mod's own copies are still edited in place so
+      // none of them disagrees, and a line an earlier Nova wrote into its ordinary override file moves into replace/ with it.
+      const sameFile = (a, b) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
+      const intoReplace = !filesWithKey.some((f) => isInLocalizationReplaceDir(path.relative(modRoot, f)))
+        && locKeyDefinedInReplaceBelow(modRoot, key);
+      const replaceFile = path.join(locDir, "english", "replace", NOVA_LABELS);
+      const replaceText = intoReplace && fs.existsSync(replaceFile) ? readLocalizationTextForWrite(replaceFile) : null;
       let written = [];
       if (filesWithKey.length) {
         // Edit the key IN PLACE in EVERY mod english file that defines it — if the key is duplicated across
         // the mod's own files, editing only the first would leave a stale copy the game might use instead.
         for (const f of filesWithKey) {
-          let txt = fs.readFileSync(f, "utf8");
-          txt = txt.replace(keyRe, (m, prefix, trail) => `${prefix}${quoted}${trail}`);
+          if (intoReplace && sameFile(f, novaOrdinary)) continue; // moves into replace/, below
+          let txt = readForWrite.get(f);
+          const inPlace = setLocLineValue(txt, key, escaped); // #loc-writer-keeps-the-line — the copy the game keeps
+          if (inPlace !== null) txt = inPlace;
           writeUtf8BomFile(f, txt);
           written.push(f);
         }
-      } else {
+      }
+      if (intoReplace) {
+        fs.mkdirSync(path.dirname(replaceFile), { recursive: true });
+        let txt = replaceText !== null ? ensureOrRepairLocalizationHeader(replaceText) : "l_english:\n";
+        const inPlace = setLocLineValue(txt, key, escaped);
+        txt = inPlace !== null ? inPlace : `${txt.replace(/\s*$/, "")}\n${newLine}\n`;
+        writeUtf8BomFile(replaceFile, txt);
+        written.unshift(replaceFile);
+        if (filesWithKey.some((f) => sameFile(f, novaOrdinary))) forgetLocKeysInFile(novaOrdinary, [key], "localisation");
+      } else if (!filesWithKey.length) {
         // Key inherited from a dependency/vanilla — write a mod override file (the mod loads last, so it wins).
-        const overrideFile = path.join(locDir, "english", "zz_nova_research_labels_l_english.yml");
+        const overrideFile = novaOrdinary;
         fs.mkdirSync(path.dirname(overrideFile), { recursive: true });
         let txt = fs.existsSync(overrideFile) ? ensureOrRepairLocalizationHeader(readLocalizationTextForWrite(overrideFile)) : "l_english:\n";
-        txt = keyRe.test(txt) ? txt.replace(keyRe, (m, prefix, trail) => `${prefix}${quoted}${trail}`) : `${txt.replace(/\s*$/, "")}\n${newLine}\n`;
+        const inPlace = setLocLineValue(txt, key, escaped);
+        txt = inPlace !== null ? inPlace : `${txt.replace(/\s*$/, "")}\n${newLine}\n`;
         writeUtf8BomFile(overrideFile, txt);
         written.push(overrideFile);
       }
@@ -45089,8 +51427,8 @@ ${politicsLines}`;
       else {
         // #addon-copies-vanillas-gui — refuse rather than fall through to vanilla when the base mod this
         // add-on declares is not installed; that copy overrides the base mod's whole research screen.
-        const { roots: baseRoots, missingBaseMods } = baseGuiSourceRoots(modRoot, gameRoot);
-        if (missingBaseMods.length) throw baseModMissingError(missingBaseMods, "this mod's research screen");
+        const { roots: baseRoots, missingBaseMods, missingUnder } = baseGuiSourceRoots(modRoot, gameRoot);
+        if (missingBaseMods.length) throw baseModMissingError(missingBaseMods, "this mod's research screen", missingUnder);
         let baseGui = "";
         for (const r of baseRoots) { const c = path.join(r, "interface", "countrytechtreeview.gui"); if (fs.existsSync(c)) { baseGui = c; break; } }
         if (!baseGui) throw new Error(`Could not find a base countrytechtreeview.gui to copy. ${gameFolderRetryHint()}`);
@@ -45163,8 +51501,8 @@ ${politicsLines}`;
       else {
         // #addon-copies-vanillas-gui — refuse rather than fall through to vanilla when the base mod this
         // add-on declares is not installed; that copy overrides the base mod's whole research screen.
-        const { roots: baseRoots, missingBaseMods } = baseGuiSourceRoots(modRoot, gameRoot);
-        if (missingBaseMods.length) throw baseModMissingError(missingBaseMods, "this mod's research screen");
+        const { roots: baseRoots, missingBaseMods, missingUnder } = baseGuiSourceRoots(modRoot, gameRoot);
+        if (missingBaseMods.length) throw baseModMissingError(missingBaseMods, "this mod's research screen", missingUnder);
         let baseGui = "";
         for (const r of baseRoots) { const c = path.join(r, "interface", "countrytechtreeview.gui"); if (fs.existsSync(c)) { baseGui = c; break; } }
         if (!baseGui) throw new Error(`Could not find a base countrytechtreeview.gui to copy. ${gameFolderRetryHint()}`);
@@ -45195,8 +51533,8 @@ ${politicsLines}`;
       else {
         // #addon-copies-vanillas-gui — refuse rather than fall through to vanilla when the base mod this
         // add-on declares is not installed; that copy overrides the base mod's whole research screen.
-        const { roots: baseRoots, missingBaseMods } = baseGuiSourceRoots(modRoot, gameRoot);
-        if (missingBaseMods.length) throw baseModMissingError(missingBaseMods, "this mod's research screen");
+        const { roots: baseRoots, missingBaseMods, missingUnder } = baseGuiSourceRoots(modRoot, gameRoot);
+        if (missingBaseMods.length) throw baseModMissingError(missingBaseMods, "this mod's research screen", missingUnder);
         let baseGui = "";
         for (const r of baseRoots) { const c = path.join(r, "interface", "countrytechtreeview.gui"); if (fs.existsSync(c)) { baseGui = c; break; } }
         if (!baseGui) throw new Error(`Could not find a base countrytechtreeview.gui to copy. ${gameFolderRetryHint()}`);
@@ -45552,6 +51890,47 @@ ${politicsLines}`;
     return { availability, dlcs: [...dlcs].sort() };
   }
 
+  // ⛔ #delete-tab-rehomes-into-a-missing-folder — WHERE DELETE TAB MOVES A TAB'S TECHNOLOGIES: infantry_folder, and only when the
+  // game has it. Old World Blues ships common/technology_tags/00_technology.txt, which replaces vanilla's file at the same path and
+  // declares no infantry_folder (the one of the 7 installed mods that ship technology_tags to do so), so a deleted tab's techs were
+  // written into a folder the game does not load ('Technology "…" has invalid folder') and vanished from every tab, while the
+  // delete answered ok. It must be declared by a technology_tags file the game loads (same-path replacement and replace_path
+  // honoured) AND have a container in the research screen the mod draws (its own, else the one it would be given). "" when not,
+  // and when it is `except`, the tab being deleted: moving its techs into itself and then deleting it would strand them.
+  const RESEARCH_REHOME_FOLDER = "infantry_folder";
+  function researchRehomeFolder(modRoot, except) {
+    if (!modRoot || except === RESEARCH_REHOME_FOLDER) return "";
+    let gameRoot = "";
+    try { gameRoot = resolveHoi4GameRoot() || ""; } catch (_) { gameRoot = ""; }
+    let loadOrder = [];
+    try { loadOrder = getActiveRoots(modRoot, "common/technology_tags") || []; } catch (_) { loadOrder = [gameRoot, modRoot].filter(Boolean); }
+    if (!readTechnologyFolderKeys(loadOrder.slice().reverse()).includes(RESEARCH_REHOME_FOLDER)) return "";
+    let guiFile = path.join(modRoot, "interface", "countrytechtreeview.gui");
+    if (!fs.existsSync(guiFile)) {
+      guiFile = "";
+      try {
+        for (const r of baseGuiSourceRoots(modRoot, gameRoot).roots) {
+          const c = path.join(r, "interface", "countrytechtreeview.gui");
+          if (fs.existsSync(c)) { guiFile = c; break; }
+        }
+      } catch (_) { guiFile = ""; }
+    }
+    if (!guiFile) return "";
+    let text = "";
+    try { text = fs.readFileSync(guiFile, "utf8"); } catch (_) { return ""; }
+    return findGuiBlockByName(text, RESEARCH_REHOME_FOLDER) ? RESEARCH_REHOME_FOLDER : "";
+  }
+
+  // The folder keys + Custom Tab is refused (`create: true`): every one the mod, its dependencies or the base game declares, the
+  // roots and reader gui-layout's allFolders uses, so the page's list and the server's refusal are the same list.
+  // ⛔ #a-deleted-tab-stays-taken — the page refuses on a copy of that list taken when it loaded, so delete-custom-folder answers
+  // whether the folder it removed is still on it (and create-custom-folder and delete-custom-folder both answer rehomeFolder, the
+  // other fact the page refuses on). A tab deleted and made again under the same name in one session was refused as "That tab
+  // already exists" until a reload, while the server would make it.
+  function researchFolderKeysDeclared(modRoot, gameRoot) {
+    return readTechnologyFolderKeys([modRoot, ...resolveModDependencyRoots(modRoot), gameRoot].filter(Boolean));
+  }
+
   const _guiLayoutCache = new Map(); // guiPath -> { sig, folders }
   // Folders that define a "small item" in the tech/doctrine GUI (containerWindowType `techtree_<folder>_small_item`).
   // Per the wiki: a folder with NO small item renders EVERY tech as the WIDE/regular box, regardless of whether the
@@ -45679,7 +52058,10 @@ ${politicsLines}`;
       // Nova-created folder, so a tech dragged there is written x = 0 y = 0 however it was positioned.
       let novaOwnedFolders = [];
       try { novaOwnedFolders = getNovaCreatedTechFolders(activeRoot) || []; } catch (_) {}
-      res.json({ ok: true, guiSource: guiPath, folders, allFolders: folderKeys, folderNames, novaOwnedFolders,
+      // #delete-tab-rehomes-into-a-missing-folder — where a deleted tab's technologies go, so the confirm can name it ("" = none).
+      let rehomeFolder = "";
+      try { rehomeFolder = researchRehomeFolder(activeRoot); } catch (_) { rehomeFolder = ""; }
+      res.json({ ok: true, guiSource: guiPath, folders, allFolders: folderKeys, folderNames, novaOwnedFolders, rehomeFolder,
         foldersWithSmallItem: collectFoldersWithSmallItem(roots),
         // …and the base mod's NAME, not just its path. A workshop mod's folder is its Steam id, so the chip
         // read "its base mod (2647689257)" — a number the user has no way to connect to Millennium Dawn.
@@ -46105,8 +52487,14 @@ ${politicsLines}`;
         let text = "";
         if (fs.existsSync(modGuiPathReset)) text = fs.readFileSync(modGuiPathReset, "utf8");
         else {
-          const baseRoots = [...resolveDependencyRootsForAssets(activeRoot), gameRootReset].filter(Boolean);
-          for (const r of baseRoots) { const c = path.join(r, "interface", "countrytechtreeview.gui"); if (fs.existsSync(c)) { text = fs.readFileSync(c, "utf8"); break; } }
+          // #addon-copies-vanillas-gui, #an-addon-of-an-addon-reads-the-mod-under-it — the copy every other path makes: from the
+          // mods under this one that the game loads (baseGuiSourceRoots), and none when one of them is not installed, since the
+          // base game's screen copied in would override that mod's. This built its list by hand, and copied the base game's for an
+          // add-on whose base mod is missing and for an add-on over a mod with no research GUI of its own.
+          const { roots: baseRoots, missingBaseMods } = baseGuiSourceRoots(activeRoot, gameRootReset);
+          if (!missingBaseMods.length) {
+            for (const r of baseRoots) { const c = path.join(r, "interface", "countrytechtreeview.gui"); if (fs.existsSync(c)) { text = fs.readFileSync(c, "utf8"); break; } }
+          }
         }
         if (text && bracesAreBalanced(text) && findFolderBgIcon(text, folderClean)) {
           const updated = applyFolderBgTransform(text, folderClean, 0, 0, 1);
@@ -46191,6 +52579,21 @@ ${politicsLines}`;
       // the base block and changes only what was asked for (#vanilla-folder-redefined, #folder-ledger-*).
       // What must never happen is that entry being mistaken for a folder NOVA CREATED; that is enforced in
       // getNovaCreatedTechFolders, which is the list the relayout guard actually consults.
+      // ⛔ #create-tab-takes-over-a-base-tab — …but a NEW tab (`create`, which only + Custom Tab sends) is refused a folder key the
+      // game's layers already declare. "Naval" is vanilla's naval_folder: creating it rewrote that folder's definition with the
+      // dialog's default ledger (army, where vanilla says navy) and redrew its techs with another tab's template, and the page
+      // said "Research tab “Naval” created". Changing an existing tab is Edit Tab's job. The same folder list the page offers.
+      if (req.body && req.body.create === true) {
+        const declared = researchFolderKeysDeclared(modRoot, gameRoot);
+        if (declared.includes(folderKey)) {
+          throw new Error(`This mod already has a research tab with the folder "${folderKey}", so a new one was not made. To change ` +
+            `that tab's icon, name or ledger, select it and use ✎ Edit Tab — or give the new tab another name.`);
+        }
+      }
+      // #a-refused-research-tab-writes-nothing — the research screen's refusal comes before the first write, not after it.
+      const ownGuiFile = path.join(modRoot, "interface", "countrytechtreeview.gui");
+      const hadOwnGui = fs.existsSync(ownGuiFile);
+      if (!hadOwnGui) techTreeGuiToCopy(modRoot, gameRoot);
       const wroteDef = upsertTechnologyFolderDef(modRoot, folderKey, ledger);
       let ddsRel = "";
       if (tabDdsPath) {
@@ -46198,13 +52601,31 @@ ${politicsLines}`;
           ? path.relative(modRoot, tabDdsPath).replace(/\\/g, "/")
           : String(tabDdsPath).replace(/\\/g, "/");
       }
-      const spriteKey = ensureResearchTabSprite(modRoot, folderKey, ddsRel);
-      const wroteGui = injectCustomFolderIntoTechTreeGui(modRoot, gameRoot, folderKey, spriteKey);
+      // #a-new-tab-icon-never-reaches-the-button — a new icon is registered under the name the tab's button will draw, and an
+      // existing button is pointed at it (researchTabIconSpriteName, injectCustomFolderIntoTechTreeGui's pointButton).
+      let iconSprite = null;
+      if (ddsRel) {
+        let guiNow = "";
+        try {
+          const own = path.join(modRoot, "interface", "countrytechtreeview.gui");
+          guiNow = fs.readFileSync(fs.existsSync(own) ? own : techTreeGuiToCopy(modRoot, gameRoot), "utf8");
+        } catch (_) { guiNow = ""; }
+        iconSprite = researchTabIconSpriteName(guiNow, modRoot, folderKey);
+      }
+      const spriteKey = ensureResearchTabSprite(modRoot, folderKey, ddsRel, iconSprite);
+      const wroteGui = injectCustomFolderIntoTechTreeGui(modRoot, gameRoot, folderKey, spriteKey, { pointButton: !!ddsRel });
       // Write the folder's DISPLAY-NAME localization. HOI4 reads the tab name from a loc key matching the
       // folder key (e.g. `infantry_folder:0 "Infantry"`); without it the tab shows the raw key with its
       // underscores. Use the user's tab name, falling back to a title-cased form of the key.
+      // ⛔ #an-icon-edit-renames-a-base-tab — …and only when it says something new. Edit Tab sends the name its dialog was filled
+      // with on every save, so an icon-only edit of vanilla's Engineering wrote `electronics_folder:0 "Engineering"` into the mod:
+      // a second copy of the game's own name, which stops following the layer below. A name equal to the one the page showed, or
+      // no name for a tab that already has one, writes nothing.
       let wroteLoc = false;
-      try { wroteLoc = upsertCustomFolderNameLoc(modRoot, folderKey, name); } catch (_) {}
+      const shownName = layeredFolderName(modRoot, folderKey);
+      const typedName = String(name == null ? "" : name).trim();
+      const nameUnchanged = shownName !== null && (!typedName || locTextUnchanged(shownName, typedName));
+      if (!nameUnchanged) { try { wroteLoc = upsertCustomFolderNameLoc(modRoot, folderKey, name); } catch (_) {} }
       // Populate per-tech gridboxes for any techs already assigned to this folder, so they render
       // (MD's tech tree needs a gridbox per tech, else "Found no grid box" → an empty tab).
       let gridboxes = null;
@@ -46213,7 +52634,14 @@ ${politicsLines}`;
       // immediately — without this the new tab's picture rendered as the "?" placeholder until a cache refresh.
       try { spriteMapCache.clear(); } catch (_) {}
       try { iconCache.clear(); } catch (_) {}
-      res.json({ ok: true, folderKey, spriteKey, wroteDef, wroteGui, wroteLoc, gridboxes });
+      // ⛔ #an-icon-edit-copies-the-research-screen — a mod with no countrytechtreeview.gui of its own is given a copy of the one
+      // under it to draw a new tab, or to point an existing tab's button at a new icon (5 of the base game's 12 tabs and 10 of
+      // Millennium Dawn's 15 draw a sprite named after another tab). From then on the game draws the mod's copy, which no longer
+      // follows the base game's or base mod's research screen, so the page says so, as the tab reorder already did.
+      const copiedGui = !hadOwnGui && fs.existsSync(ownGuiFile);
+      let rehomeFolder = null; // #a-deleted-tab-stays-taken — a new infantry_folder is where Delete Tab moves technologies now
+      try { rehomeFolder = researchRehomeFolder(modRoot); } catch (_) { rehomeFolder = null; }
+      res.json({ ok: true, folderKey, spriteKey, wroteDef, wroteGui, copiedGui, wroteLoc, gridboxes, rehomeFolder });
     } catch (err) {
       res.status(400).json({ error: err.message });
     }
@@ -46273,14 +52701,32 @@ ${politicsLines}`;
       // gridbox sync exists to prevent. Collect them BEFORE the rehome, while they still name this folder.
       let movedTechIds = [];
       try { movedTechIds = scanTechsInFolder(modRoot, folderKey).map((t) => t.name).filter(Boolean); } catch (_) {}
+      // ⛔ #delete-tab-rehomes-into-a-missing-folder — the techs go only into a folder the game has (researchRehomeFolder). Where
+      // there is none, the delete is refused while the tab still holds any, before anything is written, and the techs are named.
+      const rehomeTo = movedTechIds.length ? researchRehomeFolder(modRoot, folderKey) : "";
+      if (movedTechIds.length && !rehomeTo) {
+        const n = movedTechIds.length;
+        const listed = movedTechIds.slice(0, 8).join(", ") + (n > 8 ? `, and ${n - 8} more` : "");
+        // #delete-tab-names-the-missing-folder — named by its folder: "no Infantry tab" was false where a mod has a tab of its own
+        // called Infantry (Old World Blues' fallout_infantry_folder), and where the tab being deleted is infantry_folder itself.
+        throw new Error(
+          `"${folderKey}" still holds ${n} ${n === 1 ? "technology" : "technologies"} (${listed}), so nothing was deleted. Nova ` +
+          `moves the technologies of a deleted tab only into the base game's Infantry tab (infantry_folder), and ` +
+          (folderKey === RESEARCH_REHOME_FOLDER ? "that is the tab being deleted. " : "this mod's research screen does not have that tab. ") +
+          `Move ${n === 1 ? "it" : "them"} to another tab first, then delete this one.`
+        );
+      }
       let rehomedFiles = 0;
-      try { rehomedFiles = rehomeFolderTechs(modRoot, folderKey, "infantry_folder"); } catch (_) {}
-      let rehomedGridboxes = 0;
-      if (movedTechIds.length) {
+      if (rehomeTo) { try { rehomedFiles = rehomeFolderTechs(modRoot, folderKey, rehomeTo); } catch (_) {} }
+      // …and count the grid boxes it really wrote: this counted every moved tech whatever addGridboxesForNewTechs did, and it
+      // can decline (a folder with no gridbox to anchor on). Its reason goes back with the answer.
+      let rehomedGridboxes = 0, gridboxSkipped = "";
+      if (rehomeTo) {
         try {
-          addGridboxesForNewTechs(modRoot, "infantry_folder", movedTechIds);
-          rehomedGridboxes = movedTechIds.length;
-        } catch (_) {}
+          const g = addGridboxesForNewTechs(modRoot, rehomeTo, movedTechIds) || {};
+          rehomedGridboxes = Number(g.added) || 0;
+          gridboxSkipped = String(g.skipped || g.reason || "");
+        } catch (e) { gridboxSkipped = String((e && e.message) || e); }
       }
       const guiChanged = removeCustomFolderFromTechTreeGui(modRoot, folderKey);
       const defRemoved = removeTechnologyFolderDef(modRoot, folderKey);
@@ -46290,7 +52736,12 @@ ${politicsLines}`;
       // …and the tab sprite create wrote, which otherwise outlived the tab it belonged to.
       let spriteRemoved = false;
       try { spriteRemoved = removeResearchTabSprite(modRoot, folderKey); } catch (_) {}
-      res.json({ ok: true, folderKey, guiChanged, defRemoved, rehomedFiles, rehomedGridboxes, spriteRemoved });
+      // ⛔ #a-deleted-tab-stays-taken — the two facts the page refuses on, as they are after this delete (researchFolderKeysDeclared).
+      let stillDeclared, rehomeFolder = null;
+      try { stillDeclared = researchFolderKeysDeclared(modRoot, resolveHoi4GameRoot()).includes(folderKey); } catch (_) { stillDeclared = undefined; }
+      try { rehomeFolder = researchRehomeFolder(modRoot); } catch (_) { rehomeFolder = null; }
+      res.json({ ok: true, folderKey, guiChanged, defRemoved, rehomedFiles, rehomedTo: rehomeTo, rehomedGridboxes,
+        ...(gridboxSkipped ? { gridboxSkipped } : {}), spriteRemoved, stillDeclared, rehomeFolder });
     } catch (err) {
       res.status(400).json({ error: err.message });
     }
@@ -46453,14 +52904,25 @@ ${politicsLines}`;
   // (the same lister the loc map uses), and a hit inside replace/ WINS, because that is what the game does.
   function findModLocalizationEntry(modRoot, key) {
     if (!modRoot || !key || !/^[\p{L}\p{N}_.:-]+$/u.test(key)) return null; // #loc-key-ascii-only
+    // ⛔ #loc-value-ends-at-the-last-quote — a one-line value is read the way the writers edit it: the line locLineRegExp
+    // matches, to its LAST quote, and the file's LAST copy of the key, the one parseLocalizationFile keeps and the editor
+    // showed. The lazy pattern ended `"Our "friends" # …"` at the first inner quote a comment follows, and took a file's
+    // FIRST copy; it is kept only for a value that runs on past its own line, which no line matcher sees.
+    const lineRe = locLineRegExp(key, "gm");
     const re = new RegExp(`^\\s*${escapeRegExpForIdeaScan(key)}:\\d*\\s*"([\\s\\S]*?)"[ \\t]*(?:#[^\\n]*)?$`, "m");
     let found = null;
     for (const lp of collectEnglishLocalizationYmlFilesUnderMod(modRoot)) {
       let txt = "";
       try { txt = fs.readFileSync(lp, "utf8"); } catch (_) { continue; }
-      const m = re.exec(txt);
-      if (!m) continue;
-      const hit = { file: lp, value: m[1] };
+      // Both patterns name the key literally, so a file that never mentions it is skipped before either scans it: the
+      // second pattern must not double the cost of a miss, which is most files of a big mod for every key a save asks about.
+      if (!txt.includes(key)) continue;
+      let last = null;
+      for (const m of txt.matchAll(lineRe)) last = m;
+      let value = last ? last[0].slice(last[1].length + 1, last[0].length - last[2].length - 1) : null;
+      if (value === null) { const m = re.exec(txt); if (m) value = m[1]; }
+      if (value === null) continue;
+      const hit = { file: lp, value };
       if (isInLocalizationReplaceDir(lp)) return hit; // replace/ beats anything outside it
       found = hit;
     }
@@ -46534,6 +52996,12 @@ ${politicsLines}`;
       const { technologies, equipments, customTabs, modPath, countryTag, countryTechIds, researchPreview, deletions } = req.body;
       const activeRoot = modPath || getActiveRoot();
       checkActiveRootNotGameRoot(activeRoot);
+      // ⛔ #a-copy-needs-the-mod-it-is-copied-over — the country's history writeCountryTechnologies copies in at the end of this save,
+      // refused before the save's first write in a mod whose base mod Nova cannot see
+      if (countryTag && Array.isArray(countryTechIds)) {
+        const hist = findCountryHistoryFile(activeRoot, String(countryTag).trim().toUpperCase());
+        if (hist && !hist.inMod) refuseCopyFromBelow(activeRoot, hist.path, `history/countries/${hist.fileName}`);
+      }
 
       if (customTabs) {
         const customTabsFile = path.join(activeRoot, "editor_custom_tabs.json");
@@ -46826,7 +53294,7 @@ ${politicsLines}`;
         const eqIds = Array.isArray(tech.enableEquipments) ? tech.enableEquipments : [];
         const equipment = eqIds.map((id) => equipMap[id]).filter(Boolean); // ALL of them #write-every-enabled-equipment
         try {
-          persistTechnologySave(activeRoot, tech, equipment, mergedTechs, newIds);
+          persistTechnologySave(activeRoot, tech, equipment, mergedTechs, newIds, countryTag);
           persisted.push(tech.id);
         } catch (e) {
           const done = persisted.length
@@ -47314,9 +53782,15 @@ ${politicsLines}`;
     const spans = [];
     const guarded = [];
     const removed = []; // what the UNCONDITIONAL blocks granted — see #country-tech-save-deletes-unconditional-start-techs
+    // #country-tech-save-rebuilds-the-block — only a `set_technology = {` that is CODE. The pattern also finds one
+    // inside a comment (seven of the base game's country files keep a commented-out block, `#	set_technology = {`)
+    // or a quoted string. writeCountryTechnologies now splices into the blocks found here, and a splice into a
+    // commented-out "block" would write live lines into the comment.
+    const code = maskPdxNonCode(out);
     const re = /\bset_technology\s*=\s*\{/gi;
     let m;
     while ((m = re.exec(out)) !== null) {
+      if (code[m.index] !== out[m.index]) continue;
       const open = out.indexOf("{", m.index);
       const close = open === -1 ? -1 : findMatchingBraceInText(out, open);
       if (open === -1 || close === -1) continue;
@@ -47346,12 +53820,151 @@ ${politicsLines}`;
     };
   }
 
+  // The techs a country history file grants UNCONDITIONALLY: in a depth-zero set_technology before its first date block. Read
+  // exactly as writeCountryTechnologies reads them (the BOM split, the same date-block split, the same stripper), so a caller
+  // can tell before anything is written whether that writer would change the file. #remove-tech-copies-the-base-file
+  function countryHistoryTopLevelTechIds(rawText) {
+    const text = String(rawText || "");
+    const content = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+    const dateM = /(^|\n)[ \t]*\d{4}\.\d{1,2}\.\d{1,2}\s*=\s*\{/.exec(content);
+    const splitIdx = dateM ? dateM.index + (dateM[1] ? dateM[1].length : 0) : content.length;
+    return new Set(stripTopLevelSetTechnologyBlocks(content.slice(0, splitIdx)).removed || []);
+  }
+
+  // The base game's history file for this tag when HOI4 loads it BESIDE the country's file named `fileName`, and what it grants.
+  // writeCountryTechnologies counts those techs as `inherited` (getCountryTechnologies' fromGame) and will not write them, and this
+  // is the same test it makes once a file of that name is the mod's own: history/countries replaced nowhere along the chain, and
+  // the game's file named differently, since a same-named one is the file being replaced. null otherwise, and on any failure, so a
+  // caller deciding from it can only fall back to the writer. #remove-tech-copies-the-base-file
+  //
+  // `techs` is every id it grants, the writer's test. `topLevel` is the ones it grants unconditionally: the rest it grants only in a
+  // dated or DLC-gated block, so at the 1936 start, or for a player without that DLC, the country does not have them, and a note
+  // must not say "it was already there" of one (review 2 of 1.0.8).
+  function countryHistoryGameFileBeside(modRoot, tag, fileName) {
+    try {
+      if (!modRoot || !fileName) return null;
+      if (chainReplacesPath(modRoot, resolveModDependencyRoots(modRoot), "history/countries")) return null;
+      const gameRoot = resolveHoi4GameRoot();
+      const gameFile = gameRoot ? findCountryHistoryFile(gameRoot, tag) : null;
+      if (!gameFile || path.basename(gameFile.path).toLowerCase() === String(fileName).toLowerCase()) return null;
+      const text = fs.readFileSync(gameFile.path, "utf8");
+      return { fileName: gameFile.fileName, techs: parseCountryTechIdsFromHistoryContent(text), topLevel: countryHistoryTopLevelTechIds(text) };
+    } catch (_) { return null; }
+  }
+
+  // #country-tech-save-rebuilds-the-block — splice the head's top-level set_technology blocks to grant exactly
+  // `wantedList`. `spans` are stripTopLevelSetTechnologyBlocks' (offsets into `head`). An entry is what the reader
+  // counts (parseCountryTechIdsFromHistoryContent's pattern, matched in comment-masked text, so a commented-out
+  // `#formation_flying = 1` is never an entry and is never touched). Entries not wanted are cut, wanted ones no block
+  // holds are added before the FIRST block's closing brace, and nothing else in the head moves.
+  function spliceTopLevelTechBlocks(head, spans, wantedList, eol) {
+    const wanted = new Set(wantedList);
+    const code = maskPdxNonCode(head);
+    const present = new Set();
+    const cuts = [];
+    let indent = "";
+    spans.forEach((sp, i) => {
+      const open = code.indexOf("{", sp.start);
+      const close = sp.end - 1;
+      if (open === -1 || open >= close) return;
+      const re = /([A-Za-z0-9_@.\-]+)\s*=\s*[01]/g;
+      const body = code.slice(open + 1, close);
+      let m;
+      while ((m = re.exec(body)) !== null) {
+        const s = open + 1 + m.index;
+        let e = s + m[0].length;
+        while (e < close && !/[\s{}]/.test(code[e])) e += 1; // the rest of the value token, as written
+        if (i === 0) {
+          const ls = head.lastIndexOf("\n", s - 1) + 1;
+          if (ls > open && /^[ \t]*$/.test(head.slice(ls, s))) indent = head.slice(ls, s);
+        }
+        if (wanted.has(m[1])) present.add(m[1]);
+        else cuts.push(s, e);
+      }
+    });
+    const ops = [];
+    for (let i = 0; i < cuts.length; i += 2) ops.push({ at: cuts[i], end: cuts[i + 1] });
+    const add = wantedList.filter((id) => !present.has(id));
+    if (add.length) ops.push({ at: spans[0].end - 1, add });
+    // From the end, so no edit moves an offset an earlier one still needs.
+    ops.sort((a, b) => b.at - a.at);
+    let h = head;
+    for (const op of ops) {
+      h = op.add ? insertTechEntriesBeforeClose(h, op.at, op.add, indent || "\t", eol) : cutTechEntry(h, op.at, op.end);
+    }
+    return h;
+  }
+
+  // Take one `<id> = 1` out of `h` ([s, e)). Alone on its line, the line goes with its line break and its trailing
+  // comment (a note on that tech); sharing its line, only it and the space beside it go.
+  function cutTechEntry(h, s, e) {
+    const ls = h.lastIndexOf("\n", s - 1) + 1;
+    let le = h.indexOf("\n", e);
+    if (le === -1) le = h.length;
+    const before = h.slice(ls, s);
+    const after = h.slice(e, le).replace(/\r$/, "");
+    const onlyNote = /^[ \t]*(#.*)?$/.test(after);
+    if (/^[ \t]*$/.test(before) && onlyNote) {
+      return collapseBlankPairAt(h.slice(0, ls) + h.slice(le === h.length ? le : le + 1), ls);
+    }
+    if (!onlyNote) {
+      let e2 = e;
+      while (e2 < le && (h[e2] === " " || h[e2] === "\t")) e2 += 1;
+      return h.slice(0, s) + h.slice(e2);
+    }
+    let s2 = s;
+    while (s2 > ls && (h[s2 - 1] === " " || h[s2 - 1] === "\t")) s2 -= 1;
+    return h.slice(0, s2) + h.slice(e);
+  }
+
+  // A line was just taken out at `p`. If the lines either side of the gap are both blank, the author had one blank
+  // line on each side of it: keep one.
+  function collapseBlankPairAt(h, p) {
+    if (p < 1 || h[p - 1] !== "\n") return h;
+    const prev = h.slice(h.lastIndexOf("\n", p - 2) + 1, p - 1).replace(/\r$/, "");
+    const nl = h.indexOf("\n", p);
+    if (nl === -1) return h;
+    const next = h.slice(p, nl).replace(/\r$/, "");
+    return /^[ \t]*$/.test(prev) && /^[ \t]*$/.test(next) ? h.slice(0, p) + h.slice(nl + 1) : h;
+  }
+
+  // Write `ids` before the closing brace at `close`: as lines of their own when the brace has its own line, or on the
+  // brace's line, space-separated, when the author wrote the block (or its end) on one line.
+  function insertTechEntriesBeforeClose(h, close, ids, indent, eol) {
+    const ls = h.lastIndexOf("\n", close - 1) + 1;
+    if (/^[ \t]*$/.test(h.slice(ls, close))) {
+      return h.slice(0, ls) + ids.map((id) => `${indent}${id} = 1${eol}`).join("") + h.slice(ls);
+    }
+    let k = close;
+    while (k > ls && (h[k - 1] === " " || h[k - 1] === "\t")) k -= 1;
+    return h.slice(0, k) + " " + ids.map((id) => `${id} = 1`).join(" ") + (k === close ? " " : "") + h.slice(k);
+  }
+
+  // No top-level block yet: a new one after the head's last line of CODE, with a blank line before it. Whatever
+  // followed that line still follows, as it did: the head's own blank lines, and a comment on a line of its own, which
+  // captions the first dated block below it (Millennium Dawn's ARA ends its head with `#Uses default RSs`; 392 of
+  // its 393 country files have no top-level block, so this is where a starting tech added to one of them goes).
+  function appendTopLevelTechBlock(head, ids, eol, hasTail) {
+    const block = "set_technology = {" + eol + ids.map((id) => `\t${id} = 1`).join(eol) + eol + "}";
+    const last = maskPdxNonCode(head).search(/\S\s*$/);
+    if (last === -1) {
+      // No code at all (an empty head, or only comments): after everything.
+      const body = head.replace(/\s+$/, "");
+      if (!body) return block + eol + (hasTail ? eol : "");
+      const ws = head.slice(body.length);
+      return body + eol + eol + block + (ws.indexOf("\n") !== -1 ? ws.replace(/^[ \t]+/, "") : eol);
+    }
+    const nl = head.indexOf("\n", last);
+    if (nl === -1) return head + eol + eol + block + eol;
+    return head.slice(0, nl + 1) + eol + block + eol + head.slice(nl + 1);
+  }
+
   function writeCountryTechnologies(modRoot, tag, techIds) {
     const filePath = ensureCountryHistoryFileInMod(modRoot, tag);
     const rawContent = fs.readFileSync(filePath, "utf8");
     // #tech-save-reformats-whole-history-file-and-drops-bom — SPLIT THE BOM OFF BEFORE TRIMMING.
     //
-    // `String.trim()` removes U+FEFF, and this function trims both halves of the file before reassembling
+    // `String.trim()` removes U+FEFF, and this function trimmed both halves of the file before reassembling
     // them. A no-edit tech save therefore stripped the byte-order mark from 21 of the 33 country history
     // files it rewrote. 333 of vanilla's 355 country history files and 304 of Millennium Dawn's 386 ship one,
     // so dropping it is a change to the file's encoding that nobody asked for.
@@ -47368,9 +53981,7 @@ ${politicsLines}`;
     const dateM = /(^|\n)[ \t]*\d{4}\.\d{1,2}\.\d{1,2}\s*=\s*\{/.exec(content);
     const splitIdx = dateM ? dateM.index + (dateM[1] ? dateM[1].length : 0) : content.length;
     const stripped = stripTopLevelSetTechnologyBlocks(content.slice(0, splitIdx));
-    let head = stripped.text.trim();
     const tailRaw = content.slice(splitIdx);
-    const tail = tailRaw.trim();
 
     // #remove-tech-removes-nothing — the caller hands over the whole list the UI showed, but that list comes
     // from a reader that scans EVERY set_technology block in the file, including the dated ones this function
@@ -47429,34 +54040,37 @@ ${politicsLines}`;
     const unmanaged = [...new Set([...datedTechs, ...inherited])].filter((id) => !headOwned.has(id)).sort();
     if (sorted.length === headOwned.size && sorted.every((id) => headOwned.has(id))) return { unmanaged };
 
-    if (sorted.length) {
-      const first = (stripped.spans || [])[0];
-      const techBlock =
-        "set_technology = {" + (first && first.trail ? first.trail : "") + "\n"
-        + sorted.map((id) => `\t${id} = 1`).join("\n") + "\n}";
-      if (first) {
-        // …and when a real edit DOES land, rewrite the block WHERE THE AUTHOR PUT IT. Stripping every
-        // top-level block and re-appending one at the end of the head moved it out from under the comment
-        // that documents it — 326 of vanilla's 364 country files write `# Starting tech` (or similar) on the
-        // line above, and all 71 of the ones measured ended up with that comment describing whatever
-        // happened to follow it. Later top-level blocks are still folded into this one; a country grants its
-        // unconditional starting techs from one list.
-        let h = content.slice(0, splitIdx);
-        for (let i = stripped.spans.length - 1; i >= 1; i -= 1) {
-          h = h.slice(0, stripped.spans[i].start) + h.slice(stripped.spans[i].end);
-        }
-        head = (h.slice(0, first.start) + techBlock + h.slice(first.end)).replace(/\n{3,}/g, "\n\n").trim();
-      } else {
-        head = head ? `${head}\n\n${techBlock}` : techBlock;
-      }
+    // #country-tech-save-rebuilds-the-block — A REAL EDIT CHANGES THE LINES IT IS ABOUT, AND NO OTHERS.
+    //
+    // This used to rebuild the block from the sorted id list. It wrote the rebuilt block where the first one stood
+    // (326 of vanilla's 364 country files caption it with `# Starting tech` on the line above), but adding one
+    // technology still re-sorted every entry alphabetically, dropped every comment inside the block (the base
+    // game's AOI lost `armored_car1 = 1 #Fiat AB611 entered service in 1933`; 50 of its 364 country files have a
+    // comment there, mostly commented-out techs such as `#formation_flying = 1`), folded later top-level blocks
+    // into the first, and put the whole file through a blank-line collapse and a trim. Country Setup's and
+    // Research's starting technologies and save-batch's countryTechIds all come through here.
+    //
+    // So each top-level block is SPLICED where the author put it: a removed technology's own statement goes (its
+    // line with it, and that line's trailing comment, which is about it; a comment on a line of its own stays), an
+    // added one is written as `<indent><id> = 1` before the first block's closing brace, and the only blank lines
+    // touched are the two a removed line would otherwise leave side by side. Later top-level blocks are spliced
+    // the same way instead of being folded into the first: the base game's Soviet Union keeps its main block,
+    // with Paradox's `#WARNING: Do not just remove techs from here` on its opening line, SECOND, under a smaller
+    // `#Add synthetic refineries tech` block, so folding would have moved the whole list and lost the warning.
+    // A block is created only when the head has none.
+    const eol = content.indexOf("\r\n") !== -1 ? "\r\n" : "\n";
+    const headRaw = content.slice(0, splitIdx);
+    const first = (stripped.spans || [])[0];
+    let head = headRaw;
+    if (first) {
+      head = spliceTopLevelTechBlocks(headRaw, stripped.spans, sorted, eol);
+    } else if (sorted.length) {
+      head = appendTopLevelTechBlock(headRaw, sorted, eol, tailRaw.length > 0);
     }
 
-    const out = (head ? head + (tail ? "\n\n" : "\n") : "") + (tail ? tail + "\n" : "");
     // …and put the BOM back, and go through safeModWrite so the rewrite is recoverable. This was the one
-    // country-history writer still using a raw fs.writeFileSync: it reorganises a whole file (the managed
-    // block is stripped and re-emitted, alphabetised) with no backup to fall back on.
-    // #tech-save-reformats-whole-history-file-and-drops-bom
-    const finalText = bom + out.replace(/\n{3,}/g, "\n\n").trim() + "\n";
+    // country-history writer still using a raw fs.writeFileSync. #tech-save-reformats-whole-history-file-and-drops-bom
+    const finalText = bom + head + tailRaw;
     if (finalText !== rawContent) safeModWrite(filePath, finalText, "country-techs");
 
     // Which techs this call could NOT change, because they are granted inside a dated / DLC-gated block that
@@ -47518,12 +54132,74 @@ ${politicsLines}`;
         }
       }
 
-      // Current mod-only techs for this country (empty if no mod history yet).
+      // The techs this country's history grants today: the mod's own file when it has one, and otherwise the file it inherits
+      // (findCountryHistoryFile answers whichever loads: a base mod's or the base game's). /api/technologies/country-tech-status
+      // reads the same file with the same parser, so this is exactly what the page shows as "starts with this tech".
       let existing = [];
+      let historyText = "";
       const modFile = findCountryHistoryFile(modPath, tag);
       if (modFile) {
-        try { existing = parseCountryTechIdsFromHistoryContent(fs.readFileSync(modFile.path, "utf8")); }
-        catch (_e) { existing = []; }
+        try { historyText = fs.readFileSync(modFile.path, "utf8"); existing = parseCountryTechIdsFromHistoryContent(historyText); }
+        catch (_e) { existing = []; historyText = ""; }
+      }
+      // The base game's own file for the tag, when HOI4 loads it beside this one (the writer's `inherited`); read only when asked.
+      let besideFile;
+      const beside = () => (besideFile !== undefined ? besideFile
+        : (besideFile = modFile ? countryHistoryGameFileBeside(modPath, tag, modFile.fileName) : null));
+      // What the writer cannot change, said of the file the tech is in. `inMod` is whether the mod has its own copy of the
+      // country's history once this click is answered: the writer makes one before it finds that it cannot help.
+      const unmanagedNote = (inMod) => {
+        const outcome = active ? "it was already there and nothing changed" : "it stays granted";
+        const other = modFile && !existing.includes(techId) ? beside() : null;
+        if (other && other.techs.includes(techId)) {
+          const loads = `the base game's "${other.fileName}", which HOI4 loads as well as ${inMod ? "your mod's" : `${tag}'s`} "${modFile.fileName}" because the two are named differently`;
+          const copied = inMod ? "" : " Nothing was copied into your mod.";
+          if (other.topLevel.has(techId)) return `"${techId}" is granted by ${loads} — so ${outcome}.${copied}`;
+          // ⛔ …and not "it was already there" when that file grants it only in a dated or DLC-gated block: at the 1936 start, or for a
+          // player without that DLC, the country does not have it, and an Add still writes nothing (the writer's `inherited`).
+          return `"${techId}" is granted only inside a dated or DLC-gated block of ${loads}`
+            + (active ? ". Nova won't grant at the top level a tech that file already grants, so nothing changed." : " — so it stays granted.")
+            + copied;
+        }
+        const head = `"${techId}" is granted inside a dated or DLC-gated block in ${tag}'s history, which Nova won't rewrite — so ${outcome}.`;
+        if (inMod || !modFile) return `${head} Edit the history file directly to change it.`;
+        // ⛔ …and not "Edit the history file directly": nothing was copied, so the only file there is the inherited one, outside the
+        // mod, in a folder Nova itself will not write to.
+        const src = isPathUnderRoot(modFile.path, resolveHoi4GameRoot()) ? `the base game's "${modFile.fileName}"` : `"${modFile.fileName}" from a mod yours depends on`;
+        return `${head} That history is ${src}: your mod has no copy of it, and Nova made none. To change that block, your mod would need its own copy of the file, which replaces the original entirely.`;
+      };
+      // #remove-tech-copies-the-base-file — A CLICK THAT CHANGES NOTHING DOES NOT COPY THE COUNTRY'S HISTORY INTO THE MOD.
+      //
+      // writeCountryTechnologies starts with ensureCountryHistoryFileInMod, which copies the inherited file into the mod before
+      // the writer finds that there is nothing to change. Measured at 8cb806bb: Remove of a tech the country does not have (the
+      // button was on screen for every tech, #a-hidden-button-is-hidden) put a byte-identical copy of the game's
+      // "GER - Germany.txt" into a mod that held only its descriptor, and the page said "✓ Removed". That copy is a full
+      // override: from then on it hides every change the base game or a base mod makes to the country's history. Add of a tech
+      // the file already grants did the same, and so did either click on a tech it grants only inside a dated or DLC-gated
+      // block, which the writer will not touch; and a remove for a tag with no history anywhere minted an empty one.
+      // /api/history/set-startup has long answered a remove from a country the mod does not own with noop; this caller never
+      // adopted it.
+      //
+      // So while the file is not the mod's own, a click the writer would answer with no change is answered here, with what the
+      // writer would have said, and nothing is written. Removing a tech the file grants at the top level, or adding one it does
+      // not grant, still goes on to the writer, which takes the copy and edits it: that is what the click is for. In the mod's
+      // own file nothing is copied either way, so that goes on to the writer as before.
+      //
+      // …and that includes a tech the base game's own file grants while the country's history is a base mod's file of another name
+      // (the writer's `inherited`, which it never writes): HOI4 loads both. An Add of one copied the base mod's file into the add-on,
+      // whole, for nothing, and the note said "dated or DLC-gated block". countryHistoryGameFileBeside asks what the writer asks.
+      if (!(modFile && modFile.inMod)) {
+        const has = existing.includes(techId);
+        const topLevel = countryHistoryTopLevelTechIds(historyText);
+        const besideHas = !has && !!(beside() && beside().techs.includes(techId));
+        if (active ? (has || besideHas) : !topLevel.has(techId)) {
+          return res.json({
+            ok: true,
+            noop: true,
+            techs: [...new Set(existing)].sort(),
+            ...((has && !topLevel.has(techId)) || besideHas ? { unmanagedTechs: [techId], note: unmanagedNote(false) } : {}),
+          });
+        }
       }
       const set = new Set(existing);
       if (active) set.add(techId); else set.delete(techId);
@@ -47541,9 +54217,11 @@ ${politicsLines}`;
       res.json({
         ok: true,
         techs: [...set].sort(),
+        // …and a remove of a tech the mod's own file does not grant removed nothing: say so, rather than "✓ Removed".
+        ...(!active && !stuck && !existing.includes(techId) ? { noop: true } : {}),
         ...(stuck ? {
           unmanagedTechs: [techId],
-          note: `"${techId}" is granted inside a dated or DLC-gated block in ${tag}'s history, which Nova won't rewrite — so ${active ? "it was already there and nothing changed" : "it stays granted"}. Edit the history file directly to change it.`,
+          note: unmanagedNote(true),
         } : {}),
       });
     } catch (err) {
@@ -47776,6 +54454,7 @@ ${politicsLines}`;
                 globalLocMapMemoryCache = cachedData.map;
                 globalLocMapMemoryFingerprint = currentFingerprint;
                 loadedFromCache = true;
+                noteIconCacheHit(persistentCachePath, modTimes); // #the-cache-forgot-what-it-uses
               }
             } catch (_) {}
           }
@@ -47803,8 +54482,8 @@ ${politicsLines}`;
       report(8, "Resolving icon atlas…");
       // Atlas builds run back-to-back; each gets a monotonic sub-band of 8→90 fed by its file-level
       // progress. The includeDlcs=true map (last) is what /api/ideas/sprite-url uses to resolve event
-      // pictures, idea pictures, and leader portraits — without warming it here, the FIRST
-      // event/character/spirit-picture lookup builds it cold (~20s freeze on the Events tab).
+      // pictures, idea pictures, and leader portraits. It is the includeDlcs=false map of the first step
+      // (#includeDlcs-builds-the-same-map), so that last step finds it built.
       let lastAtlasPct = 8;
       const atlasBand = (lo, hi) => (frac) => {
         const pct = lo + Math.round(Math.min(1, frac) * (hi - lo));
@@ -47814,8 +54493,8 @@ ${politicsLines}`;
       mark("icon_atlas_active");
       try { if (gameRoot && String(gameRoot) !== String(activeRoot)) await getSpriteTextureMapAsync(false, gameRoot, atlasBand(50, 62)); } catch (_) {}
       mark("icon_atlas_vanilla");
-      // The DLC/portrait atlas (event pictures, portraits, idea pictures). Persisted to disk by the
-      // async builder, so this ~20s cold build happens once on first launch, then loads from cache.
+      // The "DLC/portrait atlas" (event pictures, portraits, idea pictures) is the first step's map, already
+      // built: includeDlcs changes nothing in it (#includeDlcs-builds-the-same-map), so this step is a cache hit.
       try { await getSpriteTextureMapAsync(true, activeRoot, atlasBand(62, 90)); } catch (_) {}
       mark("icon_atlas_dlc");
 
@@ -47862,10 +54541,9 @@ ${politicsLines}`;
       // freezing the splash. (A proper fix is to make buildMapModel async/yielding — separate task.)
 
       // Step 6: Filtered sprite lists for the image pickers. Focus/idea/event/decision reuse the
-      // already-warm (includeDlcs=false) sprite map, so they're cheap. We deliberately DON'T warm
-      // "portrait" here: portraits use the includeDlcs=true map, a whole separate ~30s build for a
-      // big mod, and they're only needed by the character/leader picker — let that warm lazily (it
-      // already shows a loading overlay) instead of adding ~30s to every startup.
+      // already-warm (includeDlcs=false) sprite map, so they're cheap. "portrait" is not warmed here:
+      // only the character/leader picker needs it, and it filters lazily. (Its includeDlcs=true map was
+      // once thought a separate ~30s build; it is this same map, #includeDlcs-builds-the-same-map.)
       report(98, "Preparing pickers…");
       await new Promise(resolve => setTimeout(() => {
         try {
@@ -47925,6 +54603,7 @@ ${politicsLines}`;
     _mioCatCache.clear(); _mioAllCache.clear(); variantScanCache.clear();
     _modifierVocabCache.clear(); _buildingModCache.clear(); _usedModifierCache.clear();
     _guiLayoutCache.clear(); _fontFileCache.clear(); _glyphFntCache.clear(); _glyphAtlasCache.clear();
+    _modStartCache.clear();
   });
 
   return app;
@@ -48030,8 +54709,11 @@ module.exports = {
   // exported for tests: #nova-does-not-find-the-game — where the game is, the Game folder setting, and what a change drops
   detectHoi4GameFolder, parseSteamKeyValues, steamLibraryFoldersFromVdf, steamAppInstallDir, xboxGamesFolders,
   regQueryValue, regExportedValue, readRegistryPath, listLocalDrives, cleanPastedGameFolder, networkDriveLetters, networkGameFolderReason,
+  savedGameFolderChoiceProblem,
   setGameFolderChoice, gameFolderReport, applyGameFolderDetection, resetGameFolderCaches, hoi4GameFolderFound,
   resolveHoi4GameRoot, NO_GAME_FOLDER, GAME_FOLDER_CHOICE_FILE,
+  // #a-game-copy-not-in-use-is-still-the-game — every copy of the game the write guards refuse
+  gameFoldersToProtect, isAnyGameFolder, assertPathNotInGameRoot,
   detectModRootFromFocusPath,
   bareModFileName,
   getActiveRoot,
@@ -48064,6 +54746,7 @@ module.exports = {
   // directions on shipped files. A corpus test is the only thing that keeps a third one from appearing.
   describeBraceImbalance,
   bracesAreBalanced,       // exported for tests: a WRITE GUARD on 61 call sites, so it is tested directly
+  braceEditMadeItWorse,    // exported for tests: the guard of the writers that edit a file Paradox may ship a brace short (#a-history-one-brace-short-refuses-every-military-write)
   // exported for tests: the three things this must never stop doing — resolve out of EITHER half of a
   // locMap, leave an unresolvable key exactly as it is, and terminate on a cycle or a long chain. None of
   // those are observable from an endpoint's output alone. #a-reference-to-a-description-never-resolved
@@ -48082,6 +54765,8 @@ module.exports = {
   // so it needs a corpus round trip of its own, not only unit fixtures.
   setLocalizationKeyInPlace,
   locLineRegExp,           // exported for tests: the one matcher all of those sites now share
+  setLocLineValue,         // exported for tests: the one line writer every loc writer goes through (#loc-writer-keeps-the-line)
+  locTextUnchanged,        // exported for tests: "did the page change this text?" (#a-plain-save-writes-no-localisation)
   collectIdeaBlocksFromText, // exported for tests: the idea/spirit picture token must survive the scan
   // exported for tests: drops the ideas catalogue's IN-MEMORY cache without touching the disk cache.
   // clearIdeasCatalogCache() deletes both, which makes it useless for proving that a stale-schema file on
@@ -48100,6 +54785,16 @@ module.exports = {
   resolveSharedFocuses,           // exported for tests: cross-file shared-focus sub-tree resolution
   setSharedFocusConnection,       // exported for tests: enable/disable a shared_focus connection
   listAvailableSharedGroups,      // exported for tests: shared groups available to link
+  // exported for tests and the focus-tree writers (#a-shared-tree-the-game-hides, #generic-tree-list):
+  judgeAllowBranch, buildAllowBranchIndex, buildSharedFocusModel, sharedRootPlacedRelativeTo, indexSharedFocusDefs,
+  novaCountryCopyMarker, readNovaCountryCopyMarker, countryBlockTagSet, focusTreeOwnFocusesAndLinks, focusTreeOwnFocusIds,
+  focusTreeScoreCandidates, focusFileReadOnlyReason, focusReadOnlyDependencyReason, dropFocusTreeCaches,
+  focusTreeCacheKeys, FOCUS_CACHE_MODS, keptString,   // exported for tests: #a-focus-cache-keeps-every-mod
+  // exported for tests (#a-country-gets-its-own-tree, S4-S8):
+  buildCountryTreeCopy, findFocusTreeBlock, novaTreeCopyMarker, novaTreeCountryBlock, buildTreeCopyLocFile, isNovaNamesFile, TREE_COPY_FOCUS_REF_KEYS,
+  setFocusTreeCountryBlock, historyFocusCompletions, focusFileDefinedIds, treeRefVerdictFor, treeRefPlace,
+  // exported for tests (#a-dated-start-block-is-the-start, #a-note-reads-as-the-game-shows-it, #a-removed-link-takes-its-caption):
+  historyDateKey, historyStartState, plainLocWords, plainCountryName, captionStartAbove, COMMENTED_OUT_SCRIPT_RE, treeRefWhen, bookmarkDates, countryNamesShown, unquotePdxKeys,
   parseContinuousFocusPalettes, // exported for tests: continuous-focus palette parsing
   cfSetPalettePosition,         // exported for tests: surgical panel-position move
   cfUpsertFocus,                // exported for tests: add/edit a continuous focus (preserves un-modeled fields)
@@ -48123,7 +54818,11 @@ module.exports = {
   removeIdeaLocalizationLines,       // exported for tests: idea/spirit delete loc cleanup (version-optional)
   removeEventLocalizationLines,      // exported for tests: event delete loc cleanup (version-optional)
   removeExactKeyLocalizationLines,   // exported for tests: decision/character delete loc cleanup (version-optional)
+  moveModLocKeys,                    // exported for tests: a rename's keys in one pass, one backup per file (#a-rename-takes-one-backup-per-file)
+  collectEnglishLocalizationYmlFilesUnderMod,      // exported for tests: a mod's English files, those directly in localisation/ too
+  collectEnglishLocalizationYmlFilesUnderModAsync, // …and the start-up warm's twin (#english-text-sitting-in-localisation-is-read)
   getLocalizationMap,                // exported for tests: TTL+epoch loc-name cache (folder-name freshness)
+  layeredLocValuesFor,               // exported for tests: answers what getLocalizationMap does for a few keys (#spirit-open-rebuilds-the-whole-loc-map)
   modOwnLocKeys,                     // exported for tests: its per-file key cache must see a same-size write (#a-same-size-write-reads-stale)
   getCountryLocNames,                // exported for tests: a fresh read must see a same-tick write (#a-same-tick-write-keeps-its-stamp)
   regionNamesNovaDerive,             // exported for tests: which record-less region names are Nova's (#a-region-name-nova-wrote-before-the-record)
@@ -48143,6 +54842,11 @@ module.exports = {
   spriteOriginalCaseMap,             // exported for tests: lowercase->original-case sprite names (icon picker)
   _depSpriteMapCache,                // exported for tests: in-memory dep sprite cache (clear to force disk read)
   ICON_CACHE_DIR,                    // exported for tests: on-disk sprite/icon cache dir (locate a cache file)
+  // exported for tests: #the-cache-forgot-what-it-uses — the launch's prune, the note every validated hit makes, and where a
+  // converted picture is kept (so a test can put one there and ask for it the way a page does)
+  pruneIconCache,
+  noteIconCacheHit,
+  getDdsCacheFilePath,
   splitTopLevelPdxStatements,
   reindentPdxStatement,
   extractPreservedEventBody,
@@ -48150,8 +54854,10 @@ module.exports = {
   pdxAmountValue,
   mergePreservedCharacterBlock,
   mergePreservedEquipmentBlock,
+  spliceEquipmentBlockEdits,
   buildMinimalCountryIdeaBlock,
   mergePictureIntoIdeaBlock,
+  ideaPictureTokenOf,                // exported for tests: the one reader of an idea's picture line (#idea-picture-trailing-blank)
   getBaseModTechnologies,
   scanTechsInFolder,
   relayoutCustomFolderTechFiles,

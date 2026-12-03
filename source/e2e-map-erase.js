@@ -25,6 +25,12 @@ function bmp24(width, height, pixelFn) {
   return buf;
 }
 const STRIPE_COL = [[200, 0, 0], [0, 200, 0], [0, 0, 200], [200, 200, 0]];
+// ⛔ #a-coast-is-asked-of-the-map — a sea province 5 in a band under provinces 2 and 3 only (x 20..43, below row 16), so the two
+// provinces definition.csv calls coastal really touch the sea, and 1 and 4 (inland) do not. Erase asks the map, not that
+// column, whether land it turns to sea is on the coast: on four land stripes and no sea at all, every erase was refused.
+// The sea is in the one region (a sea region beside it would take the new sea at Save, and the region file is pinned below).
+const SEA_COL = [20, 60, 180];
+const seaAt = (x, y) => y >= 16 && x >= 20 && x < 44;
 const provAtX = (x) => Math.floor(x / 16) + 1;
 const mk = (p, c) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, c); };
 
@@ -33,13 +39,14 @@ function buildMod() {
   mk(path.join(mod, "descriptor.mod"),
     'name="Nova Erase E2E"\nreplace_path="history/states"\nreplace_path="history/countries"\nreplace_path="map"\n' +
     'replace_path="map/strategicregions"\nreplace_path="map/supplyareas"\nreplace_path="common/countries"\n');
-  mk(path.join(mod, "map", "provinces.bmp"), bmp24(64, 16, (x) => STRIPE_COL[provAtX(x) - 1]));
+  mk(path.join(mod, "map", "provinces.bmp"), bmp24(64, 24, (x, y) => (seaAt(x, y) ? SEA_COL : STRIPE_COL[provAtX(x) - 1])));
   mk(path.join(mod, "map", "definition.csv"), [
     "0;0;0;0;land;false;unknown;0;",
     "1;200;0;0;land;false;plains;3;",
     "2;0;200;0;land;true;plains;3;",
     "3;0;0;200;land;true;plains;3;",
     "4;200;200;0;land;false;plains;3;",
+    "5;20;60;180;sea;false;ocean;0;",
   ].join("\r\n") + "\r\n");
   // One valid row, NOT empty: an empty buildings.txt is a wiki-documented HOI4 crash and now FATAL-gated,
   // and the row keeps the anchor checker reading OUR file instead of vanilla's. Position (8, 8) lands
@@ -49,7 +56,7 @@ function buildMod() {
   mk(path.join(mod, "history", "states", "1-Alpha.txt"), st(1, "Alpha", "1 2", "AAA"));
   mk(path.join(mod, "history", "states", "2-Beta.txt"), st(2, "Beta", "3", "BBB"));
   mk(path.join(mod, "history", "states", "3-Gamma.txt"), st(3, "Gamma", "4", "CCC"));
-  mk(path.join(mod, "map", "strategicregions", "r.txt"), 'strategic_region={\n\tid=1\n\tname="REGION_1"\n\tprovinces={ 1 2 3 4 }\n\tweather={}\n}\n');
+  mk(path.join(mod, "map", "strategicregions", "r.txt"), 'strategic_region={\n\tid=1\n\tname="REGION_1"\n\tprovinces={ 1 2 3 4 5 }\n\tweather={}\n}\n');
   return mod;
 }
 
@@ -155,8 +162,13 @@ const provincesOf = (mod, file) => { const m = /provinces\s*=\s*\{([^}]*)\}/.exe
       const errorRules = (res) => new Set(((res && res.problems) || []).filter((p) => p.severity === "error").map((p) => p.rule));
       const had = errorRules(before);
       const added = [...errorRules(v)].filter((r) => !had.has(r)).sort();
-      const expected = ["coastal_no_port", "state_id_gap"];
-      ok("the erase adds exactly its known effects: after minus before = {coastal_no_port, state_id_gap}", !!(v && v.ok) && JSON.stringify(added) === JSON.stringify(expected),
+      // (#a-coast-is-asked-of-the-map: the fixture's sea makes 2 and 3 coastal-without-a-port before the first click, so at the rule
+      // level the erase adds only the gap, and coastal_no_port is pinned by its provinces: exactly 2 and 3 before, exactly 1 and 4 after.)
+      const cnpOf = (res) => { const row = ((res && res.problems) || []).find((p) => p.rule === "coastal_no_port"); return row ? (row.provinces || []).slice().sort((a, b) => a - b) : null; };
+      ok("coastal_no_port names exactly provinces 2 and 3 before the erase, and exactly 1 and 4 after it",
+        JSON.stringify(cnpOf(before)) === "[2,3]" && JSON.stringify(cnpOf(v)) === "[1,4]", { before: cnpOf(before), after: cnpOf(v) });
+      const expected = ["state_id_gap"];
+      ok("the erase adds exactly its known effects: after minus before = {state_id_gap} (coastal_no_port was there already, on 2 and 3)", !!(v && v.ok) && JSON.stringify(added) === JSON.stringify(expected),
         { expected, added, missing: expected.filter((r) => !added.includes(r)),
           extra: ((v && v.problems) || []).filter((p) => p.severity === "error" && !had.has(p.rule) && !expected.includes(p.rule)).map((p) => ({ rule: p.rule, message: String(p.message || "").slice(0, 240) })) });
     }

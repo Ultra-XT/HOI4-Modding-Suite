@@ -43,8 +43,10 @@ function lift(name) {
 }
 
 console.log("\n[the real function] lifted out of app.js");
-const parts = ["findMatchingBrace", "cleanupReferencesInBlock"].map(lift);
-rec("both helpers were found", parts.every(Boolean), parts.map((p) => !!p));
+// cleanupReferencesInBlock finds its sections with findFocusSections (#second-section-on-one-line), which masks
+// comments first.
+const parts = ["findMatchingBrace", "maskPdxComments", "findFocusSections", "cleanupReferencesInBlock"].map(lift);
+rec("every helper was found", parts.every(Boolean), parts.map((p) => !!p));
 let cleanup = null;
 if (parts.every(Boolean)) {
   try {
@@ -127,6 +129,100 @@ console.log("\n[CONTROL] the old behaviour is intact");
   ].join("\n");
   const out = rename(block, "alpha", "alpha_renamed");
   rec("prerequisite / mutually_exclusive / relative_position_id still follow", stale(out, "alpha") === 0, out);
+}
+
+console.log("\n[THE BUG, inline] an entry with another entry after it on the same line");
+{
+  // #rename-misses-an-inline-alternative — the rename matched an entry only when a newline or `}` followed it,
+  // `(?=\s*(\n|\r|\}))`, so the FIRST of two alternatives written on one line kept the old id. vanilla's
+  // afghanistan.txt, AFG_modern_economy:  prerequisite = { focus = AFG_iron_mines focus = AFG_chromite_mines }
+  // The delete half of the same function already handled this form (#focus-delete-leaves-inline-prereq).
+  const block = [
+    "\tfocus = {",
+    "\t\tid = beta",
+    "\t\tprerequisite = { focus = alpha focus = beta2 }",
+    "\t\tmutually_exclusive = { focus = alpha focus = gamma }",
+    "\t}",
+  ].join("\n");
+  const out = rename(block, "alpha", "alpha_renamed");
+  rec("the first of two alternatives follows the rename", stale(out, "alpha") === 0, out);
+  rec("…in prerequisite and mutually_exclusive alike, once each", (out.match(/focus = alpha_renamed\b/g) || []).length === 2, out);
+  rec("…and the entries beside it are untouched", /focus = beta2 \}/.test(out) && /focus = gamma \}/.test(out), out);
+  const last = rename("\tfocus = {\n\t\tid = beta\n\t\tprerequisite = { focus = beta2 focus = alpha }\n\t}", "alpha", "alpha_renamed");
+  rec("CONTROL: the last entry still follows, as it always did", /focus = beta2 focus = alpha_renamed \}/.test(last), last);
+  const noted = rename("\tfocus = {\n\t\tid = beta\n\t\tprerequisite = {\n\t\t\tfocus = alpha # the old route\n\t\t}\n\t}", "alpha", "alpha_renamed");
+  rec("an entry with a comment after it follows too, and the comment stays", /focus = alpha_renamed # the old route/.test(noted), noted);
+  const longer = rename("\tfocus = {\n\t\tid = beta\n\t\tprerequisite = { focus = alpha_two focus = alpha.b focus = alpha }\n\t}", "alpha", "alpha_renamed");
+  rec("a longer id that starts with the old one is untouched, whatever character continues it",
+    /focus = alpha_two focus = alpha\.b focus = alpha_renamed \}/.test(longer), longer);
+}
+
+console.log("\n[RUN] every inline entry of every installed tree, renamed one id at a time");
+{
+  // DERIVED: every installed corpus, the same scan test-focus-prereq-and-or.js uses.
+  const roots = { vanilla: "D:/SteamLibrary/steamapps/common/Hearts of Iron IV" };
+  const WS = "D:/SteamLibrary/steamapps/workshop/content/394360";
+  try {
+    for (const d of fs.readdirSync(WS)) if (fs.existsSync(path.join(WS, d, "common", "national_focus"))) roots["ws/" + d] = path.join(WS, d);
+  } catch (_) { /* no workshop */ }
+  // Comments blanked in place (length kept) to find the LIVE sections and entries; the rename runs on the raw
+  // text, comments and all, and each section goes in as the one section of a focus block, as the save hands it over.
+  const live = (t) => t.replace(/"[^"]*"|#[^\r\n]*/g, (s) => (s[0] === '"' ? s : s.replace(/[^\r\n]/g, " ")));
+  const SECTION = /(^|[^A-Za-z0-9_])(prerequisites?|mutually_exclusive)\s*=\s*\{[^{}]*\}/g;
+  const entries = (text) => [...text.matchAll(/\bfocus\s*=\s*([A-Za-z0-9_.:-]+)/g)];
+  let total = 0, blind = 0, sections = 0, renamed = 0, files = 0, misses = 0;
+  const bad = [];
+  for (const [label, root] of Object.entries(roots)) {
+    const dir = path.join(root, "common", "national_focus");
+    let list = [];
+    try { list = fs.readdirSync(dir).filter((f) => /\.txt$/i.test(f)); } catch (_) { continue; }
+    let corpusTotal = 0, corpusBlind = 0;
+    for (const f of list) {
+      let raw = "";
+      try { raw = fs.readFileSync(path.join(dir, f), "utf8"); } catch (_) { continue; }
+      files++;
+      const code = live(raw);
+      for (const m of code.matchAll(SECTION)) {
+        const start = m.index + m[1].length, end = m.index + m[0].length;
+        const sectionRaw = raw.slice(start, end);
+        const found = entries(code.slice(start, end));
+        if (!found.length) continue;
+        let blindHere = 0;
+        for (const e of found) {
+          corpusTotal++;
+          // the old pattern's blind spot: NOT followed by blanks and then a newline or the closing `}`
+          if (!/^\s*(\n|\r|\})/.test(sectionRaw.slice(e.index + e[0].length))) blindHere++;
+        }
+        corpusBlind += blindHere;
+        // Where every entry is followed by a newline or `}`, the old pattern and the new one match the same text, so
+        // a difference can only show in a section holding at least one blind-spot entry: every id in those is renamed.
+        if (!blindHere) continue;
+        sections++;
+        for (const id of new Set(found.map((e) => e[1]))) {
+          const out = cleanup(`\tfocus = {\n\t\tid = nova_probe_focus\n\t\t${sectionRaw}\n\t}`, new Set(), new Map([[id, `${id}__rn`]]));
+          const after = entries(live(out)).map((e) => e[1]).filter((x) => x !== "nova_probe_focus");
+          const want = found.map((e) => (e[1] === id ? `${id}__rn` : e[1]));
+          renamed++;
+          if (JSON.stringify(after) !== JSON.stringify(want)) {
+            misses++;
+            if (bad.length < 6) bad.push(`${label}/${f}: ${id} in ${sectionRaw.slice(0, 120)}`);
+          }
+        }
+      }
+    }
+    total += corpusTotal;
+    blind += corpusBlind;
+    if (corpusTotal) console.log(`     ${label}: ${corpusTotal} entries, ${corpusBlind} with another entry or a comment after them on the line`);
+  }
+  if (!files) {
+    console.log("     SKIPPED — no installed corpus");
+    rec("the corpus section is skipped only because the games are absent", true, "skipped");
+  } else {
+    console.log(`     ${total} entries in ${files} files, ${blind} of them the kind the old pattern could not rename, in ${sections} sections; every id in those renamed, ${renamed} renames`);
+    // ⭐ CONTROL: the entries this is about really are in the corpus, so a clean run below means something.
+    rec("CONTROL: over a thousand entries have another entry or a comment after them", blind > 1000, blind);
+    rec("⭐ RUN: renaming any id renames every entry naming it, and only those", misses === 0, { misses, examples: bad });
+  }
 }
 
 console.log("\n[CONTROL] a DELETE must not quietly loosen a gate");

@@ -264,6 +264,60 @@ for (const [label, chain] of [["g1", [["CCC", "BBB"], ["BBB", "AAA"]]], ["g2", [
   rec(`(${label}) ⭐⭐ every country that owns a state in the world written has a capital line`, capless.length === 0, { capless, capitals: model.capitals });
 }
 
+console.log("\n=== (h) …and the mod's folder MOVED after the removal: the removal is found again by its stub, so it stays removed ===");
+{
+  // ⛔ #a-removed-country-follows-its-mod — the archive is kept under the mod's PATH (removedCountriesDir), so at the new path the list
+  // this pass reads was [] and the keep pass handed CCC the nearest state, as (a) describes. Its stub travels with the mod.
+  const w = world("h", { shape: "inland", ccRegionless: true });
+  const before = blankedMod(w, "h");
+  const del = md.deleteCountry({ modRoot: before, gameRoot: w.base, dependencyRoots: [], tag: "CCC", reassignTo: "" });
+  const mod = path.join(SANDBOX, "moved", "mod-h");
+  fs.mkdirSync(path.dirname(mod), { recursive: true });
+  fs.renameSync(before, mod);   // a scratch fixture of this test's own
+  const roots = { modRoot: mod, gameRoot: w.base, dependencyRoots: [] };
+  const stubPath = path.join(mod, "history", "countries", "CCC - X.txt");
+  rec("the fixture: CCC removed, then the mod's folder moved, its archive left under the old path's key", del.ok === true && fs.existsSync(stubPath)
+    && fs.existsSync(path.join(md.removedCountriesDir(before), "CCC.json")) && !fs.existsSync(md.removedCountriesDir(mod)), del);
+  rec("⭐⭐ the restorable list at the new path names CCC", md.listRemovedCountries({ modRoot: mod }).some((r) => r.tag === "CCC"), md.listRemovedCountries({ modRoot: mod }));
+  const stub = fs.readFileSync(stubPath);
+  const r = md.generateLand({ ...roots, count: seaRegionCount(mod, w), seed: 3, provincesPerState: 6 });
+  rec("generate land ran", r.changed === true && r.createdStates > 4, { error: r.error, states: r.createdStates });
+  const ccc = statesOn(mod).filter((s) => s.owner === "CCC");
+  rec("⭐⭐⭐ the removed country owns no state in the world built over the moved mod", ccc.length === 0, ccc.map((s) => s.id));
+  rec("⭐⭐ …nor is it reported as kept", !((r.countries || {}).kept || []).some((k) => k.tag === "CCC"), r.countries);
+  rec("⭐⭐⭐ …and its \"intentionally empty\" stub is byte-identical", Buffer.compare(stub, fs.readFileSync(stubPath)) === 0, fs.readFileSync(stubPath, "utf8").split(/\r?\n/)[0]);
+}
+
+console.log("\n=== (i) …and a COPY restored the removed country, the copy then put in the original's place: it stands, so it is given land ===");
+{
+  // ⛔ #a-removed-country-follows-its-mod — a Restore made through a removal found again leaves the archive in the store of the folder the
+  // removal was made in. With the copy back in that folder, the list this pass reads named CCC although it stands again, and the keep pass
+  // gave it no state while its capital line named one another country was given (removalRestoredElsewhere).
+  const w = world("i", { shape: "inland", ccRegionless: true });
+  const control = blankedMod(w, "i-never-removed");
+  const rc = md.generateLand({ modRoot: control, gameRoot: w.base, dependencyRoots: [], count: seaRegionCount(control, w), seed: 3, provincesPerState: 6 });
+  // the capital line that loads: the mod's own CCC file, or the one below it (the mod replaces no history/countries)
+  const capitalOf = (mod) => { let t = ""; for (const root of [mod, w.base]) { try { t = fs.readFileSync(path.join(root, "history", "countries", "CCC - X.txt"), "utf8"); break; } catch (_) { t = ""; } } if (t.charCodeAt(0) === 0xfeff) t = t.slice(1); const m = /^capital = (\d+)/m.exec(t); return m ? +m[1] : null; };
+  const cccControl = statesOn(control).filter((s) => s.owner === "CCC");
+  rec("CONTROL: over the same world with nothing removed, generate land gives CCC a state, and its capital line names one of its own",
+    rc.changed === true && cccControl.length > 0 && cccControl.some((s) => s.id === capitalOf(control)), { error: rc.error, ccc: cccControl.map((s) => s.id), capital: capitalOf(control) });
+  const mod = blankedMod(w, "i");
+  const del = md.deleteCountry({ modRoot: mod, gameRoot: w.base, dependencyRoots: [], tag: "CCC", reassignTo: "" });
+  const copy = path.join(SANDBOX, "mod-i-copy");
+  fs.cpSync(mod, copy, { recursive: true });
+  const res = md.restoreCountry({ modRoot: copy, gameRoot: w.base, dependencyRoots: [], tag: "CCC" });
+  fs.renameSync(mod, path.join(SANDBOX, "mod-i-original"));   // the original kept under another name (scratch fixtures of this test's own)
+  fs.renameSync(copy, mod);                                    // and the copy put in its place
+  rec("the fixture: CCC removed, a copy restored it, the copy is in the original's place, and that folder's store still holds the archive",
+    del.ok === true && res.ok === true && !!res.foundElsewhere && fs.existsSync(path.join(md.removedCountriesDir(mod), "CCC.json")), { del, res });
+  rec("⭐⭐⭐ the restorable list there does not name CCC", !md.listRemovedCountries({ modRoot: mod }).some((x) => x.tag === "CCC"), md.listRemovedCountries({ modRoot: mod }));
+  const r = md.generateLand({ modRoot: mod, gameRoot: w.base, dependencyRoots: [], count: seaRegionCount(mod, w), seed: 3, provincesPerState: 6 });
+  rec("generate land ran", r.changed === true && r.createdStates > 4, { error: r.error, states: r.createdStates });
+  const ccc = statesOn(mod).filter((s) => s.owner === "CCC");
+  rec("⭐⭐⭐ the country that stands again is given land, as where nothing was removed", ccc.length === cccControl.length, { ccc: ccc.map((s) => s.id), control: cccControl.map((s) => s.id) });
+  rec("⭐⭐ …and its capital line names a state of its own", ccc.some((s) => s.id === capitalOf(mod)), { capital: capitalOf(mod), ccc: ccc.map((s) => s.id) });
+}
+
 try { fs.rmSync(SANDBOX, { recursive: true, force: true }); } catch (_) {}   // scratch fixtures only — never a mod directory (⛔ CLAUDE.md #1)
 console.log("\n" + (fails.length ? "FAILED " + fails.length + " of " + checks : "PASSED " + checks + " checks"));
 if (fails.length) { for (const f of fails) console.log("  - " + f); process.exit(1); }

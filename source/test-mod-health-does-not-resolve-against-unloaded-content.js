@@ -52,6 +52,12 @@ fs.writeFileSync(path.join(BASE, "common", "characters", "probe_chars.txt"),
   "\t\t}\n\t}\n}\n", "utf8");
 fs.writeFileSync(path.join(BASE, "common", "units", "equipment", "probe_equip.txt"),
   "equipments = {\n\tprobe_base_equipment = {\n\t\tyear = 1936\n\t}\n}\n", "utf8");
+// #a-replace-path-is-named-by-the-descriptor-that-declares-it (LB-3) — a stand-in base mod, for an add-on whose rows come from the BASE
+// MOD's replace_path. Its lines reach buildModIndex as server.js passes them: in the chain's list (vanillaReplacedFolders) only.
+const DEP = path.join(ROOT, "fake_base_mod");
+fs.mkdirSync(path.join(DEP, "events"), { recursive: true });
+fs.writeFileSync(path.join(DEP, "descriptor.mod"),
+  "version=\"1\"\nname=\"Probe Base Mod\"\nreplace_path=\"common/ideas\"\nreplace_path=\"events\"\nsupported_version=\"1.19.*\"\n", "utf8");
 
 let seq = 0;
 const mkMod = (replacePaths, idea) => {
@@ -203,6 +209,52 @@ try {
     const nsMsg = String((after[0] && after[0].message) || "");
     ok(/replace_path/.test(nsMsg), "…and the message says the declaration was unloaded, not missing", nsMsg.slice(0, 260));
     ok(!/no "add_namespace/.test(nsMsg), "…rather than claiming nothing declares it", nsMsg.slice(0, 260));
+
+    // ⭐ #a-replace-path-is-named-by-the-descriptor-that-declares-it (LB-3) — over a base mod whose replace_path = "events" unloaded the
+    // declaration, the row named "this mod's descriptor", which has no such line
+    const nsOver = (own) => (buildModIndex(mkEventMod(own), {
+      vanillaRoot: BASE, dependencyRoots: [DEP], vanillaReplacedFolders: own.concat(["events"]), dependencyReplacedFolders: own,
+    }).problems || []).filter((p) => p.rule === "event_namespace_undeclared");
+    const viaBase = nsOver([]), viaOwn = nsOver(["events"]), viaOther = nsOver(["common/units/equipment"]);
+    const baseMsg = String((viaBase[0] && viaBase[0].message) || ""), ownMsg = String((viaOwn[0] && viaOwn[0].message) || "");
+    const otherMsg = String((viaOther[0] && viaOther[0].message) || "");
+    ok(viaBase.length === 1 && /— but a mod this one is built on declares a replace_path over the folder that declaration lives in/.test(baseMsg)
+      && !/this mod's descriptor/.test(baseMsg), "⭐ an add-on with no replace_path of its own is told the line is a base mod's", baseMsg.slice(0, 320));
+    ok(viaOther.length === 1 && /— but a mod this one is built on declares a replace_path/.test(otherMsg) && !/this mod's descriptor/.test(otherMsg),
+      "⭐ …and so is one whose own replace_path is for another folder (a namespace lives in events/ alone)", otherMsg.slice(0, 320));
+    ok(viaOwn.length === 1 && /— but this mod's descriptor declares a replace_path/.test(ownMsg),
+      "CONTROL: …and one replacing events/ itself is told the line is its own", ownMsg.slice(0, 320));
+  }
+
+  console.log("\n-- ⭐⭐ WHOSE replace_path: an add-on is never told to drop a line its descriptor does not have (LB-3) --");
+  {
+    // An add-on over Millennium Dawn got 160 rows saying "this mod's descriptor declares a replace_path … or drop that replace_path":
+    // the line is Millennium Dawn's. The id sets cannot say whose line unloaded an id, but this mod's own list says whose it may be.
+    const over = (own) => {
+      const dir = mkMod(own, "probe_base_idea");
+      return (buildModIndex(dir, {
+        vanillaRoot: BASE, dependencyRoots: [DEP], vanillaReplacedFolders: own.concat(["common/ideas"]), dependencyReplacedFolders: own,
+      }).problems || []).filter((p) => p.rule === "broken_reference");
+    };
+    const b = over([]);
+    const msg = String((b[0] && b[0].message) || "");
+    ok(b.length === 1 && /, but a mod this one is built on declares a replace_path over the folder it lives in, so the game never loads it and the add_ideas silently does nothing\. Define your own "probe_base_idea"\.$/.test(msg),
+      "⭐⭐ no replace_path of its own: the row names a base mod's line, and asks only for its own definition", msg.slice(0, 320));
+    ok(!/this mod's descriptor declares|drop that replace_path|dropping it/.test(msg), "⭐⭐ …and never tells it to drop one", msg.slice(0, 320));
+    ok(b[0] && b[0].autoFix === false, "…and still offers no one-click fix", b.map((p) => p.autoFix));
+
+    const e = over(["common/units/equipment"]);
+    const eMsg = String((e[0] && e[0].message) || "");
+    ok(e.length === 1 && /, but a replace_path over the folder it lives in, in this mod's descriptor\.mod or in a mod it is built on, means the game never loads it/.test(eMsg)
+      && /Define your own "probe_base_idea"; if that replace_path is this mod's own, dropping it also works\.$/.test(eMsg),
+      "⭐ a replace_path of its own as well: the row says it is one or the other, and offers the drop only for its own", eMsg.slice(0, 320));
+
+    // CONTROL: with no base mod the line can only be its own, worded as it always was
+    const rp = ["common/ideas"];
+    const own = brokenRefs(mkMod(rp, "probe_base_idea"), rp);
+    const oMsg = String((own[0] && own[0].message) || "");
+    ok(own.length === 1 && /, but this mod's descriptor declares a replace_path over the folder it lives in, so the game never loads it/.test(oMsg)
+      && /Define your own "probe_base_idea", or drop that replace_path\.$/.test(oMsg), "CONTROL: a mod with no base mod is told the line is its own, and may drop it", oMsg.slice(0, 320));
   }
 
   console.log("\n-- the caller really does pass these, or the fix is inert in the app --");

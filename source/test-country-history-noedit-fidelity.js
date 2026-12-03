@@ -185,7 +185,7 @@ function controlApp(label, pairs) {
   for (const [from, to] of pairs) {
     if (!out.includes(from)) return { error: "anchor missing: " + from.slice(0, 70) };
     if (out.split(from).length !== 2) return { error: "anchor not unique: " + from.slice(0, 70) };
-    out = out.replace(from, to);
+    out = out.replace(from, () => to);
   }
   const p = path.join(__dirname, `.ctl-${process.pid}-${label}.js`);
   fs.writeFileSync(p, out, "utf8");
@@ -356,19 +356,50 @@ async function noEditRun(api, dir) {
     // -------------------------------------------------------------------------------------------
     // Back-outs. One fix at a time, each re-running the check it is supposed to make pass.
     // -------------------------------------------------------------------------------------------
+    // #save-details-says-politics-was-not-saved-when-nobody-touched-it — a details save now compares politics and
+    // popularity with what the page was shown before anything else looks at them, so a no-edit save never reaches the
+    // politics and popularity guards below. The controls for those guards back that comparison out as well, to show
+    // each guard still holds the line behind it; backed out alone, the comparison leaves those guards to hold it.
+    const UNGATE = [
+      ["    if (details.politics && politicsEdited(details.politics)) {", "    if (details.politics) {"],
+      ["    if (details.popularities && popularitiesEdited(details.popularities)) {", "    if (details.popularities) {"],
+    ];
     const CONTROLS = [
       {
+        label: "page",
+        why: "back out the comparison with what the page was shown, alone",
+        pairs: UNGATE,
+        check: (m) => m.length === 0,
+        say: "…and still NO file moves: the guards behind the comparison hold a no-edit save by themselves",
+      },
+      // #country-tech-save-rebuilds-the-block — the writer now SPLICES the block (test-a-starting-tech-edit-changes-only-its-own-line.js),
+      // and a splice that grants the same techs changes nothing by itself. So the early return is a second line of defence:
+      // backed out alone, nothing moves, and only with the old rebuild back as well does a no-edit save move the file again.
+      {
         label: "noop",
-        why: "back out the unchanged-grants early return",
+        why: "back out the unchanged-grants early return alone",
         pairs: [["    if (sorted.length === headOwned.size && sorted.every((id) => headOwned.has(id))) return { unmanaged };",
           "    if (false) return { unmanaged };"]],
+        check: (m) => m.length === 0,
+        say: "…and still NO file moves: the splice by itself writes nothing on a no-edit save",
+      },
+      {
+        label: "noop-rebuild",
+        why: "back out the early return AND the splice (rebuild the block from the sorted list, as before)",
+        pairs: [["    if (sorted.length === headOwned.size && sorted.every((id) => headOwned.has(id))) return { unmanaged };",
+          "    if (false) return { unmanaged };"],
+        ["      head = spliceTopLevelTechBlocks(headRaw, stripped.spans, sorted, eol);",
+          "      head = (() => { let h = headRaw; for (let i = stripped.spans.length - 1; i >= 1; i -= 1) h = h.slice(0, stripped.spans[i].start) + h.slice(stripped.spans[i].end);"
+          + " const techBlock = \"set_technology = {\" + (first.trail || \"\") + \"\\n\" + sorted.map((id) => `\\t${id} = 1`).join(\"\\n\") + \"\\n}\";"
+          + " return (h.slice(0, first.start) + techBlock + h.slice(first.end)).replace(/\\n{3,}/g, \"\\n\\n\"); })();"]],
         check: (m) => m.includes("WARN"),
         note: "a no-edit tech save rewrites the file again",
       },
       {
         label: "inplace",
-        why: "back out the in-place block rewrite (re-append at the end of the head)",
-        pairs: [["      if (first) {", "      if (false && first) {"]],
+        why: "back out the in-place block edit (strip the blocks and re-append one at the end of the head)",
+        pairs: [["      head = spliceTopLevelTechBlocks(headRaw, stripped.spans, sorted, eol);",
+          "      head = appendTopLevelTechBlock(stripped.text + \"\\n\", sorted, eol, tailRaw.length > 0);"]],
         check: null, // checked below with a real edit
         note: "the block is torn out from under its comment",
       },
@@ -382,14 +413,14 @@ async function noEditRun(api, dir) {
       {
         label: "invent",
         why: "back out the no-block-invented guard",
-        pairs: [["      const polUntouched = !polOnDisk", "      const polUntouched = false && !polOnDisk"]],
+        pairs: [...UNGATE, ["      const polUntouched = !polOnDisk", "      const polUntouched = false && !polOnDisk"]],
         check: (m) => m.includes("NOPOL"),
         note: "a country with no politics gets one fabricated",
       },
       {
         label: "omitted",
         why: "back out the omitted-key-is-not-a-difference guard",
-        pairs: [["      const declared = { lastEl: !!(polOnDisk && polOnDisk.lastEl), freq: !!(polOnDisk && polOnDisk.freq), allowed: !!(polOnDisk && polOnDisk.allowed) };",
+        pairs: [...UNGATE, ["      const declared = { lastEl: !!(polOnDisk && polOnDisk.lastEl), freq: !!(polOnDisk && polOnDisk.freq), allowed: !!(polOnDisk && polOnDisk.allowed) };",
           "      const declared = { lastEl: true, freq: true, allowed: true };"]],
         check: (m) => m.includes("HAWX"),
         note: "election_frequency = 48 is materialised",
@@ -397,7 +428,7 @@ async function noEditRun(api, dir) {
       {
         label: "popinvent",
         why: "back out the no-popularities-block-invented guard",
-        pairs: [["      const popUntouched = !onDisk && Object.values(wanted).every((n) => Number(n) === 0);",
+        pairs: [...UNGATE, ["      const popUntouched = !onDisk && Object.values(wanted).every((n) => Number(n) === 0);",
           "      const popUntouched = false;"]],
         check: (m) => m.includes("HAWX"),
         note: "four zeroed ideologies are fabricated",
@@ -405,7 +436,7 @@ async function noEditRun(api, dir) {
       {
         label: "pops",
         why: "back out the absent-ideology-is-zero comparison",
-        pairs: [["        if (Number(a[k] || 0) !== Number(b[k] || 0)) return false;", "        if (a[k] !== b[k]) return false;"]],
+        pairs: [...UNGATE, ["        if (Number(a[k] || 0) !== Number(b[k] || 0)) return false;", "        if (a[k] !== b[k]) return false;"]],
         check: (m) => m.includes("PART"),
         note: "a partial popularities block is rewritten and its comment dropped",
       },
@@ -428,7 +459,7 @@ async function noEditRun(api, dir) {
       try {
         const m = await noEditRun(capi, dir);
         if (c.check) {
-          rec(`…and the no-edit save DOES move the file (${c.note})`, c.check(m), { moved: m });
+          rec(c.say || `…and the no-edit save DOES move the file (${c.note})`, c.check(m), { moved: m });
         } else if (c.label === "nested") {
           const d = await capi.get(`/api/history/country-details?tag=SPA&modPath=${encodeURIComponent(dir)}`);
           rec("…and Spain reads back as the nested `neutrality`",

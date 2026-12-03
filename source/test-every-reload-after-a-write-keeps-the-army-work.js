@@ -48,7 +48,10 @@ const ok = (c, m, d) => { checks++; if (c) console.log("  ✓ " + m); else { fai
     // each immediate writer named in the finding, by its own line
     const has = (needle) => { const i = M.indexOf(needle); return i >= 0 && judged.some((c) => Math.abs(c.line - lineOf(i)) <= 12 && c.afterSave); };
     for (const [what, needle] of [["🔧 Auto-fix all", "close(); await load(summaryLine"], ["🗺 Redraw regions", "reloadAfterImmediateWrite(redrawResultNote(res)"], ["🌍 Generate land", "reloadAfterImmediateWrite(generatedLandResultNote(res)"], ["🛟 Restore baseline", "close(); await load(restoredLine"]]) ok(has(needle), `⭐ ${what} reloads with it`);
-    const delSpan = SRC.slice(SRC.indexOf('fetch("/api/map/delete-country"'), SRC.indexOf('fetch("/api/map/delete-country"') + 1400);
+    // From the Remove request to its handler's own catch, not a fixed window: the branch for a removal that stopped part-way
+    // (#a-stopped-removal-shows-what-it-wrote) sits above the success line and took it past the 1,400 characters this once read.
+    const delAt = SRC.indexOf('fetch("/api/map/delete-country"');
+    const delSpan = delAt < 0 ? "" : SRC.slice(delAt, SRC.indexOf("} catch (e)", delAt) + "} catch (e)".length);
     ok(/await reloadAfterImmediateWrite\(`Removed \$\{r\.tag\}/.test(delSpan) && !/\n\s*await load\(\);/.test(delSpan.slice(0, delSpan.indexOf("} catch (e)"))), "⭐⭐ 🏳 Remove country reloads through the shared check with its line, as Restore country does (B2-5)", delSpan.slice(0, 700));
 
     console.log("\n-- load() itself, run: what the flag promises --");

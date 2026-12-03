@@ -51,6 +51,10 @@ const group = (id, x) => [
   "}",
 ].join("\n");
 
+// #a-shared-tree-the-game-hides — the picker lists ROOTS now, not files: a file holding two roots offers two. What one FILE
+// offers is the sum of its roots' branches, which is every live definition in it when no branch crosses a file.
+const fileCount = (groups, file) => (groups || []).filter((g) => g.file === file).reduce((n, g) => n + (g.count || 0), 0);
+
 let seq = 0;
 function mkMod(deps) {
   const n = "ZZSF" + ++seq;
@@ -111,7 +115,7 @@ function serve(app) {
       rec("the endpoint answers", r.ok === true, r);
       rec(`…offering vanilla's ${victim}`, !!v, (r.groups || []).slice(0, 3));
       rec("…with vanilla's live group count, ignoring the commented-out one",
-        v && v.count === vanillaCount, { got: v && v.count, want: vanillaCount, raw: vanillaRaw });
+        v && fileCount(r.groups, victim) === vanillaCount, { got: fileCount(r.groups, victim), want: vanillaCount, raw: vanillaRaw });
     }
 
     console.log("\n[the mod ships that filename] its file is the one the game loads");
@@ -123,7 +127,7 @@ function serve(app) {
       const v = (r.groups || []).find((g) => g.file === victim);
       rec("the endpoint answers", r.ok === true, r);
       rec("…and that filename resolves to the MOD's file", v && /^zz_mine/.test(v.rootId || ""), v);
-      rec("…with the mod's group count, not vanilla's", v && v.count === 2, { got: v && v.count, want: 2 });
+      rec("…with the mod's group count, not vanilla's", v && fileCount(r.groups, victim) === 2, { got: fileCount(r.groups, victim), want: 2 });
       rec("…while vanilla's OTHER files are still offered", (r.groups || []).length > 1, (r.groups || []).length);
     }
 
@@ -143,7 +147,7 @@ function serve(app) {
       const r2 = await api.available(addon.dir);
       const v2 = (r2.groups || []).find((g) => g.file === victim);
       rec("…and its own file beats the base mod's", v2 && v2.rootId === "zz_addon_one", v2);
-      rec("…with its own count", v2 && v2.count === 2, { got: v2 && v2.count, want: 2 });
+      rec("…with its own count", v2 && fileCount(r2.groups, victim) === 2, { got: fileCount(r2.groups, victim), want: 2 });
     }
 
     console.log("\n[the sibling reader] /api/focus/shared resolves against the same files");

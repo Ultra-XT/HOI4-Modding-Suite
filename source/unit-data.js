@@ -181,6 +181,42 @@ function leadingCommentRegion(body, startOff) {
   return region.length ? region.join("\n") : "";
 }
 
+// #oob-rebuild-drops-the-blank-lines — THE BLANK LINES ON EITHER SIDE OF THAT REGION.
+//
+// leadingCommentRegion trims them, rightly: they are the layout, not the comment. But a rebuilt units block joined its
+// statements with bare newlines, so every blank line between them was lost on any edit that changed the division set:
+// vanilla's POL_1936.txt went from 58 blank lines to 47 when one division was deleted, and to 48 when one was edited —
+// every `### Armia X ###` header lost the blank line that set its group apart. `before` is the run above the region (or
+// above the statement when there is none), `after` the run between the region and the statement.
+function leadingRegionSpacing(body, startOff) {
+  if (!body || !Number.isFinite(startOff)) return { before: 0, after: 0 };
+  const lines = String(body).slice(0, startOff).split(/\r?\n/);
+  lines.pop(); // the statement's own indentation, not a full line
+  let i = lines.length - 1;
+  for (; i >= 0; i -= 1) {
+    const t = lines[i].trim();
+    if (t && !t.startsWith("#")) break;
+  }
+  const gap = lines.slice(i + 1);
+  if (i < 0 && gap.length && !gap[0].trim()) gap.shift(); // the rest of the opening `{` line, not a line of its own
+  let before = 0;
+  while (before < gap.length && !gap[before].trim()) before += 1;
+  if (before === gap.length) return { before, after: 0 };
+  let after = 0;
+  while (!gap[gap.length - 1 - after].trim()) after += 1;
+  return { before, after };
+}
+
+/** The blank lines between the last statement of a block body and the comments below it (trailingCommentRegion). */
+function trailingRegionSpacing(body, lastEnd) {
+  if (!body || !Number.isFinite(lastEnd)) return 0;
+  const rest = String(body).slice(lastEnd).split(/\r?\n/);
+  rest.shift(); // remainder of the last statement's own line
+  let before = 0;
+  while (before < rest.length && !rest[before].trim()) before += 1;
+  return before;
+}
+
 /** Everything after the LAST statement in a block body: comments with nothing below them to attach to. */
 function trailingCommentRegion(body, lastEnd) {
   if (!body || !Number.isFinite(lastEnd)) return "";
@@ -466,7 +502,173 @@ function genDivisionTemplate(t) {
 // block or the clear silently reverts. Only keys OUTSIDE this set (force_equipment_variants, type, …) are
 // genuinely un-modeled and preserved. #template-preserve (matches MIO_OWNED_KEYS / the module+upgrade writers)
 const TEMPLATE_OWNED_KEYS = new Set(["name", "division_names_group", "template_counter", "is_locked", "override_model", "regiments", "support", "priority"]);
+
+// #template-edit-rebuilds-the-whole-template — SPLICE THE EDIT INTO THE TEMPLATE AS IT WAS WRITTEN.
+//
+// rebuildTemplateBlock below regenerates the template from the model and puts back only top-level leading
+// comments and un-modelled keys, at the end. So changing one value of a hand-commented template deleted the
+// battalion captions inside `regiments` (`#1st battailon`, `#Cavalry`, `#Artilery` in Millennium Dawn's
+// USA_2000_nsb.txt), the note at the end of its name line, and moved an un-modelled `regimental_support`
+// below `support`. Measured over what a rebuild drops: 576 of the base game's 804 templates (558 same-line
+// notes such as `name = "Gebirgs-Brigade" # Gebirgsbrigade`, 278 lines inside regiments or support), Millennium
+// Dawn 383 of 1,842, Road to 56 367 of 747, Rise of Nations 2,407 of 6,253. Divisions have been spliced since
+// #oob-edit-regenerates-the-whole-division; templates never adopted it.
+//
+// So: keep the old block, statement by statement, in the author's order, and rewrite only the statements whose
+// value changed. A `regiments` or `support` whose (unit, x, y) slots are the same as the regenerated one is
+// written back exactly as it was, captions and all; a note at the end of a line stays at the end of that line;
+// a key the edit cleared goes with its caption, and a key the template did not have goes in after the key the
+// generator writes before it.
+//
+// ⛔ It can only ever return what the rebuild would have meant: the spliced block must read back (parseTemplate)
+// to the same template as the regenerated one, and carry the same un-modelled statements, or this returns null
+// and the rebuild runs as before. A shape it does not handle — two statements on one line, a stray character
+// between them — goes to the rebuild too.
+function spliceTemplateBlock(newBlock, oldRaw) {
+  const raw = String(oldRaw == null ? "" : oldRaw);
+  const open = raw.indexOf("{"), close = raw.lastIndexOf("}");
+  if (open < 0 || close <= open) return null;
+  const inner = raw.slice(open + 1, close);
+  const oldSts = splitTop(inner);
+  if (!oldSts.length) return null;
+  const nOpen = String(newBlock).indexOf("{"), nClose = String(newBlock).lastIndexOf("}");
+  if (nOpen < 0 || nClose <= nOpen) return null;
+  const newSts = splitTop(String(newBlock).slice(nOpen + 1, nClose));
+  const lower = (k) => String(k == null ? "" : k).toLowerCase();
+  const eol = raw.indexOf("\r\n") !== -1 ? "\r\n" : "\n";
+
+  // What lies between two statements must be whitespace and whole comments, and each statement after the first
+  // must start a line of its own — the shape whose lines can be kept, cut or added to one at a time.
+  const gapIsClean = (g) => {
+    for (let i = 0; i < g.length; i++) {
+      const c = g[i];
+      if (c === "#") { while (i < g.length && g[i] !== "\n") i++; continue; }
+      if (c !== " " && c !== "\t" && c !== "\r" && c !== "\n") return false;
+    }
+    return true;
+  };
+  for (let i = 0; i < oldSts.length; i++) {
+    const gap = inner.slice(i ? oldSts[i - 1].end : 0, oldSts[i].start);
+    if (!gapIsClean(gap)) return null;
+    if (i > 0 && gap.indexOf("\n") === -1) return null;
+  }
+  if (!gapIsClean(inner.slice(oldSts[oldSts.length - 1].end))) return null;
+
+  const lineStartAt = (off) => (off <= 0 ? 0 : inner.lastIndexOf("\n", off - 1) + 1);
+  // The statement's own indentation, or null when it shares the opening brace's line.
+  const indentOf = (st) => {
+    const ls = lineStartAt(st.start);
+    if (ls === 0) return null;
+    const pre = inner.slice(ls, st.start);
+    return /^[ \t]*$/.test(pre) ? pre : null;
+  };
+  // The first line of the comment lines directly above a line (no blank line between). Never the segment at
+  // offset 0, which is the rest of the opening brace's line, not a line of its own.
+  const captionStart = (ls) => {
+    let cur = ls;
+    while (cur > 0) {
+      const prevEnd = cur - 1;
+      const prevStart = prevEnd <= 0 ? 0 : inner.lastIndexOf("\n", prevEnd - 1) + 1;
+      if (prevStart >= cur || prevStart === 0) break;   // the walk must move left, and stop at the opening line
+      const line = inner.slice(prevStart, prevEnd).trim();
+      if (!line || line.charCodeAt(0) !== 35 /* # */) break;
+      cur = prevStart;
+    }
+    return cur;
+  };
+  // The generator's text, in this file's line ending and at this statement's indentation.
+  const fit = (text, indent) => {
+    let t = String(text);
+    if (indent != null && indent !== "\t") {
+      const unit = /^ +$/.test(indent) ? indent : "\t";
+      t = t.split("\n").map((l, i) => {
+        if (i === 0) return l;
+        const n = /^\t*/.exec(l)[0].length;
+        return n ? indent + unit.repeat(n - 1) + l.slice(n) : l;
+      }).join("\n");
+    }
+    return eol === "\n" ? t : t.replace(/\n/g, eol);
+  };
+  const slotKey = (value) => parseSlots(value).map((s) => `${s.unit}|${Number(s.x)}|${Number(s.y)}`).sort().join("\n");
+  const unq = (v) => { let s = String(v == null ? "" : v).trim(); if (s.length >= 2 && s[0] === '"' && s[s.length - 1] === '"') s = s.slice(1, -1); return s; };
+  const same = (lk, o, n) => ((lk === "regiments" || lk === "support")
+    ? (/^\s*\{/.test(o.value) && /^\s*\{/.test(n.value) && slotKey(o.value) === slotKey(n.value))
+    : (!/^\s*\{/.test(o.value) && unq(o.value) === unq(n.value)));
+
+  const newByKey = new Map();
+  for (const s of newSts) if (!newByKey.has(lower(s.key))) newByKey.set(lower(s.key), s);
+  const placed = new Map();   // lowercased owned key -> the old statement now holding it
+  const edits = [];           // { start, end, text } on `inner`, applied back to front
+  for (const s of oldSts) {
+    const lk = lower(s.key);
+    if (!(TEMPLATE_OWNED_KEYS.has(lk) || newByKey.has(lk))) continue;   // un-modelled: left exactly as it is
+    const ns = placed.has(lk) ? null : newByKey.get(lk);
+    if (!ns) {
+      // A key the edit cleared, or a second copy of one the generator writes once: the line goes, with its caption.
+      const nl = inner.indexOf("\n", s.end);
+      edits.push({ start: captionStart(lineStartAt(s.start)), end: nl === -1 ? inner.length : nl + 1, text: "" });
+      continue;
+    }
+    placed.set(lk, s);
+    if (same(lk, s, ns)) continue;   // the value did not change: keep what the author wrote
+    // The author's spelling of the key (`Support`), the generator's value. #template-key-case-variant
+    const text = s.key + String(ns.text).slice(String(ns.key).length);
+    edits.push({ start: s.start, end: s.end, text: fit(text, indentOf(s)) });
+  }
+  // Keys the template did not have go in after the key the generator writes before them.
+  const groups = new Map();   // the old statement to insert after (or "start") -> [texts]
+  let anchor = "start";
+  for (const ns of newSts) {
+    const lk = lower(ns.key);
+    if (placed.has(lk)) { anchor = placed.get(lk); continue; }
+    if (!groups.has(anchor)) groups.set(anchor, []);
+    groups.get(anchor).push(ns);
+  }
+  for (const [after, list] of groups) {
+    if (after === "start") {
+      // Above the first statement and its caption; on the opening line if that is where the first one sits.
+      const first = oldSts[0];
+      const ls = lineStartAt(first.start);
+      const ind = indentOf(first) || "\t";
+      if (ls === 0) edits.push({ start: first.start, end: first.start, text: list.map((ns) => fit(ns.text, ind) + eol + ind).join("") });
+      else { const at = captionStart(ls); edits.push({ start: at, end: at, text: list.map((ns) => fit(ind + ns.text, ind) + eol).join("") }); }
+      continue;
+    }
+    const ind = indentOf(after) || "\t";
+    const nl = inner.indexOf("\n", after.end);
+    const at = nl === -1 ? inner.length : (nl > 0 && inner[nl - 1] === "\r" ? nl - 1 : nl);
+    edits.push({ start: at, end: at, text: list.map((ns) => eol + fit(ind + ns.text, ind)).join("") + (nl === -1 ? eol : "") });
+  }
+  edits.sort((a, b) => b.start - a.start || b.end - a.end);
+  for (let i = 1; i < edits.length; i++) if (edits[i].end > edits[i - 1].start) return null;   // never two edits on one span
+  let body = inner;
+  for (const e of edits) body = body.slice(0, e.start) + e.text + body.slice(e.end);
+  const out = raw.slice(0, open + 1) + body + raw.slice(close);
+
+  // ⛔ The check that makes this safe: the splice must say what the rebuild says, and keep what it keeps.
+  const back = splitTop(out);
+  if (back.length !== 1 || back[0].text !== out.trim()) return null;
+  const a = parseTemplate(back[0].value), b = parseTemplate(String(newBlock).slice(String(newBlock).indexOf("{")));
+  const slots = (list) => (list || []).map((s) => `${s.unit}|${Number(s.x)}|${Number(s.y)}`).sort().join("\n");
+  for (const k of ["name", "priority", "division_names_group", "template_counter", "is_locked", "override_model"]) {
+    if (String(a[k] == null ? "" : a[k]) !== String(b[k] == null ? "" : b[k])) return null;
+  }
+  if (slots(a.regiments) !== slots(b.regiments) || slots(a.support) !== slots(b.support)) return null;
+  const unmodelled = (sts) => sts.filter((s) => !(TEMPLATE_OWNED_KEYS.has(lower(s.key)) || newByKey.has(lower(s.key)))).map((s) => s.text).join("\u0000");
+  if (unmodelled(splitTop(innerBody(back[0].value))) !== unmodelled(oldSts)) return null;
+  return out;
+}
+
 function mergePreservedTemplateBlock(newBlock, oldRaw) {
+  if (!oldRaw) return newBlock;
+  try {
+    const spliced = spliceTemplateBlock(newBlock, oldRaw);
+    if (spliced != null) return spliced;
+  } catch (_) { /* a shape the splice did not expect: the rebuild below, as before */ }
+  return rebuildTemplateBlock(newBlock, oldRaw);
+}
+
+function rebuildTemplateBlock(newBlock, oldRaw) {
   try {
     if (!oldRaw) return newBlock;
     const oldInner = innerBody(oldRaw);
@@ -854,8 +1056,11 @@ const _divKey = (d) => `${d.name || ""}|${d.location == null ? "" : d.location}|
 // A preserved comment region, re-indented to one tab inside `units = {}`. Blank lines stay blank — a tab on
 // an empty line is trailing whitespace, and the author's paragraph breaks are the point of keeping the region
 // verbatim in the first place. #oob-edit-deletes-units-block-comments
+// …and only the LEFT edge is re-indented: a comment line's own trailing whitespace is part of the author's text, and
+// trimming it rewrote every `### Armia X ###<tab>` header in vanilla's POL_1936.txt on an edit to one division.
+// #oob-rebuild-drops-the-blank-lines
 const _reindentComments = (region) =>
-  String(region).replace(/\r/g, "").split("\n").map((l) => (l.trim() ? "\t" + l.trim() : "")).join("\n");
+  String(region).replace(/\r/g, "").split("\n").map((l) => (l.trim() ? "\t" + l.replace(/^[ \t]+/, "") : "")).join("\n");
 
 const _reindent = (raw, tabs) => {
   const lines = String(raw).replace(/\r/g, "").split("\n");
@@ -1059,6 +1264,8 @@ function mergeOobBody(originalText, edited) {
   // Regenerated units-block content (edited divisions + preserved in-units air/navy) — built once; used
   // only when we can't re-emit the original units block verbatim.
   const unitsInner = [];
+  // Match every edited division to its original FIRST, so the emit below knows which originals were deleted.
+  const pairs = [];
   for (const d of edited.divisions || []) {
     const k = _divKey(d);
     // The SAME entry object sits in both maps, so consuming it from one must consume it from the other —
@@ -1084,6 +1291,75 @@ function mergeOobBody(originalText, edited) {
       const loose = `${d.name || ""}|${d.location == null ? "" : d.location}|${(d.divisionName || "").replace(/\s+/g, " ").trim()}`;
       origEntry = takeFrom(divLoose, loose);
     }
+    pairs.push({ d, origEntry });
+  }
+
+  // #oob-delete-takes-the-group-header — WHERE EACH ORIGINAL DIVISION SAT, so the rebuild can keep the layout.
+  //
+  // A real order of battle groups its divisions under a header written above the FIRST of each group (vanilla's
+  // POL_1936.txt: `### Armia Pomorze ###` above 4 Dywizja, with 15 and 16 Dywizja below it). Deleting that division
+  // deleted the header, because a comment region rides with the division below it and a deleted division is never
+  // emitted — so 15 and 16 Dywizja were left with no heading, and the file-wide `######## Sztab Generalny … ########`
+  // above it went too. So a deleted division's region passes to the next surviving division of the same units block,
+  // when that one has none of its own; otherwise it goes with its division as before.
+  //
+  // Walked from the file itself, statement by statement, and checked against the parsed list: if the two walks ever
+  // disagree, the layout is not used and the rebuild is the old one.
+  const layout = (() => {
+    const at = new Map(); // parsed division object -> { seg, before, after }
+    const divs = orig.units.divisions || [];
+    let n = 0;
+    const segs = orig._segments || [];
+    for (let si = 0; si < segs.length; si += 1) {
+      if (segs[si].key !== "units") continue;
+      const uInner = innerBody(segs[si].text.slice(segs[si].text.indexOf("{")));
+      for (const st of splitTop(uInner)) {
+        if (st.key !== "division") continue;
+        const dv = divs[n++];
+        if (!dv || dv._raw !== st.text) return null;
+        at.set(dv, Object.assign({ seg: si }, leadingRegionSpacing(uInner, st.start)));
+      }
+    }
+    return n === divs.length ? at : null;
+  })();
+  const gapOf = new Map(); // surviving parsed division -> { before, region, after }
+  if (layout) {
+    const survives = new Set(pairs.filter((p) => p.origEntry && p.origEntry.orig).map((p) => p.origEntry.orig));
+    const regionOf = (dv) => (typeof dv.leadRegion === "string" ? dv.leadRegion : "");
+    let pending = [], seg = -1;
+    for (const dv of orig.units.divisions || []) {
+      const L = layout.get(dv);
+      if (L.seg !== seg) { pending = []; seg = L.seg; }    // a header never crosses into another units block
+      if (!survives.has(dv)) { pending.push({ dv, L }); continue; }
+      const own = regionOf(dv);
+      const headed = pending.filter((p) => regionOf(p.dv).trim());
+      if (!own.trim() && headed.length) {
+        // The deleted divisions' regions, in order, with the blank lines that stood between them.
+        const firstAt = pending.indexOf(headed[0]);
+        const lines = [];
+        headed.forEach((p, i) => {
+          if (i) for (let b = Math.max(p.L.before, headed[i - 1].L.after); b > 0; b -= 1) lines.push("");
+          lines.push(...regionOf(p.dv).replace(/\r/g, "").split("\n"));
+        });
+        gapOf.set(dv, {
+          before: Math.max(...pending.slice(0, firstAt + 1).map((p) => p.L.before)),
+          region: lines.join("\n"),
+          after: headed[headed.length - 1].L.after,
+        });
+      } else {
+        // Its own region (or none): the widest gap that stood above it, so a group stays set apart.
+        gapOf.set(dv, { before: Math.max(L.before, ...pending.map((p) => p.L.before)), region: own, after: L.after });
+      }
+      pending = [];
+    }
+  }
+  const blanks = (n) => "\n".repeat(Math.max(0, n || 0));
+  const gapText = (g) => blanks(g.before) + (g.region ? _reindentComments(g.region) + "\n" + blanks(g.after) : "");
+  let closeBlanks = 0; // blank lines above the units block's closing brace, from the last units block read below
+
+  for (const { d, origEntry } of pairs) {
+    const g = (origEntry && origEntry.orig && gapOf.get(origEntry.orig))
+      || { before: 0, region: (origEntry && origEntry.meta && origEntry.meta.leadRegion) || "", after: 0 };
     if (!d._dirty && origEntry && origEntry.raw != null) {
       // …AND THE COMMENT LINES ABOVE IT. `raw` is the division statement alone; the section headers a modder
       // uses to group an order of battle live in meta.leadComment and were simply dropped here, so editing
@@ -1094,9 +1370,8 @@ function mergeOobBody(originalText, edited) {
       // division counts were unchanged, so nothing signalled it. #oob-clean-division-drops-lead-comments
       // …and the FULL region, so blank-separated comment runs and commented-out reserve division blocks
       // survive too, not only the contiguous run directly above. #oob-edit-deletes-units-block-comments
-      const region = (origEntry.meta && origEntry.meta.leadRegion) || "";
-      const leadText = region ? _reindentComments(region) + "\n" : "";
-      unitsInner.push(leadText + _reindent(String(origEntry.raw).trim(), 1));
+      // …with the blank lines around it, and a deleted neighbour's header when it has none. #oob-rebuild-drops-the-blank-lines
+      unitsInner.push(gapText(g) + _reindent(String(origEntry.raw).trim(), 1));
     } else {
       // SPLICE the changed values into the original block when there is one, so the division the user edited
       // keeps its comments, its statement order, its indentation and any key Nova does not model — exactly
@@ -1106,13 +1381,12 @@ function mergeOobBody(originalText, edited) {
         ? patchDivisionRaw(origEntry.raw, origEntry.orig, d)
         : null;
       if (patched != null) {
-        const region = (origEntry.meta && origEntry.meta.leadRegion) || "";
-        const leadText = region ? _reindentComments(region) + "\n" : "";
-        unitsInner.push(leadText + _reindent(patched.trim(), 1));
+        unitsInner.push(gapText(g) + _reindent(patched.trim(), 1));
       } else {
         // No original to splice into (a NEW division), or a block whose shape the splice would not rewrite
         // safely. Hand genDivision the comments the client could not carry, recovered from the original file.
-        unitsInner.push(genDivision(origEntry ? Object.assign({}, d, origEntry.meta) : d));
+        unitsInner.push(blanks(origEntry ? g.before : 0)
+          + genDivision(origEntry ? Object.assign({}, d, origEntry.meta, { leadRegion: g.region ? g.region + blanks(g.after) : "" }) : d));
       }
     }
   }
@@ -1130,9 +1404,9 @@ function mergeOobBody(originalText, edited) {
       if (st.key === "division") continue; // rebuilt above, in the user's order
       // …with the comment lines above it, for the same reason the divisions need theirs: `st.text` is the
       // statement alone, and a note explaining what an unmodelled block is for belongs to it.
-      const region = leadingCommentRegion(uInner, st.start);
-      const leadText = region ? _reindentComments(region) + "\n" : "";
-      unitsInner.push(leadText + _reindent(String(st.text).trim(), 1));
+      // …and the blank lines around them. #oob-rebuild-drops-the-blank-lines
+      const sp = layout ? leadingRegionSpacing(uInner, st.start) : { before: 0, after: 0 };
+      unitsInner.push(gapText(Object.assign({ region: leadingCommentRegion(uInner, st.start) }, sp)) + _reindent(String(st.text).trim(), 1));
       lastEnd = Math.max(lastEnd, st.end);
     }
     // …and whatever sits BELOW the last statement, which has nothing to attach itself to and was therefore
@@ -1140,9 +1414,17 @@ function mergeOobBody(originalText, edited) {
     // live — vanilla's MON_1939.txt keeps two, ETH_1936_bba.txt nineteen.
     // #oob-edit-deletes-units-block-comments
     const tail = trailingCommentRegion(uInner, lastEnd);
-    if (tail) unitsInner.push(_reindentComments(tail));
+    if (tail) unitsInner.push(blanks(layout ? trailingRegionSpacing(uInner, lastEnd) : 0) + _reindentComments(tail));
+    // …and the blank lines left above the block's closing brace (an empty units block has nothing to set apart).
+    if (layout && (lastEnd || tail)) {
+      const rest = uInner.slice(lastEnd).split(/\r?\n/);
+      rest.shift(); // remainder of the last statement's own line
+      rest.pop();   // the closing brace's own indentation, not a full line
+      closeBlanks = 0;
+      while (closeBlanks < rest.length && !rest[rest.length - 1 - closeBlanks].trim()) closeBlanks += 1;
+    }
   }
-  const unitsBlock = unitsInner.length ? "units = {\n" + unitsInner.join("\n") + "\n}" : "";
+  const unitsBlock = unitsInner.length ? "units = {\n" + unitsInner.join("\n") + "\n" + blanks(closeBlanks) + "}" : "";
 
   // "Untouched" divisions = nothing dirty AND the exact same division set as loaded. When so, we re-emit
   // every original units block RAW (preserving its inner separator comments verbatim). Only when divisions

@@ -103,7 +103,11 @@ for (const P of PAGES) {
   // (read() strips comments, so this cannot match the prose explaining the fix instead of the code.)
   rec("…labelled for the dialog", new RegExp(`label:[\\s\\S]{0,200}?"${P.label}"`).test(JS), "the prompt would not say which editor");
   rec("…and told which button saves", new RegExp(`saveButtonId: "${P.save}"`).test(JS), "Electron's quit dialog would dead-end on Save Failed");
-  rec("…and it does not reimplement the snapshot", !/querySelectorAll\("input, textarea, select"\)/.test(JS), "the page grew its own copy of the pattern");
+  // ⛔ #a-mod-switch-carries-the-open-item-into-the-next-mod — a page may walk the same controls to EMPTY them when the mod
+  // changes, as the Event Maker's clearEventEditorForModSwitch does: that writes the fields and reads none into a baseline.
+  // What this guards against is a second snapshot, so the clear's own body is set aside before looking.
+  const outsideTheClear = JS.replace(/function clear\w+EditorForModSwitch\(\) \{[\s\S]*?\n  \}/g, "");
+  rec("…and it does not reimplement the snapshot", !/querySelectorAll\("input, textarea, select"\)/.test(outsideTheClear), "the page grew its own copy of the pattern");
   rec("…nor register a beforeunload of its own", !/addEventListener\("beforeunload"/.test(JS), "a raw beforeunload kills the nav bar under Electron");
   rec("switching mod asks first", new RegExp(`${P.varName}\\.confirmDiscard\\("Switch mod"`).test(JS), "the mod dropdown is unguarded");
   rec("…putting the dropdown back before it asks", /(sel|selector)\.value = (localStorage\.getItem\("activeModPath"\)|previous)[\s\S]{0,200}confirmDiscard\("Switch mod"/.test(JS), "cancelling would leave the dropdown lying");

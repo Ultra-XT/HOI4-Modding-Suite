@@ -90,6 +90,15 @@
   // ── State ──────────────────────────────────────────────────────────────
   let countries = [];          // { tag, name } from catalog
   let selectedTag = null;
+  // ⛔ #a-mod-switch-carries-the-open-item-into-the-next-mod — WHAT IS ASKED FOR ONE COUNTRY LANDS ON THAT COUNTRY, IN THAT MOD.
+  //
+  // A country's details, spirits and technologies filled the form whenever their answers came back, with nothing checking that
+  // the country, or the mod, was still the one asked about. Picked in one mod, then the mod switched (which reopens the same
+  // tag from the next mod), the first mod's details landed on the second mod's country after its own, and Save Details wrote
+  // them there: measured, the second mod's set_research_slots 5 and set_stability 0.9 became the first mod's 3 and 0.5. The
+  // same happened inside one mod when a second country was clicked before the first had loaded. Each pick and each mod switch
+  // starts a new generation, and an answer for an older one is dropped, as the Spirit maker's ideaLoadGen does.
+  let countryLoadGen = 0;
 
   // #country-setup-loses-work-silently — THIS PAGE COULD THROW AWAY EVERYTHING YOU HAD TYPED, IN SILENCE.
   //
@@ -119,6 +128,10 @@
   // list of pending operations, because a diff is self-correcting: add a spirit, change your mind, remove it
   // again, and there is nothing left to send. An operation log would faithfully replay both.
   let savedSpirits = [];
+  // #setup-misses-dated-spirits — what the game ALSO gives at the start, written where this list does not edit
+  // (a dated block, after one, `add_ideas = X`, behind a check). SHOWN only: never staged, never diffed, never sent.
+  let spiritsElsewhere = [];
+  let spiritsMaybe = [];
   let savedTechs = [];
   let allKnownSpirits = [];    // string[] for autocomplete suggestions
   let allKnownSpiritsDetailed = []; // detailed spirits list for picker
@@ -374,13 +387,18 @@
 
   // Fetch the active mod's ideology set and rebuild the popularity boxes to match.
   async function loadIdeologies() {
+    const mod = getActiveModPath();
     try {
-      const mod = getActiveModPath();
       const qs = mod ? ("?modPath=" + encodeURIComponent(mod)) : "";
       const resp = await fetch("/api/ideologies" + qs);
       const data = await resp.json();
+      // ⛔ #a-mod-switch-carries-the-open-item-into-the-next-mod — the ideologies of a mod the page has since left. Drawn, they
+      // replaced the next mod's popularity boxes, and Save Details sends only the boxes there are: an edit to one popularity
+      // then dropped an ideology the next mod's country lists (Millennium Dawn's "nationalist") from its set_popularities.
+      if (getActiveModPath() !== mod) return;
       renderIdeologyInputs(data && data.ideologies);
     } catch (e) {
+      if (getActiveModPath() !== mod) return;
       console.error("Failed to load ideologies:", e);
       renderIdeologyInputs(null); // keep the vanilla four
     }
@@ -476,6 +494,9 @@
     const isVanilla = selectedOpt?.dataset?.vanilla === '1';
     banner.style.display = isVanilla ? "" : "none";
     setWriteControlsLocked(isVanilla && !vanillaEditsAllowed);
+    // ⛔ #a-label-never-says-read-only-while-save-writes — with "Allow editing vanilla game files" on, Save is not locked above and
+    // writes into the game's own files: the banner says so instead of "read-only" (loading-overlay.js, novaVanillaBanner).
+    if (typeof window.novaVanillaBanner === "function") window.novaVanillaBanner(banner, { editsAllowed: isVanilla && vanillaEditsAllowed });
   }
 
   // ── Mod selector (same pattern as other pages) ─────────────────────────
@@ -551,6 +572,7 @@
     // back until the user actually agrees, so cancelling leaves the page exactly as it was.
     const next = headerModSel.value || "";
     const applyModSwitch = () => {
+      countryLoadGen++; // a country still loading belongs to the mod being left
       localStorage.setItem("activeModPath", next);
       updateVanillaBanner();
       loadIdeologies();
@@ -669,9 +691,14 @@
     // configure — surface them at the top with a marker so they're never buried among inherited or
     // customized base-game countries (e.g. a leftover vanilla-copy GER history from an earlier
     // standalone generation, which otherwise lands a new tag in the middle of the alphabet).
+    // A base mod's country is not in vanilla either, but this mod did not create it: an add-on over Millennium Dawn
+    // marked all 468 of MD's countries "✦ NEW — a brand-new country created in this mod" and sorted them above the
+    // add-on's own. That holds for one the add-on customizes too, so this asks inBaseMod, not isDependency.
+    // #a-base-mods-country-is-not-yours
+    const isNewHere = (c) => c.inVanilla === false && !c.inBaseMod;
     filtered.sort((a, b) => {
-      const an = a.inVanilla === false ? 0 : 1;
-      const bn = b.inVanilla === false ? 0 : 1;
+      const an = isNewHere(a) ? 0 : 1;
+      const bn = isNewHere(b) ? 0 : 1;
       return an - bn || a.tag.localeCompare(b.tag);
     });
 
@@ -681,7 +708,7 @@
     }
 
     filtered.forEach((c) => {
-      const isNew = c.inVanilla === false;
+      const isNew = isNewHere(c);
       const el = document.createElement("div");
       el.className = "cs-country-item" + (c.tag === selectedTag ? " active" : "");
       el.innerHTML = `
@@ -712,6 +739,7 @@
       return;
     }
     csMarkClean(); // loading a country repopulates the form; nothing is unsaved yet
+    const gen = ++countryLoadGen;
     selectedTag = tag;
     localStorage.setItem("activeCountryTag", tag);
     renderCountryList(); // update active highlight
@@ -740,9 +768,13 @@
 
     updateMiniMap(tag);
 
+    // A newer pick, or a mod switch, owns the form from here: what is left of this one is not asked for.
     await loadCountryDetails(tag);
+    if (gen !== countryLoadGen) return;
     await loadCountrySpirits(tag);
+    if (gen !== countryLoadGen) return;
     await loadCountryTechs(tag);
+    if (gen !== countryLoadGen) return;
     loadCountryUnits(tag); // read-only "Starting units" card — fire-and-forget, never blocks the panel
   }
 
@@ -782,14 +814,17 @@
   async function loadCountryUnits(tag) {
     const card = unitsCardEl();
     if (!card) return;
+    const gen = countryLoadGen;
     const head = `<div class="cs-units-head" title="Click to expand / collapse" style="display:flex; align-items:center; justify-content:space-between; cursor:pointer; user-select:none;"><h3 style="margin:0; font-size:14px; color:#e6edf3;"><span class="cs-units-chev" style="display:inline-block; width:15px; color:#8b949e;">${unitsCollapsed() ? "▸" : "▾"}</span>🪖 Starting units <span style="font-size:11px; color:#6e7681; font-weight:400;">(read-only)</span></h3><span style="font-size:11px; color:#6e7681; font-family:monospace;">history/units</span></div>`;
     card.innerHTML = head + wrapUnitsBody(`<div style="color:#8b949e; font-size:12.5px;">Loading…</div>`);
     try {
       const mod = getActiveModPath();
       const qs = new URLSearchParams({ country: tag }); if (mod) qs.set("modPath", mod);
       const data = await fetch("/api/units?" + qs.toString()).then((r) => r.json());
+      if (gen !== countryLoadGen) return; // a country (or a mod) the page has since left
       renderUnits(card, head, tag, data);
     } catch (_) {
+      if (gen !== countryLoadGen) return;
       card.innerHTML = head + wrapUnitsBody(`<div style="color:#8b949e; font-size:12.5px;">Couldn't read the starting units.</div>`);
     }
   }
@@ -861,15 +896,20 @@
 
   // ── Load spirits for selected country ──────────────────────────────────
   async function loadCountrySpirits(tag) {
+    const gen = countryLoadGen;
     try {
       const mod = getActiveModPath();
       const qs = new URLSearchParams({ tag });
       if (mod) qs.set("modPath", mod);
       const resp = await fetch(`/api/history/country-spirits?${qs}`);
       const data = await resp.json();
+      if (gen !== countryLoadGen) return; // a country (or a mod) the page has since left: see countryLoadGen
 
       currentSpirits = data.spirits || [];
       savedSpirits = [...currentSpirits]; // #enter-writes-without-save — the baseline Save Details diffs against
+      const also = (data && data.alsoAtStart) || {};
+      spiritsElsewhere = Array.isArray(also.granted) ? also.granted.filter((id) => !currentSpirits.includes(id)) : [];
+      spiritsMaybe = Array.isArray(also.maybe) ? also.maybe.filter((id) => !currentSpirits.includes(id)) : [];
 
       // File bar
       if (data.filePath) {
@@ -883,12 +923,15 @@
         fileStatus.className = "cs-file-status";
       }
 
-      spiritCountEl.textContent = `${currentSpirits.length} spirit${currentSpirits.length !== 1 ? "s" : ""}`;
+      setSpiritStatus();
       renderSpirits();
     } catch (e) {
+      if (gen !== countryLoadGen) return;
       console.error("Failed to load spirits:", e);
       currentSpirits = [];
       savedSpirits = [];
+      spiritsElsewhere = [];
+      spiritsMaybe = [];
       spiritCountEl.textContent = "0 spirits";
       renderSpirits();
     }
@@ -934,7 +977,7 @@
   // ── Render spirit rows ─────────────────────────────────────────────────
   function renderSpirits() {
     spiritsList.innerHTML = "";
-    if (!currentSpirits.length) {
+    if (!currentSpirits.length && !spiritsElsewhere.length && !spiritsMaybe.length) {
       spiritsList.innerHTML = `<div style="text-align:center; padding:20px; color:#8b949e; font-size:13px;">No starting national spirits assigned.</div>`;
       return;
     }
@@ -960,6 +1003,35 @@
     spiritsList.querySelectorAll(".cs-spirit-remove").forEach((btn) => {
       btn.addEventListener("click", () => removeSpirit(btn.dataset.id));
     });
+    renderSpiritsElsewhere();
+  }
+
+  // #setup-misses-dated-spirits — read-only rows: no ✕ Remove, because setIdeaInHistoryText cannot reach where they
+  // are written, and a Remove it cannot carry out answers ok and changes nothing.
+  function renderSpiritsElsewhere() {
+    if (!spiritsElsewhere.length && !spiritsMaybe.length) return;
+    const note = document.createElement("div");
+    note.className = "cs-spirits-elsewhere-note";
+    note.style.cssText = "font-size:11px; color:#8b949e; margin:8px 0 4px;";
+    note.textContent = "Also given at game start, written elsewhere in this country's history file (inside a dated " +
+      "block, after one, as add_ideas = X, or behind a check). Nova shows these but does not change them here.";
+    spiritsList.appendChild(note);
+    for (const [list, maybe] of [[spiritsElsewhere, false], [spiritsMaybe, true]]) {
+      for (const id of list) {
+        const row = document.createElement("div");
+        row.className = "cs-spirit-row cs-spirit-readonly";
+        const displayName = stripLoc(locMap[id]) || id;
+        row.innerHTML = `
+          ${spiritIconHtml(picMap[id])}
+          <div class="cs-spirit-info">
+            <div class="cs-spirit-id">${escapeAttr(id)}</div>
+            <div class="cs-spirit-name">${displayName !== id ? escapeAttr(displayName) : ""}</div>
+          </div>
+          <span style="font-size:11px; color:#8b949e;">${maybe ? "only if a condition Nova cannot judge holds" : "set elsewhere in the file"}</span>
+        `;
+        spiritsList.appendChild(row);
+      }
+    }
   }
 
   // ── Add spirit ─────────────────────────────────────────────────────────
@@ -977,6 +1049,8 @@
     if (!spiritId || !selectedTag) return;
     if (!getActiveModPath()) { nbAlert("Please select an active mod first."); return; }
     if (currentSpirits.includes(spiritId)) { nbAlert("That spirit is already active at game start."); return; }
+    // #setup-misses-dated-spirits — granted elsewhere in the file: adding it here would grant it twice.
+    if (spiritsElsewhere.includes(spiritId)) { nbAlert("That spirit is already given at game start — it is written elsewhere in this country's history file."); return; }
     currentSpirits.push(spiritId);
     addInput.value = "";
     renderSpirits();
@@ -989,7 +1063,9 @@
     if (!spiritCountEl) return;
     const n = currentSpirits.length;
     const changed = spiritsChanged();
-    spiritCountEl.textContent = `${n} spirit${n !== 1 ? "s" : ""}${changed ? " — unsaved, click Save Details" : ""}`;
+    const more = spiritsElsewhere.length + spiritsMaybe.length;
+    const elsewhere = more ? " (+" + more + " set elsewhere in the file)" : "";
+    spiritCountEl.textContent = `${n} spirit${n !== 1 ? "s" : ""}${elsewhere}${changed ? " — unsaved, click Save Details" : ""}`;
   }
   const spiritsChanged = () =>
     currentSpirits.length !== savedSpirits.length || currentSpirits.some((s) => !savedSpirits.includes(s));
@@ -1101,15 +1177,27 @@
     if (explicitVal !== null && explicitVal !== undefined) {
       el.value = toDisplay(explicitVal);
       markUserEdited(el); // an explicit value renders as a normal (non-muted) entry
+      el.dataset.csShown = String(el.value); // what the file's value was shown as (#a-rounded-stat-box-is-not-an-edit)
     } else if (defaultVal !== null && defaultVal !== undefined) {
       el.value = toDisplay(defaultVal);
       el.dataset.csDefault = "1";
+      el.dataset.csShown = "";
       el.style.color = "#768390"; // muted: this is the default, not set for this specific country
       el.title = "Game/mod default — this country doesn't set it explicitly. Edit to override.";
     } else {
       el.value = "";
       markUserEdited(el);
+      el.dataset.csShown = "";
     }
+  }
+  // ⛔ #a-rounded-stat-box-is-not-an-edit — the Stability and War support boxes show a share as a whole percent, so a country
+  // whose file says set_stability = 0.575 (The Road to 56's China) shows 57, and a Save Details that changed nothing sent 0.57:
+  // it wrote 0.57 and copied the inherited 'CHI - China.txt' into the mod. A box still showing what it was filled with is
+  // unchanged and sends null, as a default box does; the backend leaves the file alone on null.
+  function statPercentToSend(el) {
+    if (!el || !el.value || el.dataset.csDefault === "1") return null;
+    if (el.dataset.csShown && el.value === el.dataset.csShown) return null;
+    return parseFloat(el.value) / 100;
   }
 
   // #new-country-has-no-names — show the note only when it applies, so a country that already has a pool
@@ -1156,12 +1244,15 @@
   }
 
   async function loadCountryDetails(tag) {
+    const gen = countryLoadGen;
     try {
       const mod = getActiveModPath();
       const qs = new URLSearchParams({ tag });
       if (mod) qs.set("modPath", mod);
       const resp = await fetch(`/api/history/country-details?${qs}`);
       const data = await resp.json();
+      // A country (or a mod) the page has since left: Save Details would write these values into the one now shown.
+      if (gen !== countryLoadGen) return;
       const seedBtn = document.getElementById("csSeedNameListBtn");
       if (seedBtn) seedBtn.style.display = ""; // a previous country's "done" state must not carry over
       renderNameListNote(data);
@@ -1228,8 +1319,8 @@
       // A box still showing an untouched DEFAULT (data-cs-default) sends null, so we never write a value the
       // country didn't have — the backend's setOrReplaceKey leaves the file untouched on null.
       researchSlots: (csResearchSlots.value && csResearchSlots.dataset.csDefault !== "1") ? parseInt(csResearchSlots.value) : null,
-      stability: (csStability.value && csStability.dataset.csDefault !== "1") ? parseFloat(csStability.value) / 100 : null,
-      warSupport: (csWarSupport.value && csWarSupport.dataset.csDefault !== "1") ? parseFloat(csWarSupport.value) / 100 : null,
+      stability: statPercentToSend(csStability),
+      warSupport: statPercentToSend(csWarSupport),
       convoys: csConvoys.value ? parseInt(csConvoys.value) : null,
       politics: {
         rulingParty: csRulingParty.value,
@@ -1279,7 +1370,13 @@
       // #staged-techs-lost-on-a-silent-refusal — and BEFORE the success message, which used to be announced
       // five lines earlier. A spirit failure then produced "Country details saved successfully!" followed by
       // "Failed to save country details", in that order.
+      // #gated-spirit-remove-is-a-silent-no-op — the spirits this Save is removing. One the flush puts back on the
+      // list was not removed (the file grants it where Nova does not edit, and the note saying so is already on its
+      // way): "saved successfully" would be the one thing the modder reads, so it is left unsaid. It replaced the
+      // note outright when the same Save changed a technology, since a dialog closes whatever dialog is open.
+      const removing = savedSpirits.filter((s) => !currentSpirits.includes(s));
       const allWritten = await flushStagedStartup();
+      const putBack = removing.filter((s) => currentSpirits.includes(s));
 
       // A partial save is not a failure and must not read as one, but it is not a plain success either.
       const notes = Array.isArray(data.notes) ? data.notes.filter(Boolean) : [];
@@ -1288,7 +1385,7 @@
           notes.join("\n\n"),
           notes.length === 1 ? "Saved — but one thing was left alone" : `Saved — but ${notes.length} things were left alone`,
         );
-      } else if (allWritten) {
+      } else if (allWritten && !putBack.length) {
         nbAlert("Country details saved successfully!");
       }
       // Clean ONLY if everything reached disk. When it did not, flushStagedStartup has already said why, and
@@ -1320,6 +1417,8 @@
     const removedSpirits = savedSpirits.filter((s) => !currentSpirits.includes(s));
     // #removal-needs-an-override — removals the server declined because the mod does not own this country.
     const notRemoved = [];
+    // …and removals it answered without removing anything, because the line is not where the writer edits.
+    const stillGranted = [];
     for (const [list, active] of [[addedSpirits, true], [removedSpirits, false]]) {
       for (const itemId of list) {
         const resp = await fetch("/api/history/set-startup", {
@@ -1343,6 +1442,12 @@
         // "Country details saved successfully!", and the reload underneath put the spirit straight back with
         // no explanation. Collect them and say what actually happened.
         if (!active && data && data.noop) notRemoved.push(itemId);
+        // #gated-spirit-remove-is-a-silent-no-op — …and neither is `unchanged`. A spirit the file grants inside a
+        // conditional block (`if = { limit = { has_dlc = … } add_ideas = { … } }`, the base game's Sweden has five) or
+        // in a second top-level add_ideas cannot be taken out from here: set-startup answers { ok: true, unchanged:
+        // true } with a refWarning saying where it is, and writes nothing. That note is the write-note surface's to
+        // show (loading-overlay.js), not this page's.
+        else if (!active && data && data.unchanged) stillGranted.push(itemId);
       }
     }
     if (notRemoved.length) {
@@ -1353,6 +1458,16 @@
         "country, and the removal will work from then on.",
         notRemoved.length === 1 ? "Spirit not removed" : "Spirits not removed",
       );
+    }
+    // Every spirit whose Remove wrote nothing is still granted, so it goes back on the list, where it was. The baseline
+    // used to advance over it: the list read "4 spirits" while the file still granted five, until the country was
+    // opened again. saveCountryDetails sees a spirit it was removing back on the list, and leaves "Country details saved
+    // successfully!" unsaid.
+    const keptBack = [...notRemoved, ...stillGranted];
+    if (keptBack.length) {
+      currentSpirits = savedSpirits.filter((s) => currentSpirits.includes(s) || keptBack.includes(s))
+        .concat(currentSpirits.filter((s) => !savedSpirits.includes(s)));
+      renderSpirits();
     }
     savedSpirits = [...currentSpirits];
 
@@ -1413,12 +1528,14 @@
   const techSuggestList = document.getElementById("csTechSuggestions");
 
   async function loadCountryTechs(tag) {
+    const gen = countryLoadGen;
     try {
       const mod = getActiveModPath();
       const qs = new URLSearchParams({ tag });
       if (mod) qs.set("modPath", mod);
       const resp = await fetch(`/api/technologies/country-techs?${qs}`);
       const data = await resp.json();
+      if (gen !== countryLoadGen) return; // a country (or a mod) the page has since left: see countryLoadGen
       // #tech-load-fail-wipes-starting-techs — A FAILED LOAD IS NOT AN EMPTY LIST.
       //
       // This read data.techs and never looked at resp.ok or data.error, so a 400 (or a mod still cold-warming,
@@ -1438,6 +1555,7 @@
       savedTechs = [...currentTechs]; // #enter-writes-without-save — the baseline Save Details diffs against
       renderTechs();
     } catch (e) {
+      if (gen !== countryLoadGen) return; // a failure for a country the page has left says nothing about this one
       console.error("Failed to load country techs:", e);
       techLoadFailed = true;
       currentTechs = [];
@@ -1780,6 +1898,26 @@
     } catch (_) { /* leave the markup's own options in place */ }
   }
 
+  // ⛔ #a-refused-colour-is-not-a-failed-create — WHAT CREATE COUNTRY SAYS ONCE THE COUNTRY IS MADE.
+  //
+  // Create Country writes the country, then mirrors its colour into common/countries/colors.txt with a second request. In an add-on
+  // whose base mod Nova cannot see, that second write is refused (#a-copy-needs-the-mod-it-is-copied-over), and its words were added
+  // as they came: "…and try again. Nothing was written." under the title "Something went wrong" (nbAlert's title rule matched the
+  // refusal's "cannot"). Neither was true there: the country had been written, and creating it again is refused as a duplicate. So the
+  // note says the country was created and only its colour was not, keeps the refusal's reason and what to do, drops its two closing
+  // claims, and says where to set the colour afterwards. Pure: the test runs it on the server's own refusal.
+  function createdCountryNote(name, tag, capitalWarning, colourRefusal) {
+    let note = `Country ${name} (${tag}) created successfully!`;
+    if (capitalWarning) note += `\n\n⚠ ${capitalWarning}`;
+    const why = String(colourRefusal || "")
+      .replace(/\s*Nothing was written\.\s*$/, "")
+      .replace(/,?\s*and try again\./, () => ".")
+      .replace("This change would copy", () => "Writing its colour would copy")
+      .trim();
+    if (why) note += `\n\n⚠ The country was created; only its map colour was not written. ${why} Once that is done, set its colour with the Map's 🎨 Colour picker.`;
+    return note;
+  }
+
   if (createCountryForm) {
     createCountryForm.addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -1812,12 +1950,14 @@
         createCountryDialog.close();
         // Mirror the colour into common/countries/colors.txt so the Map's 🎨 picker + map render show it
         // (the create endpoint only writes the older common/countries `color = { }`). Geography → Map.
-        if (colorRgb) { try { await fetch("/api/map/set-country-color", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ modPath: mod, tag, rgb: colorRgb }) }); } catch (_) {} }
+        // ⛔ #a-copy-needs-the-mod-it-is-copied-over — …and say so when that write is refused: in a mod whose base mod Nova cannot see,
+        // with no colors.txt of its own, it would copy the base game's in. The country is made; its map colour is not.
+        let colorRefused = "";
+        if (colorRgb) { try { const cr = await fetch("/api/map/set-country-color", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ modPath: mod, tag, rgb: colorRgb }) }).then((x) => x.json()); if (cr && cr.refused === "missing-base-mod") colorRefused = String(cr.error || ""); } catch (_) {} }
         // Taking the capital state is intended; taking somebody ELSE's capital is worth saying out loud,
         // because the country it was taken from crashes the game when selected (#capital-taken-from-owner).
-        nbAlert(`Country ${name} (${tag}) created successfully!` + (data.capitalWarning ? `
-
-⚠ ${data.capitalWarning}` : ""));
+        // (⛔ #a-refused-colour-is-not-a-failed-create — titled as what happened: the country was made, whatever its colour did)
+        nbAlert(createdCountryNote(name, tag, data.capitalWarning, colorRefused), "Country created");
 
         // Reload countries and select it
         await loadCountries();

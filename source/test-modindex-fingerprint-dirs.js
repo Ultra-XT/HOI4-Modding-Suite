@@ -99,7 +99,9 @@ const coversDir = (segs) => {
   ok("MOD_INDEX_SCAN_DIRS covers " + segs.join("/"), coversDir(segs),
     (listSrc.match(/\["[a-z_]+"(?:, "[a-z_]+")*\]/g) || []).join(" "));
 });
-ok("gfx/flags is covered by the names-only tier", /MOD_INDEX_NAME_ONLY_DIRS = \[\["gfx", "flags"\]\]/.test(src), "names-only tier missing");
+// …among the others in that tier (map/ and .nova/removed_countries joined it for the backup_copy_in_mod row, #a-backup-copy-left-in-the-mod):
+// asked of the list's entries, not of its whole literal, which pinned the tier to the one entry it once had.
+ok("gfx/flags is covered by the names-only tier", /MOD_INDEX_NAME_ONLY_DIRS = \[[^;]*\["gfx", "flags"\]/.test(src), "names-only tier missing");
 ok("…which the fingerprint walks", /for \(const seg of MOD_INDEX_NAME_ONLY_DIRS\) walk\(path\.join\(modRoot, \.\.\.seg\), true\);/.test(src), "tier not walked");
 ok("…without statting its files", /if \(namesOnly\) \{ parts\.push\(p\); continue; \}/.test(src), "still statting every flag");
 ok("…and says to keep it in step with mod-index.js", /#mod-index-fingerprint-blind-dirs/.test(listSrc), "no marker comment");

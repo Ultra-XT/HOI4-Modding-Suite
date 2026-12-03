@@ -188,7 +188,10 @@ const eqDir = () => path.join(mod, "common", "units", "equipment");
         "…and the help says what actually makes an upgrade appear");
       ok(/attachTo: d\.attachTo \|\| \[\]/.test(APP), "the editor sends the chosen equipment");
       ok(/function renderUpgradeAttachList\(/.test(APP), "…and has somewhere to choose it");
-      ok(/e\.isMod/.test(APP), "…offering only the mod's own equipment");
+      // #an-upgrade-is-offered-only-what-it-can-attach-to — ownFile, not isMod, which is true of a base mod's equipment in an
+      // add-on too (test-an-upgrade-is-offered-only-what-it-can-attach-to.js holds the behaviour).
+      ok(/S\.upgAttachable = \(d\.equipment \|\| \[\]\)\.filter\(\(e\) => e && e\.ownFile && e\.id\)/.test(APP),
+        "…offering only the equipment in the mod's own files");
       ok(!/onclick=|onerror=/.test(APP), "…without an inline handler, which the CSP kills silently");
     }
   } catch (e) {

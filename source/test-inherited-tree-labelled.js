@@ -64,6 +64,9 @@ function serve(app) {
           .then((x) => x.json()).catch((e) => ({ error: String(e) }));
         return { list: r.trees || [], error: r.error };
       },
+      // what the focus page's picker is built from (#generic-tree-list)
+      treeList: (dir) => fetch("http://127.0.0.1:" + PORT + "/api/focus/tree-list?modPath=" + encodeURIComponent(dir))
+        .then((x) => x.json()).catch((e) => ({ error: String(e) })),
       stop: () => { try { s.closeAllConnections(); } catch (_) {} s.close(); },
     }));
   });
@@ -94,19 +97,27 @@ function serve(app) {
     rec("its own tree is offered", !!mine, r2.list.map((t) => t.treeId).slice(0, 6));
     rec("…flagged as the mod's own", mine && mine.inMod === true, mine);
     rec("…and carries no source label", mine && !mine.sourceName, mine && mine.sourceName);
-    api.stop(); api = null;
 
-    console.log("\n[the picker] shows it, and says what opening one will do");
-    rec("the label appends the source for an inherited tree",
-      /const from = !t\.inMod && t\.sourceName \? ` — from \$\{t\.sourceName\}` : ""/.test(CLIENT), "no label");
-    rec("…and it reaches the option text", /\$\{label\}\$\{from\}`/.test(CLIENT), "not rendered");
-    rec("…with a tooltip saying whose file it edits",
-      /Opening it edits that file, not your mod's\./.test(CLIENT), "no tooltip");
-    rec("…and a fallback when the source could not be named",
-      /This tree is not in your mod\. Opening it edits the file where it lives\./.test(CLIENT), "no fallback");
-    rec("the fall-through that offers them is explained rather than left bare",
-      /#inherited-tree-unlabelled/.test(CLIENT), "no note");
-    rec("the mod's own trees still get the star", /\$\{t\.inMod \? "★ " : ""\}/.test(CLIENT), "star gone");
+    // #generic-tree-list — the picker is now a search box over every country (focus-tree-picker.js builds its rows from
+    // /api/focus/tree-list), and a tree from a layer below the mod opens WITHOUT becoming the mod's (keepRoot): it is read-only
+    // there, not "edited where it lives". The rule stands: each row says whose file it is, before the click.
+    console.log("\n[the picker] says whose file each tree is, before the click");
+    const FTP = require("./public/focus-tree-picker.js");
+    const addonList = await api.treeList(addon);
+    const ownList = await api.treeList(own);
+    rec("the list answers", addonList && addonList.ok && ownList && ownList.ok, addonList && addonList.error);
+    const rows = FTP.rowsOf(addonList);
+    const ger = rows.find((r) => r.key === "country:GER");
+    rec("the base mod's tree is offered as its country's", ger && ger.entry.treeId === "base_tree", ger && ger.entry);
+    rec("…its hint NAMES the mod it belongs to", ger && /My Base Mod/.test(ger.hint), ger && ger.hint);
+    rec("…and says it is read-only here", ger && /read-only/.test(ger.hint), ger && ger.hint);
+    rec("…with the reason the page shows when an edit is tried", ger && /My Base Mod/.test(ger.entry.readOnly), ger && ger.entry.readOnly);
+    const fromGame = rows.find((r) => r.entry && r.entry.layer === "base" && r.entry.file);
+    rec("a base-game tree says so too", !!fromGame && /base game/.test(fromGame.hint), fromGame && fromGame.hint);
+    const ita = FTP.rowsOf(ownList).find((r) => r.key === "country:ITA");
+    rec("the mod's own trees still get the star", ita && /★ your mod/.test(ita.hint) && !/read-only/.test(ita.hint), ita && ita.hint);
+    rec("app.js builds the rows from that module", /FTP\.rowsOf\(data\)/.test(CLIENT), "the picker builds its rows some other way");
+    api.stop(); api = null;
     rec("app.js parses", (() => { try { new Function(CLIENT); return true; } catch (e) { return String(e.message); } })() === true,
       (() => { try { new Function(CLIENT); return "ok"; } catch (e) { return String(e.message); } })());
     rec("…and is versioned so the change ships", /app\.js\?v=[\w]+/.test(INDEX), "no version");

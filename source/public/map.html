@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Map Editor — Nova Modding Suite</title>
-  <link rel="stylesheet" href="./styles.css?v=suite103" />
+  <link rel="stylesheet" href="./styles.css?v=hiddenbtn108" />
   <style>
     #mapWrap { position: relative; width: 100%; height: calc(100vh - 200px); min-height: 420px;
       background: #0d1117; border: 1px solid #30363d; border-radius: 8px; overflow: hidden; cursor: grab; }
@@ -581,11 +581,11 @@
           <button id="miRegionNewApply" type="button" style="background:#238636; border:1px solid #2ea043; color:#fff; border-radius:4px; cursor:pointer; font-size:11px; padding:3px 8px; white-space:nowrap;">Create</button>
         </div>
         <div class="row" id="miSupplyRow" style="display:none;">
-          <span>Supply area <span class="mi-help" data-help="SUPPLY AREA&#10;&#10;A group of STATES that share supply from a central hub. It sets how many troops the area can support before they start suffering attrition.&#10;&#10;Advanced and optional — only matters if you care about logistics tuning.">ⓘ</span></span>
+          <span>Supply area <span class="mi-help" data-help="SUPPLY AREA&#10;&#10;HOI4 has not read map/supplyareas since 1.11: supply now comes from supply hubs and railways (the 🏭 Supply hub and 🛤 Railway tools). Assigning a state here changes only Nova's supply-area view and the map/supplyareas files, which the game ignores.">ⓘ</span></span>
           <span style="display:flex; align-items:center; gap:4px;">
             <select id="miSupplySel" style="max-width:118px; padding:2px 4px; background:#161b22; border:1px solid #30363d; border-radius:4px; color:#c9d1d9; font-size:11px;"></select>
             <button id="miSupplyRename" type="button" title="Rename the selected supply area (writes localisation only — never the map files)" style="background:#21262d; border:1px solid #30363d; color:#c9d1d9; border-radius:4px; cursor:pointer; font-size:11px; padding:1px 6px;">✎</button>
-            <button id="miSupplyNew" type="button" title="Create a new, empty supply area. Then assign states to it with the dropdown." style="background:#21262d; border:1px solid #30363d; color:#7ee787; border-radius:4px; cursor:pointer; font-size:11px; padding:1px 6px;">✛</button>
+            <button id="miSupplyNew" type="button" title="Create a new, empty supply area, then assign states to it with the dropdown. HOI4 has not read map/supplyareas since 1.11, so this changes Nova's supply-area view, the map/supplyareas files, which the game ignores, and the area's name in your mod's localisation." style="background:#21262d; border:1px solid #30363d; color:#7ee787; border-radius:4px; cursor:pointer; font-size:11px; padding:1px 6px;">✛</button>
           </span>
         </div>
         <div id="miSupplyRenameRow" style="display:none; margin:0 0 4px; gap:4px; align-items:center;">
@@ -685,7 +685,7 @@
   <script src="./nova-bug-report.js?v=2"></script>
   <script src="./ai-field-assist.js"></script>
   <script src="./map-rule-labels.js?v=20"></script>
-  <script src="./country-card.js?v=2"></script>
+  <script src="./country-card.js?v=3"></script>
   <script src="./map.js?v=141"></script>
   <script src="./map-dev-warning.js"></script>
 </body>

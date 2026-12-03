@@ -247,7 +247,10 @@ try {
   {
     const CC = fs.readFileSync(path.join(__dirname, "public", "modhealth-crashcheck.js"), "utf8");
     const at = CC.indexOf('$("mhFixRegions")');
-    const open = 'insertAdjacentHTML("beforeend",';
+    // ⚠️ The note is written through showFixNote(mp, text, res) since #a-fix-note-for-the-mod-switched-away-from, which leads it
+    // with the mod's name when the modder has switched away and holds it for the newest card; this used to read the handler's own
+    // insertAdjacentHTML("beforeend", …) call. The call's whole argument list is run, with showFixNote stood in for.
+    const open = "showFixNote(";
     const s = at < 0 ? -1 : CC.indexOf(open, at);
     // ⚠️ THE END IS COUNTED, NOT GUESSED. This was `CC.indexOf("</div>`);", s)` — the note's own closing tag followed
     // immediately by the call's `);`. #a-recovery-copy-nobody-is-told-about appended the shared "where the copies went"
@@ -265,15 +268,17 @@ try {
     const expr = s < 0 || e < 0 ? "" : CC.slice(s + open.length, e);
     rec("the note the button writes was found", expr.length > 100, expr.length);
     let render = null;
-    try { render = new Function("res", "esc", "snapshotHtml", "return (" + expr + ");"); } catch (err) { rec("…and it parses", false, err.message); }
+    // the mod the card is about is still the one selected: samePath answers yes
+    try { render = new Function("res", "esc", "snapshotHtml", "samePath", "modPath", "mp", "return ((m, text, r) => text + snapshotHtml(r))(" + expr + ");"); } catch (err) { rec("…and it parses", false, err.message); }
     if (render) {
       const esc = (x) => String(x).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
       // The backup sentence is its own tested thing (test-a-mod-health-map-fix-says-where-the-copies-went.js); here it
       // is stood in for, so this section measures the repair note and nothing else.
       const snapshotHtml = () => "";
-      const html = render({ ok: true, statesAligned: 0, provincesMoved: 0, errors: [{ region: 5, error: "EPERM <locked>" }] }, esc, snapshotHtml);
+      const same = () => true, modPath = () => "M";
+      const html = render({ ok: true, statesAligned: 0, provincesMoved: 0, errors: [{ region: 5, error: "EPERM <locked>" }] }, esc, snapshotHtml, same, modPath, "M");
       rec("⭐⭐ a refused write is said, and its text escaped", /could not be written/.test(html) && /EPERM &lt;locked&gt;/.test(html), html.slice(0, 300));
-      const clean = render({ ok: true, statesAligned: 1, provincesMoved: 1, orphansPlaced: 2, errors: [] }, esc, snapshotHtml);
+      const clean = render({ ok: true, statesAligned: 1, provincesMoved: 1, orphansPlaced: 2, errors: [] }, esc, snapshotHtml, same, modPath, "M");
       rec("…placed provinces are counted, and no refusal is claimed", /Put 2 province/.test(clean) && !/could not be written/.test(clean), clean.slice(0, 300));
     }
   }

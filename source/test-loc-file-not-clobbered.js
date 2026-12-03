@@ -61,8 +61,13 @@ const server = app.listen(PORT, async () => {
     MINE_KEYS.forEach((k) => ok(`the modder's ${k} survived`, after.includes(k + ":"), keys));
     ok("…with its value intact, not just its key", /GER_my_event:0 "A Careful Plan"/.test(after), after.slice(0, 200));
 
-    // And the carried-over names actually landed, so this is not passing by simply not writing.
-    ok("the copied tree's names were carried over", keys.some((k) => /^germany_/.test(k)), keys);
+    // And the carried-over names actually landed, so this is not passing by simply not writing — in a file of the copy's own:
+    // #a-country-gets-its-own-tree (S8) puts a copy's names in `<tree id>_l_<lang>.yml`, named so no layer has that path, and
+    // never into a file of the modder's, so nothing of theirs is rewritten at all.
+    const ownLoc = r.b && r.b.locFile ? path.join(MOD, r.b.locFile) : "";
+    const ownKeys = ownLoc && fs.existsSync(ownLoc) ? keysIn(fs.readFileSync(ownLoc, "utf8")) : [];
+    ok("the copied tree's names were carried over, into a file of the copy's own",
+      ownKeys.some((k) => /^germany_/.test(k)) && path.resolve(ownLoc) !== path.resolve(MINE_ABS), { locFile: r.b && r.b.locFile, ownKeys });
 
     // A key must appear once: HOI4 keeps only the LAST duplicate, so appending blindly leaves dead lines.
     const dupes = keys.filter((k, i) => keys.indexOf(k) !== i);
@@ -72,16 +77,9 @@ const server = app.listen(PORT, async () => {
     ok("the file still starts with the BOM", after.charCodeAt(0) === 0xfeff, after.charCodeAt(0));
     ok("…and has exactly one l_english: header", (after.match(/^﻿?l_english:/gm) || []).length === 1, after.slice(0, 60));
 
-    // The raw write took no backup. safeModWrite does.
-    const appData = process.platform === "win32" ? (process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"))
-      : process.platform === "darwin" ? path.join(os.homedir(), "Library", "Application Support")
-      : (process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"));
-    const NOVA_BACKUPS = path.join(appData, "NovaModdingSuite", "backups");
-    let backed = false;
-    try {
-      backed = fs.readdirSync(NOVA_BACKUPS).some((f) => /germany_l_english/i.test(f) && /copy-generic-focus-tree/.test(f));
-    } catch (_) {}
-    ok("the file was backed up before it changed", backed, NOVA_BACKUPS);
+    // The raw write took no backup. Now the modder's file is not written at all (the names have a file of their own), which is
+    // the stronger answer: byte for byte what it was, so there is nothing a backup would have to give back.
+    ok("the modder's file is byte for byte what it was", after === MINE, after.slice(0, 120));
 
     // Doing it again must replace those keys, not stack a second copy of each.
     await post("/api/mod/copy-generic-focus-tree", { modPath: MOD, fileName: "germany2" });

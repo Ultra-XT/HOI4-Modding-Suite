@@ -173,9 +173,11 @@ console.log("\n[⭐ the sibling] the validator must not warn about what the seri
 
 console.log("\n[the corpus] this shape is real, not hypothetical");
 {
-  const CZE = "D:/SteamLibrary/steamapps/workshop/content/394360/2777392649/common/national_focus/czech_republic.txt";
-  if (!fs.existsSync(CZE)) {
-    console.log("     SKIPPED — Millennium Dawn is not installed");
+  // Millennium Dawn has since renamed the file 05_czech_republic.txt: found by the end of its name
+  const ND = "D:/SteamLibrary/steamapps/workshop/content/394360/2777392649/common/national_focus";
+  const CZE = (() => { try { const f = fs.readdirSync(ND).find((n) => /(^|_)czech_republic\.txt$/i.test(n)); return f ? path.join(ND, f) : ""; } catch (_) { return ""; } })();
+  if (!CZE) {
+    console.log("     SKIPPED — Millennium Dawn is not installed, or ships no czech_republic.txt");
     rec("the corpus check is skipped only because the mod is absent", true, "skipped");
   } else {
     const t = fs.readFileSync(CZE, "utf8");

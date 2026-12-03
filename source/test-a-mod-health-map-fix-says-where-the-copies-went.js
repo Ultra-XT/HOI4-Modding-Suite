@@ -261,10 +261,18 @@ async function clickOffered(p, id) {
           same, pageFn ? cases.map((c) => [pageFn(c), note(c)]).filter(([a, b]) => a !== b) : "no helper");
       }
       // Derived, so a third button cannot be added without adopting it: every fix handler in the panel that posts
-      // to /api/map/ and writes a note must read the snapshot.
-      const handlers = (CRASHCHECK.match(/fetch\("\/api\/map\/(?:fix-duplicate-states|repair-region-overlaps)"/g) || []).length;
-      const reads = (CRASHCHECK.match(/(?<!function\s)snapshotHtml\(res\)/g) || []).length;
-      rec("⭐⭐ every fix button in the panel reads the snapshot (derived from the posts)", handlers > 0 && reads === handlers, { handlers, reads });
+      // to /api/map/ and writes a note must read the snapshot. ⚠️ Since #a-fix-note-for-the-mod-switched-away-from each
+      // handler writes its note through the one writer, showFixNote(mp, text, res), which reads it; this counted each
+      // handler's own snapshotHtml(res) call. One writer call per handler, and that writer reading the snapshot of its res.
+      const { maskJsComments } = require("./testlib-strip-comments.js");
+      const CC = maskJsComments(CRASHCHECK);
+      const handlers = (CC.match(/fetch\("\/api\/map\/(?:fix-duplicate-states|repair-region-overlaps)"/g) || []).length;
+      const writes = (CC.match(/(?<!function\s)showFixNote\(mp,/g) || []).length;
+      // (bug pass 5: the writer takes a tail too, said only while the fixed mod is selected when the note is drawn)
+      const wAt = CC.search(/function showFixNote\(mp, text, res(?:, [^)]*)?\) \{/);
+      const writer = wAt < 0 ? "" : CC.slice(wAt, CC.indexOf("\n  }", wAt));
+      rec("⭐⭐ every fix button in the panel reads the snapshot (derived from the posts)",
+        handlers > 0 && writes === handlers && /snapshotHtml\(res\)/.test(writer), { handlers, writes, writer: writer.slice(0, 200) });
       // CSP: this change is script-only, and a Windows path goes into innerHTML, so it must be escaped.
       rec("no inline handler was introduced", !/on(click|error|load)\s*=\s*["']/.test(CRASHCHECK));
       rec("⭐ the path is escaped before it reaches innerHTML", /esc\(note\.trim\(\)\)/.test(CRASHCHECK));

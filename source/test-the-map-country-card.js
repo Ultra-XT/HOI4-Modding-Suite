@@ -76,7 +76,7 @@ const { createApp } = require("./server.js");
   rec("⭐ its national spirit on day one, by name", card.spirits.list.includes("Iron Will"), card.spirits);
   rec("the title is the country's name, with the tag beside it", card.title === "Germany" && card.tag === "GER", { title: card.title, tag: card.tag });
   rec("the footprint and capital the map knows are carried through", card.footprint && card.footprint.states === 2 && card.capital && card.capital.id === 1, { footprint: card.footprint, capital: card.capital });
-  rec("⭐⭐ 🎯 Focus tree opens THAT tree in the focus editor (its path in ?file=)", card.links.focus === "index.html?file=" + encodeURIComponent(tree.tree.file) && fs.existsSync(tree.tree.file), card.links.focus);
+  rec("⭐⭐ 🎯 Focus tree opens the focus editor on THIS country (?tag=GER), where its list opens the tree the game gives it", card.links.focus === "index.html?tag=GER" && fs.existsSync(tree.tree.file), card.links.focus);
   rec("the server says which layer the tree is in (the base game's), and a tree with no DLC gate says nothing of one", tree.tree.layer === "base" && !/counts on/.test(card.focus.text) && card.focusNote === "", { layer: tree.tree.layer, text: card.focus.text });
   rec("⭐ the other makers open for this country (?tag=GER)", card.links.research === "research.html?tag=GER" && card.links.setup === "country-setup.html?tag=GER" && card.links.army === "army.html?tag=GER", card.links);
 
@@ -94,22 +94,25 @@ const { createApp } = require("./server.js");
   card = CC.build({ tag: "GER", tree: { error: "boom" }, ideas: refusedIdeas });
   rec("a refused request's own words reach the card (a missing tag is a 400 that says so)", /tag/i.test(card.ideasError) && card.laws.length === 0, { ideasError: card.ideasError });
   rec("…and a focus answer that failed is 'could not tell', never a tree", card.focus.tone === "unknown" && /boom/.test(card.focus.text), card.focus);
-  rec("with no tree, 🎯 Focus tree opens the focus editor as it is", card.links.focus === "index.html", card.links.focus);
+  rec("with no tree known, 🎯 Focus tree still opens the focus editor on the country (?tag=GER): its list finds the tree", card.links.focus === "index.html?tag=GER", card.links.focus);
+  rec("…and with no country, the focus editor as it is", CC.build({ tag: "", tree: null, ideas: null }).links.focus === "index.html", CC.build({ tag: "", tree: null, ideas: null }).links.focus);
 
-  console.log("\n3b. ⭐⭐ A tree from a mod yours builds on is named, but 🎯 does not open it (#a-dependency-tree-became-the-active-mod)");
+  console.log("\n3b. ⭐⭐ A tree from a mod yours builds on is named, and 🎯 opens the COUNTRY, never that file (#a-dependency-tree-became-the-active-mod)");
   {
-    // Opening a dependency's file in the focus editor makes that dependency the mod every page edits: the card's one click
-    // would have moved the user's whole session into somebody else's mod. The card names where the tree is instead.
+    // Opening a dependency's file by ?file= made that dependency the mod every page edits: the card's one click would have moved
+    // the user's whole session into somebody else's mod. 🎯 opens the country instead (?tag=, #generic-tree-list): the focus page
+    // shows the tree the game gives it without changing the working mod, and never writes into a dependency's file
+    // (e2e-focus-country-view.js drives that page; test-country-view-writes-nothing-into-the-tree-it-shows.js holds its writes).
     const dep = await cardFor("ENG", {}, ADDON);
     const t = dep.tree.tree || {};
     rec("(precondition: the addon's ENG gets the tree of the mod it builds on)", t.treeId === "dep_english_focus" && t.sourceName === "Dep Base", t);
     rec("⭐⭐ the server says the tree is a dependency's", t.layer === "dependency", t.layer);
-    rec("⭐⭐ 🎯 opens the focus editor as it is — never ?file= a dependency's tree", dep.card.links.focus === "index.html", dep.card.links.focus);
-    rec("⭐ the card says whose tree it is, and how to edit it on purpose", /Dep Base/.test(dep.card.focusNote) && /tree list/.test(dep.card.focusNote), dep.card.focusNote);
+    rec("⭐⭐ 🎯 opens the focus editor on the country (?tag=ENG) — never ?file= a dependency's tree", dep.card.links.focus === "index.html?tag=ENG", dep.card.links.focus);
+    rec("⭐ the card says whose tree it is, and that Nova does not write into it", /^That tree is Dep Base's, not your mod's/.test(dep.card.focusNote) && /does not write into Dep Base\.$/.test(dep.card.focusNote), dep.card.focusNote);
     const own = await cardFor("ENG", {}, OWN);
     const o = own.tree.tree || {};
-    rec("⭐ a tree in the mod itself is layer 'mod', and 🎯 opens it (?file=), with no note", o.layer === "mod" && o.treeId === "own_english_focus"
-      && own.card.links.focus === "index.html?file=" + encodeURIComponent(o.file) && own.card.focusNote === "", { layer: o.layer, link: own.card.links.focus, note: own.card.focusNote });
+    rec("⭐ a tree in the mod itself is layer 'mod', and 🎯 opens the country (?tag=ENG), with no note", o.layer === "mod" && o.treeId === "own_english_focus"
+      && own.card.links.focus === "index.html?tag=ENG" && own.card.focusNote === "", { layer: o.layer, link: own.card.links.focus, note: own.card.focusNote });
   }
 
   console.log("\n3c. ⭐ A tree that counts on a DLC says so (the server scores trees as if every DLC were owned)");
@@ -163,7 +166,7 @@ const { createApp } = require("./server.js");
   rec("⭐ a card button asks mapHasUnsavedWork() before it leaves the map", /mapHasUnsavedWork\(\)[\s\S]*window\.location\.href = href/.test(nav), nav.slice(0, 200));
   // Every button in the card's markup has a link, and every link's page reads the parameter the link carries.
   const buttons = [...MAPHTML.matchAll(/data-cc-open="([a-z]+)"/g)].map((m) => m[1]);
-  const L = CC.links("GER", { tree: { file: "C:/x/common/national_focus/y.txt", layer: "base" } });
+  const L = CC.links("GER");
   rec("each button in the card has a link, and each link a button", buttons.length === Object.keys(L).length && buttons.every((b) => L[b]), { buttons, links: Object.keys(L) });
   const unread = [];
   for (const [key, href] of Object.entries(L)) {

@@ -48,13 +48,13 @@
     }
   }
 
-  /** The focus editor opens a tree from the mod or the base game. A dependency's tree it does not: opening one there makes that
-   *  dependency the mod being edited, on every page — the card says where the tree is instead. */
-  const openableTree = (tree) => !!(tree && tree.tree && tree.tree.file && (tree.tree.layer === "mod" || tree.tree.layer === "base"));
+  /** A tree in a mod yours builds on: 🎯 shows it, and the focus editor never writes into it (#generic-tree-list). It used to open
+   *  only your own trees, because opening a dependency's file there made that dependency the mod every page edited. */
   function focusNote(tree) {
     const t = tree && tree.tree;
     if (!t || t.layer !== "dependency") return "";
-    return `That tree is ${t.sourceName || "a mod yours builds on"}'s, not your mod's: 🎯 opens your own trees. To change it, open it from the focus editor's tree list, which edits ${t.sourceName || "that mod"}'s file.`;
+    const src = t.sourceName || "a mod yours builds on";
+    return `That tree is ${src}'s, not your mod's: 🎯 shows it, and Nova does not write into ${t.sourceName || "that mod"}.`;
   }
 
   /** Its laws, one row per category: the law's name (or id), and whether the history sets it or it is the default. */
@@ -93,11 +93,12 @@
     ];
   }
 
-  /** Where each maker opens FOR THIS COUNTRY. The focus editor opens the tree the game gives it, when there is one. */
-  function links(tag, tree) {
+  /** Where each maker opens FOR THIS COUNTRY. The focus editor opens the country in its country list (?tag=): its own tree, or the
+   *  tree it starts with, shown as it sees it — whichever mod or game file that is, and with the working mod unchanged. */
+  function links(tag) {
     const t = encodeURIComponent(tag);
     return {
-      focus: openableTree(tree) ? "index.html?file=" + encodeURIComponent(tree.tree.file) : "index.html",
+      focus: t ? "index.html?tag=" + t : "index.html",
       research: "research.html?tag=" + t,
       setup: "country-setup.html?tag=" + t,
       army: "army.html?tag=" + t,
@@ -124,7 +125,7 @@
       ideasError: ideas && ideas.error ? String(ideas.error) : "",
       startDate: ideas && ideas.startDate ? ideas.startDate : null,
       historyInMod: !!(ideas && ideas.inMod),
-      links: links(T, tree),
+      links: links(T),
     };
   }
 

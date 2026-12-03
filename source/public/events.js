@@ -21,6 +21,15 @@ document.addEventListener("DOMContentLoaded", () => {
   const eventPictureId = document.getElementById("eventPictureId");
   const uploadStatus = document.getElementById("uploadStatus");
   const eventPicturePreview = document.getElementById("eventPicturePreview");
+  // The upload line's resting text, as the page ships it, so loading another event can put it back. An upload's
+  // "Successfully converted…" belongs to the event it was made for: left standing under the next event, it read as that
+  // event's upload having worked when nothing had been sent. #event-picture-repick-does-nothing
+  const uploadStatusIdle = uploadStatus ? { text: uploadStatus.textContent, color: uploadStatus.style.color } : null;
+  function resetPictureUploadStatus() {
+    if (!uploadStatus || !uploadStatusIdle) return;
+    uploadStatus.textContent = uploadStatusIdle.text;
+    uploadStatus.style.color = uploadStatusIdle.color;
+  }
 
   // Retrieve active mod path from localStorage
   function getModPath() {
@@ -160,6 +169,10 @@ document.addEventListener("DOMContentLoaded", () => {
   // from the mod's real start date. If the date is BEFORE the start, we warn (the game can't fire earlier).
   let eventOwners = new Set();   // tags the user wants this event to fire for
   let loadedOwners = new Set();  // tags that already had it when the event loaded (to unwire removals)
+  // ⛔ #a-duplicated-event-is-fired-by-its-chips — …and the event id loadedOwners (and loadedEventDays/Hours below) were
+  // read for: what is on disk for THAT id, and nothing else. ⧉ Duplicate and ✨ AI generate turn the form into a NEW event
+  // and keep its chips, so a Save diffing the new id against the old one's owners found nothing to add.
+  let loadedOwnersFor = null;
   // #all-countries-date-never-written — the schedule that was on disk when the event loaded. The fire date
   // does not live in the event file; it lives in the on_startup grant, so the only way to tell whether it
   // needs rewriting is to remember what it was.
@@ -305,9 +318,15 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     return { days, hours, valid: true };
   }
+  // ⛔ #a-mod-switch-carries-the-open-item-into-the-next-mod — the newest load or clear wins, as in owner-bridge.js (loadGen).
+  // The countries and the date of an event opened just before the mod changed arrived after the switch had cleared them, and
+  // the next event saved there was fired for those countries, on that date, in the mod now selected.
+  let eventBridgeGen = 0;
   function clearEventBridge() {
+    eventBridgeGen++;
     eventOwners = new Set();
     loadedOwners = new Set();
+    loadedOwnersFor = null; // #a-duplicated-event-is-fired-by-its-chips
     loadedEventDays = 0; loadedEventHours = 0; // #all-countries-date-never-written
     setDateFields("", "", "", "");
     const hint = document.getElementById("eventDateHint"); if (hint) hint.textContent = "";
@@ -315,14 +334,18 @@ document.addEventListener("DOMContentLoaded", () => {
     updateBridgeStatus();
   }
   async function loadEventBridge() {
+    const myGen = ++eventBridgeGen;
     const fullId = eventFullId();
     const start = await getModStartDate();
+    if (myGen !== eventBridgeGen) return;
     if (!fullId) { clearEventBridge(); return; }
     try {
       const d = await (await fetch(`/api/history/event-countries?itemId=${encodeURIComponent(fullId)}&modPath=${encodeURIComponent(getModPath())}`)).json();
+      if (myGen !== eventBridgeGen) return;
       const tags = (d && d.tags) || [];
       if (d && d.all) { eventOwners = new Set(["__ALL__"]); loadedOwners = new Set(["__ALL__"]); }
       else { eventOwners = new Set(tags); loadedOwners = new Set(tags); }
+      loadedOwnersFor = fullId; // #a-duplicated-event-is-fired-by-its-chips — the id asked about, not whatever the form holds now
       const days = (d && d.days) || 0;
       const hours = (d && d.hours) || 0;
       loadedEventDays = days; loadedEventHours = hours; // #all-countries-date-never-written
@@ -344,7 +367,8 @@ document.addEventListener("DOMContentLoaded", () => {
       }
       await syncDateHint();
     } catch (_e) {
-      eventOwners = new Set(); loadedOwners = new Set();
+      if (myGen !== eventBridgeGen) return;
+      eventOwners = new Set(); loadedOwners = new Set(); loadedOwnersFor = null;
     }
     renderOwnerChips();
     updateBridgeStatus();
@@ -412,8 +436,9 @@ document.addEventListener("DOMContentLoaded", () => {
       trigEl.innerHTML = '<span style="color:#8b949e;">Couldn\'t look up what fires this event.</span>';
     }
   }
-  // Write the chosen owners into the game (called after the event file is saved, with the final id).
-  async function syncEventOwnersToGame(fullId) {
+  // Write the chosen owners into the game (called after the event file is saved, with the final id, and the id the save
+  // says it renamed it from, if it did).
+  async function syncEventOwnersToGame(fullId, renamedFrom) {
     if (!fullId) return { failed: [] };
     const t = await syncDateHint();
     const eventDays = Math.max(0, t.days || 0);
@@ -444,6 +469,19 @@ document.addEventListener("DOMContentLoaded", () => {
     const attempt = async (who, run) => {
       try { await run(); return true; } catch (e) { failed.push({ who, error: (e && e.message) || String(e) }); return false; }
     };
+    // ⛔ #a-duplicated-event-is-fired-by-its-chips — WHAT IS ON DISK FOR THIS ID, NOT FOR THE ONE THE CHIPS WERE READ FOR.
+    //
+    // loadedOwners is the baseline everything below is sent against, and it describes loadedOwnersFor. ⧉ Duplicate and
+    // ✨ AI generate turn the form into a NEW event and keep its chips; so does a rename the save did not carry out (the
+    // old id is not in the mod's own file, and the reply says renamedFrom: null). No history fires the new id yet, but
+    // against the old id's owners there was nothing to add: a Duplicate of Switzerland's BBA_SWI_annual_election.00 sent
+    // nothing while the page said "Saving will fire this event for 1 country", and no country fired the copy. Every chip
+    // used to be sent on every Save, so the copy was fired; so it is again, each chip an owner to add, none to remove. A
+    // rename the save carried out re-pointed the mod's history lines itself, so its owners still hold.
+    if (loadedOwnersFor !== fullId && !(renamedFrom && loadedOwnersFor === renamedFrom)) {
+      loadedOwners = new Set();
+      loadedEventDays = 0; loadedEventHours = 0;
+    }
     const wasAll = loadedOwners.has("__ALL__"), isAll = eventOwners.has("__ALL__");
     // Toggle the single on_startup → every_country grant when "All countries" is turned on/off.
     // #all-countries-date-never-written — THE DATE LIVES IN THIS GRANT, SO A CHANGED DATE HAS TO REWRITE IT.
@@ -462,7 +500,12 @@ document.addEventListener("DOMContentLoaded", () => {
     const allRemoved = (!isAll && wasAll) ? await attempt("All countries", () => post("/api/history/set-startup-all", { itemId: fullId, itemType: "event", active: false, modPath: getModPath() })) : true;
     const writes = [];
     if (!isAll) {
-      eventOwners.forEach((tag) => { if (tag !== "__ALL__") writes.push({ tag, active: true }); });
+      // ⛔ #a-history-event-firing-is-the-authors — only what changed, the test the All-countries branch above makes: an
+      // owner the event did not have when it loaded, or every owner when the fire date moved. This sent every owner on
+      // every Save, and the server rebuilt how each one's history fires the event — a Save that changed nothing took
+      // Switzerland's BBA_SWI_annual_election.00 out of its DLC and start-date checks. A renamed event's history lines
+      // are re-pointed by the save itself (renameEventRefsInCountryHistory), so they need nothing sent here.
+      eventOwners.forEach((tag) => { if (tag !== "__ALL__" && (scheduleChanged || !loadedOwners.has(tag))) writes.push({ tag, active: true }); });
       loadedOwners.forEach((tag) => { if (tag !== "__ALL__" && !eventOwners.has(tag)) writes.push({ tag, active: false }); });
     } else {
       loadedOwners.forEach((tag) => { if (tag !== "__ALL__") writes.push({ tag, active: false }); });
@@ -479,6 +522,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!allAdded) nowLoaded.delete("__ALL__");
     if (!allRemoved) nowLoaded.add("__ALL__");
     loadedOwners = nowLoaded;
+    loadedOwnersFor = fullId; // #a-duplicated-event-is-fired-by-its-chips — they now describe the id just saved
     // #all-countries-date-never-written — re-anchor the schedule too, or a second save in the same session
     // would compare against the ORIGINAL date and rewrite a grant that is already correct. Only when the
     // write went through: after a failure the disk still holds the old delay.
@@ -517,6 +561,9 @@ document.addEventListener("DOMContentLoaded", () => {
     const isVanilla = !!(sel.options[sel.selectedIndex] && sel.options[sel.selectedIndex].dataset.vanilla === "1");
     banner.style.display = isVanilla ? "" : "none";
     setWriteControlsLocked(isVanilla && !vanillaEditsAllowed);
+    // ⛔ #a-label-never-says-read-only-while-save-writes — with "Allow editing vanilla game files" on, Save is not locked above and
+    // writes into the game's own files: the banner says so instead of "read-only" (loading-overlay.js, novaVanillaBanner).
+    if (typeof window.novaVanillaBanner === "function") window.novaVanillaBanner(banner, { editsAllowed: isVanilla && vanillaEditsAllowed });
   }
 
   // Initialize Active Mod Selector
@@ -763,6 +810,14 @@ document.addEventListener("DOMContentLoaded", () => {
             document.getElementById("eventType").value = evt.type || "country_event";
             document.getElementById("eventTitle").value = unescapeLocForEdit(evt.title || "");
             document.getElementById("eventDescription").value = unescapeLocForEdit(evt.description || "");
+            // ⛔ #a-conditional-title-box-stays-empty — …and EMPTY for that form, as the note below says. The list's `title`
+            // and `description` fall back to the `<id>.t` / `<id>.d` keys (the cards and the Decisions and Focus pickers read
+            // them), so the boxes showed a text the event does not use for its title: the base game's aat_news.100 showed
+            // its fourth option's button text as the description. An edit there was thrown away by the save, which keeps
+            // the block form as it is, while the page said it had generated the localisation.
+            const hasBranches = (b) => Array.isArray(b) && b.length > 0;
+            if (hasBranches(evt.titleBranches)) document.getElementById("eventTitle").value = "";
+            if (hasBranches(evt.descBranches)) document.getElementById("eventDescription").value = "";
             // A `desc = { text = KEY trigger = { … } }` block has no single key, so the box above is empty
             // for it — correctly, because writing one branch's text back would flatten a block that has
             // several. Kept OUT of the box and used only by the preview, so the author can finally see the
@@ -773,6 +828,7 @@ document.addEventListener("DOMContentLoaded", () => {
             refreshDynamicTextHint("eventDescription", "eventDescDynamicHint");
             document.getElementById("eventPictureId").value = evt.picture || "";
             updateIconPreview(evt.picture || "");
+            resetPictureUploadStatus(); // the last upload was for the event that was open before this one
             if (document.getElementById("eventTriggeredOnly")) {
               document.getElementById("eventTriggeredOnly").value = evt.triggeredOnly === "yes" ? "yes" : "no";
             }
@@ -905,36 +961,49 @@ document.addEventListener("DOMContentLoaded", () => {
   // Live search input filtering
   const eventsSearchInput = document.getElementById("eventsListSearch");
 
+  // ⛔ #a-mod-switch-carries-the-open-item-into-the-next-mod — the newest list wins. A list still loading for the mod just
+  // left (a big mod's takes seconds) landed over the next mod's, and an event clicked in it opened with its own file name:
+  // Save then wrote the first mod's event into the second. The Spirit and Character lists drop a stale answer the same way.
+  let eventsListSeq = 0;
+  // True from a mod switch until the next mod's list is drawn: the search then has nothing to redraw (see the switch's clear).
+  let eventsListAwaitsMod = false;
   async function loadEventsList() {
     const eventsList = document.getElementById("eventsList");
     if (!eventsList) return;
+    const seq = ++eventsListSeq;
     try {
       const response = await fetch(`/api/events/list?modPath=${encodeURIComponent(getModPath())}`);
       const data = await response.json();
+      if (seq !== eventsListSeq) return;
       if (data.error) throw new Error(data.error);
 
-      if (!data.events || data.events.length === 0) {
-        allEvents = [];
-      } else {
-        allEvents = data.events;
-      }
+      const events = (!data.events || data.events.length === 0) ? [] : data.events;
       // Pull every event's registered start-game fire time in one pass, plus the mod start date so we
       // can turn a day-offset into a real calendar date on each card. Best-effort: a failure just hides
       // the time badges, it never blocks the list.
+      let schedules = {};
       try {
         const sched = await (await fetch(`/api/history/event-schedules?modPath=${encodeURIComponent(getModPath())}`)).json();
-        eventSchedules = (sched && sched.schedules) || {};
-      } catch (_e) { eventSchedules = {}; }
+        schedules = (sched && sched.schedules) || {};
+      } catch (_e) { schedules = {}; }
       await getModStartDate(); // warm modStartCache so the synchronous render can read it
+      if (seq !== eventsListSeq) return;
+      allEvents = events;
+      eventSchedules = schedules;
+      eventsListAwaitsMod = false;
       const searchVal = eventsSearchInput ? eventsSearchInput.value.toLowerCase().trim() : "";
       renderEventsList(allEvents, searchVal);
     } catch (err) {
+      if (seq !== eventsListSeq) return;
+      eventsListAwaitsMod = false;
       eventsList.innerHTML = `<div style="padding: 12px; color: #f85149; font-size: 13px;">Error: ${err.message}</div>`;
     }
   }
 
   if (eventsSearchInput) {
     eventsSearchInput.addEventListener("input", (e) => {
+      // Still loading the mod just switched to: the list it draws reads the search box when it lands.
+      if (eventsListAwaitsMod) return;
       const val = e.target.value.toLowerCase().trim();
       renderEventsList(allEvents, val);
     });
@@ -1614,6 +1683,18 @@ document.addEventListener("DOMContentLoaded", () => {
     loadedConditionalTitle = null;
     activeDraft = null;
     autoSelectFullId = null;
+    // ⛔ #a-mod-switch-carries-the-open-item-into-the-next-mod — …and the list, which stayed on screen until the next mod's
+    // arrived (seconds, on a big mod). Each card opens its event from what the list read, file name and all, so a card
+    // clicked in that time put the mod being left's event into this emptied editor, and Save wrote it into the mod now
+    // selected under "Successfully saved". Typing in the search redrew it too, from allEvents. The Spirit and Character
+    // lists say Loading at once; this one does now, and keeps nothing of the old mod's to redraw.
+    allEvents = [];
+    eventSchedules = {};
+    eventsListAwaitsMod = true;
+    {
+      const list = document.getElementById("eventsList");
+      if (list) list.innerHTML = `<div style="padding: 12px; color: #8b949e; font-size: 13px;">Loading events…</div>`;
+    }
     const panel = document.querySelector(".event-editor-panel");
     if (panel) {
       // Same scope and same exclusion as the watcher: the AI prompt is an instruction to the generator,
@@ -1634,7 +1715,14 @@ document.addEventListener("DOMContentLoaded", () => {
     // code already deselects. An .event-item selector matches nothing here and would have left the old mod's
     // card highlighted next to an empty editor.
     document.querySelectorAll(".event-item-card").forEach((el) => el.classList.remove("active"));
+    // ⛔ #an-emptied-event-editor-says-so — the status still said "Loaded <the event just left>!" over the emptied editor; the
+    // Decisions, Spirit and Character makers say this on a mod switch.
+    {
+      const status = document.getElementById("aiStatus");
+      if (status) { status.textContent = "Pick an event from the list, or create a new one."; status.style.color = "#8b949e"; }
+    }
     try { updateIconPreview(""); } catch (_) {}
+    resetPictureUploadStatus();
     try { updateLivePreview(); } catch (_) {}
     // Re-baseline last: the form is empty ON PURPOSE, so it must not read as unsaved work the user did.
     if (evUnsaved) { try { evUnsaved.markClean(); } catch (_) {} }
@@ -1661,6 +1749,10 @@ document.addEventListener("DOMContentLoaded", () => {
   eventPictureUpload.addEventListener("change", async (e) => {
     if (!e.target.files || e.target.files.length === 0) return;
     const file = e.target.files[0];
+    // #event-picture-repick-does-nothing — clear the input's value so picking the SAME file again still fires a change
+    // event, as the Decisions page does (public/decisions.js). Without it, re-picking one picture — to retry after a failed
+    // conversion, or to reuse it on the next event — sent nothing and said nothing.
+    const resetPicker = () => { try { e.target.value = ""; } catch (_) {} };
     const formData = new FormData();
     formData.append("image", file);
     
@@ -1690,9 +1782,11 @@ document.addEventListener("DOMContentLoaded", () => {
       // /api/buildings/icon-file. Resolving a brand-new sprite through sprite-url can miss on a cold
       // sprite map (Millennium Dawn) and fall back to a placeholder — which looked like "upload did nothing".
       updateIconPreview(data.spriteName, data.ddsPath);
+      resetPicker();
     } catch (err) {
       uploadStatus.textContent = `Error: ${err.message}`;
       uploadStatus.style.color = "#f85149";
+      resetPicker(); // …especially after a failure, so the same file can simply be tried again
     }
   });
 
@@ -2178,17 +2272,37 @@ The JSON object must have this exact structure:
   // Create New Event button click handler
   // Duplicate: make an editable COPY of the loaded event with a fresh non-colliding id in the SAME
   // namespace, ready to Save as a new event (the original is untouched). Speeds up event-chain building.
-  function allEventFullIds() {
+  // #duplicate-reuses-an-inherited-event-id — FREE MEANS FREE IN THE GAME. The game loads the mod's dependencies and the base
+  // game under it, so an id one of them defines is taken: counting the mod's own events alone offered an add-on over Millennium
+  // Dawn arab_spring.3, which MD's 00_arab_spring.txt already defines. GET /api/events/ids answers every id of the load order
+  // (the inherited list knows them too, but is 19 MB on MD); asked once per mod, and an answer that failed is not kept.
+  let loadOrderEventIds = { modPath: null, promise: null };
+  function loadOrderEventIdsFor(modPath) {
+    if (loadOrderEventIds.modPath !== modPath || !loadOrderEventIds.promise) {
+      const promise = fetch(`/api/events/ids?modPath=${encodeURIComponent(modPath)}`)
+        .then((r) => r.json())
+        .then((d) => {
+          if (!d || d.error || !Array.isArray(d.ids)) throw new Error((d && d.error) || "no ids in the answer");
+          return d.ids;
+        });
+      loadOrderEventIds = { modPath, promise };
+      promise.catch(() => { if (loadOrderEventIds.promise === promise) loadOrderEventIds = { modPath: null, promise: null }; });
+    }
+    return loadOrderEventIds.promise;
+  }
+  function allEventFullIds(more) {
     const s = new Set();
     (allEvents || []).forEach((e) => { if (e && e.fullId) s.add(e.fullId); });
+    (more || []).forEach((id) => { if (id) s.add(String(id)); });
     return s;
   }
-  function uniqueEventLocalId(namespace, base) {
+  // `more`: the load order's ids (loadOrderEventIdsFor), counted as taken beside the mod's own.
+  function uniqueEventLocalId(namespace, base, more) {
     // HOI4 event ids MUST be `<namespace>.<integer>` (wiki, Event modding: everything after the last dot is
     // converted to an integer — a non-numeric id converts to 0, so EVERY such event becomes the same event,
     // plus "Failed to create id" errors). The old `_copy` suffix minted exactly that broken form; mint the
     // next free NUMBER in the namespace instead.
-    const ids = allEventFullIds();
+    const ids = allEventFullIds(more);
     let next = 0;
     ids.forEach((fid) => {
       const m = /^(.+)\.(\d+)$/.exec(String(fid || ""));
@@ -2202,7 +2316,7 @@ The JSON object must have this exact structure:
   }
   const duplicateEventBtn = document.getElementById("duplicateEventBtn");
   if (duplicateEventBtn) {
-    duplicateEventBtn.addEventListener("click", () => {
+    duplicateEventBtn.addEventListener("click", async () => {
       // A copy is a NEW event. Forget where the form was loaded from, or the save reads the changed id as a
       // rename and removes the event being copied — the mistake this loop already made on characters.
       const ns = (document.getElementById("eventNamespace").value || "").trim();
@@ -2211,7 +2325,17 @@ The JSON object must have this exact structure:
         (window.nbAlert || window.alert)("Load or select an event first — Duplicate then makes an editable copy of it.");
         return;
       }
-      const copyId = uniqueEventLocalId(ns, cur);
+      // The load order's ids (#duplicate-reuses-an-inherited-event-id). The first ask can take a moment on a big base mod: a form
+      // switched to another event meanwhile is left alone, and the wait ends by asking for the read-only lock again, which passes
+      // over a disabled button. Unanswered, the mod's own ids still count, and Save warns.
+      const startedOn = loadedEventFullId, label = duplicateEventBtn.textContent;
+      let below = [];
+      duplicateEventBtn.disabled = true; duplicateEventBtn.textContent = "Checking ids…";
+      try { below = await loadOrderEventIdsFor(getModPath()); } catch (_) { below = []; }
+      finally { duplicateEventBtn.disabled = false; duplicateEventBtn.textContent = label; updateVanillaBanner(); }
+      if (loadedEventFullId !== startedOn || (document.getElementById("eventNamespace").value || "").trim() !== ns
+        || (document.getElementById("eventId").value || "").trim() !== cur) return;
+      const copyId = uniqueEventLocalId(ns, cur, below);
       loadedEventFullId = null;
       document.getElementById("eventId").value = copyId;
       // #duplicate-shares-option-keys — the option NAME inputs still hold the original's localisation keys
@@ -2229,12 +2353,24 @@ The JSON object must have this exact structure:
         // deliberately shared or hand-written, and is not ours to rewrite.
         if (v.startsWith(oldOptPrefix)) el.value = newOptPrefix + v.slice(oldOptPrefix.length);
       });
+      // ⛔ #a-duplicated-conditional-event-keeps-its-text — an event whose title or description is conditional opens with
+      // that box empty (#a-conditional-title-box-stays-empty), because its save keeps the `title = { text = … trigger = …
+      // }` blocks as they are. A copy has no blocks of its own to keep: it was written with `title = <copy>.t` and no
+      // localisation, so in game it read as that key, while the page said it had generated the localisation. The copy
+      // gets the text the preview shows instead, the branch HOI4 falls back to, and the preview stops showing the
+      // original's blocks, which the copy does not have.
+      [["eventTitle", loadedConditionalTitle], ["eventDescription", loadedConditionalDesc]].forEach(([boxId, cond]) => {
+        const box = document.getElementById(boxId);
+        if (box && !box.value.trim() && cond && cond.text) box.value = unescapeLocForEdit(cond.text);
+      });
+      loadedConditionalTitle = null;
+      loadedConditionalDesc = null;
       const titleEl = document.getElementById("eventTitle");
       if (titleEl && titleEl.value) titleEl.value = titleEl.value.replace(/\s*\(copy\)\s*$/i, "") + " (copy)";
       // It's now a NEW, unsaved event: drop the active selection + hide Delete until it's saved.
       document.querySelectorAll(".event-item-card").forEach((el) => el.classList.remove("active"));
       const delBtn = document.getElementById("deleteEventBtn"); if (delBtn) delBtn.classList.add("is-hidden");
-      ["eventId", "eventTitle"].forEach((id) => {
+      ["eventId", "eventTitle", "eventDescription"].forEach((id) => {
         const el = document.getElementById(id);
         if (el) { el.dispatchEvent(new Event("input", { bubbles: true })); el.dispatchEvent(new Event("change", { bubbles: true })); }
       });
@@ -2282,6 +2418,7 @@ The JSON object must have this exact structure:
       document.getElementById("eventPictureId").value = defaultPictureFor("country_event");
       updateIconPreview(defaultPictureFor("country_event"));
       document.getElementById("eventPictureUpload").value = "";
+      resetPictureUploadStatus();
       document.getElementById("optionsList").innerHTML = "";
       document.getElementById("aiEventPrompt").value = "";
       document.getElementById("aiStatus").textContent = "Starter Event Template Ready! Fill in details and click 'Save Event' above to add it to your sidebar.";
@@ -2397,6 +2534,13 @@ The JSON object must have this exact structure:
     saveEventBtn.addEventListener("click", async () => {
       let namespace = document.getElementById("eventNamespace").value.trim();
       let id = document.getElementById("eventId").value.trim();
+      // ⛔ #an-emptied-event-editor-says-so — with no event open (after a mod switch, or a Delete) both boxes are empty, and
+      // splitAiEventId fills them in as custom_events.1: Save wrote a blank event of that id, and its localisation file, into the
+      // mod under "Successfully saved". The check below meant to stop it never saw the empty boxes.
+      if (!namespace && !id) {
+        nbAlert("Namespace and Event ID are required.");
+        return;
+      }
       const normalizedEventId = splitAiEventId(namespace, id);
       namespace = normalizedEventId.namespace;
       id = normalizedEventId.id;
@@ -2404,7 +2548,17 @@ The JSON object must have this exact structure:
       // in-game, collapsing every such event into one + "Failed to create id" errors). Drafts
       // ("new_event_123") and hand-typed ids could slip through — auto-assign the next free number instead.
       if (!/^\d+$/.test(id)) {
-        const fixedId = uniqueEventLocalId(namespace, id);
+        // Free in the game, not only in the mod (#duplicate-reuses-an-inherited-event-id); unanswered, the mod's own ids count.
+        // Asking takes a moment, so a form that moved to another event meanwhile is not saved under this one's id.
+        const asked = [document.getElementById("eventNamespace").value, document.getElementById("eventId").value, loadedEventFullId].join("\n");
+        let below = [];
+        saveEventBtn.disabled = true;   // …and the read-only lock asked again when the wait ends, as Duplicate does
+        try { below = await loadOrderEventIdsFor(getModPath()); } catch (_) { below = []; } finally { saveEventBtn.disabled = false; updateVanillaBanner(); }
+        if ([document.getElementById("eventNamespace").value, document.getElementById("eventId").value, loadedEventFullId].join("\n") !== asked) {
+          nbAlert("The form changed while Nova was finding a free event number, so nothing was saved. Press Save Event again.");
+          return;
+        }
+        const fixedId = uniqueEventLocalId(namespace, id, below);
         if (window.nbAlert) window.nbAlert(`HOI4 event ids must be a number after the namespace — saving as "${namespace}.${fixedId}" instead of "${namespace}.${id}" (a non-numeric id fails to load in-game).`, "Event id adjusted");
         id = fixedId;
       }
@@ -2502,7 +2656,7 @@ The JSON object must have this exact structure:
 
         // Wire the event into each owner country's game-start history (and unwire any removed),
         // using the chosen year → days. Runs with the now-final id.
-        const ownerSync = await syncEventOwnersToGame(`${namespace}.${id}`);
+        const ownerSync = await syncEventOwnersToGame(`${namespace}.${id}`, data.renamedFrom || null);
         // The event file itself saved; say plainly which owners did not get wired and why, rather than
         // reporting a clean success for a write the server refused. #owner-write-refused-in-silence
         const ownerWarn = (ownerSync && ownerSync.failed.length)
@@ -2514,7 +2668,13 @@ The JSON object must have this exact structure:
         if (wantsGlobalDate) {
           nbAlert(ownerWarn + `Saved to ${data.eventPath}. With no owner country set, this self-firing event is now gated to fire globally on ${fireDate.year}.${fireDate.month || 1}.${fireDate.day || 1} (once). Add an owner country if you'd rather it fire for a specific nation.`);
         } else {
-          nbAlert(`Successfully saved to ${data.eventPath} and generated English localizations!` + ownerWarn);
+          // #a-conditional-title-box-stays-empty — a text typed into the Title or Description box was not written (the event
+          // keeps its block form); the note naming the keys to edit instead comes beside this, so it must not claim the
+          // localisation was generated.
+          const textNotSaved = Array.isArray(data.textNotSaved) ? data.textNotSaved : [];
+          nbAlert((textNotSaved.length
+            ? `Saved to ${data.eventPath}, but not the ${textNotSaved.join(" or ")} you typed: see the note.`
+            : `Successfully saved to ${data.eventPath} and generated English localizations!`) + ownerWarn);
         }
         // #save-does-not-rebaseline-the-watcher — the form now IS the file, so this is the new baseline.
         // Without it the save is followed straight away by "You have unsaved changes in the Event Maker.

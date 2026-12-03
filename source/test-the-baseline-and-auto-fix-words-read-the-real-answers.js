@@ -121,7 +121,10 @@ try {
   const back = (r2 && Array.isArray(r2.restored) ? r2.restored : []).map(slash);
   ok(refused >= 1 && r2 && r2.ok === false && back.length >= 1, "THE CONTROL: history/states could not be moved, and the answer says what was already put back", { refused, r2 });
   const stopped = sb.baselineRestoreStoppedNote(r2);
-  ok(stopped.startsWith("⚠ 🛟 Restore baseline stopped part-way: EBUSY") && back.every((d) => stopped.includes(d.replace(/\/?$/, "/"))) && /Nothing was deleted/.test(stopped),
+  // (⛔ #a-restore-baseline-stopped-by-an-open-file, WTS-3 — MOVED with that fix: the real answer's reason for a folder it cannot move aside
+  // is no longer the bare "EBUSY: resource busy or locked, rename …" but words naming the folder, the open file and the code; refused "held")
+  ok(stopped.startsWith("⚠ 🛟 Restore baseline stopped part-way: Nova could not move your mod's history/states/ folder aside") && /\(EBUSY\): a program has a file in it open/.test(stopped)
+    && r2.refused === "held" && back.every((d) => stopped.includes(d.replace(/\/?$/, "/"))) && /Nothing was deleted/.test(stopped),
     "⭐⭐⭐ the stopped line opens with the REAL answer's reason and names each folder it had put back", { stopped, r2 });
   const moved2 = (Array.isArray(r2.replacedMovedTo) ? r2.replacedMovedTo : []).filter((x) => x && x.to);
   const note2b = sb.replacedMovedNote(r2.replacedMovedTo, r2.replacedLeftInMod, r2.leftoversMovedTo);

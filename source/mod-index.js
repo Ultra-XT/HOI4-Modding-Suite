@@ -21,9 +21,123 @@ const path = require("path");
 // Low-level parsing helpers
 // ---------------------------------------------------------------------------
 
+// HOI4 comments run from # to end of line, and only the comment's text goes: every line end stays where it was.
+// ⛔ #a-hash-in-a-string-is-not-a-comment — …but a # INSIDE A "QUOTED STRING" IS TEXT. This said "Quotes rarely contain #, so this
+// is safe", and Old World Blues writes `immediate = { log = "… event lac_conquest_events.1 # Manpower event" }` in event after
+// event: the strip took the rest of the line, the event's closing brace with it, so the scan lost the event and the file's events
+// after it. 94 of Old World Blues' events never reached the index, and 55 of its 79 broken_reference errors named events it
+// defines (measured 2026-11-29; the event and focus counts of the base game, Millennium Dawn, Rise of Nations and The Road to 56
+// did not move).
+// The walk is braceBalanceOf's, so the two read one file alike: a quote outside a comment opens a string that runs to the next
+// quote, and a # outside a string starts a comment.
 function stripLineComments(text) {
-  // HOI4 comments run from # to end of line. Quotes rarely contain #, so this is safe.
-  return String(text || "").replace(/#[^\n\r]*/g, "");
+  const t = String(text || "");
+  if (t.indexOf("#") === -1) return t;
+  if (t.indexOf('"') === -1) return t.replace(/#[^\n\r]*/g, "");
+  const marks = /["#]/g;
+  const lineEnd = /[\r\n]/g;
+  let out = "";
+  let from = 0;
+  let m;
+  while ((m = marks.exec(t)) !== null) {
+    if (m[0] === '"') {
+      const close = t.indexOf('"', m.index + 1);
+      if (close === -1) break;                    // a string that never closes runs to the end, as braceBalanceOf reads it
+      marks.lastIndex = close + 1;
+      continue;
+    }
+    lineEnd.lastIndex = m.index;
+    const e = lineEnd.exec(t);
+    const end = e ? e.index : t.length;
+    out += t.slice(from, m.index);
+    from = end;
+    marks.lastIndex = end;
+  }
+  return out + t.slice(from);
+}
+
+// ⛔ #text-in-a-string-is-not-a-reference — the contents of each "string" that closes on its own line, blanked with "_" to the
+// same length (a string that runs over a line end is left as it is). extractRefs reads its references out of this: Millennium Dawn
+// writes `log = "[GetDateText]: [THIS.GetName]: focus = PER_total_liberation"` in a focus's completion_reward, and the focus reader
+// took the words of the log line for a reference to a focus that exists nowhere: two of the six broken_reference errors Mod Health
+// gave Millennium Dawn. The game does not run what a string says, and every reader there takes a bare token, so no reference is
+// ever inside one. Quotes are paired as stripLineComments pairs them, so pass it text whose comments are gone.
+function maskSameLineStrings(text) {
+  const t = String(text || "");
+  if (t.indexOf('"') === -1) return t;
+  let out = "";
+  let from = 0;
+  for (let open = t.indexOf('"'); open !== -1;) {
+    const close = t.indexOf('"', open + 1);
+    if (close === -1) break;
+    const body = t.slice(open + 1, close);
+    if (body.indexOf("\n") === -1 && body.indexOf("\r") === -1) {
+      out += t.slice(from, open + 1) + "_".repeat(body.length);
+      from = close;
+    }
+    open = t.indexOf('"', close + 1);
+  }
+  return out + t.slice(from);
+}
+
+// Every # comment and every "quoted string" blanked with spaces, to the same length; line ends kept. Paired the way
+// stripLineComments and braceBalanceOf pair them: a quote outside a comment opens a string that runs to the next quote, a #
+// outside a string starts a comment that runs to the end of its line. With `keepQuotes` a string's two quote marks stay and only
+// what is between them is blanked, so a reader can still tell that a value was a string (#a-quoted-event-id-named-the-next-key).
+function maskCommentsAndStrings(text, keepQuotes) {
+  const t = String(text || "");
+  if (t.indexOf("#") === -1 && t.indexOf('"') === -1) return t;
+  const out = t.split("");
+  let inStr = false, inCom = false;
+  for (let i = 0; i < t.length; i += 1) {
+    const c = t[i];
+    if (c === "\n" || c === "\r") { if (c === "\n") inCom = false; continue; }
+    if (inCom) { out[i] = " "; continue; }
+    if (inStr) { if (c === '"') { inStr = false; if (keepQuotes) continue; } out[i] = " "; continue; }
+    if (c === "#") { inCom = true; out[i] = " "; continue; }
+    if (c === '"') { inStr = true; if (!keepQuotes) out[i] = " "; }
+  }
+  return out.join("");
+}
+
+// ⛔ #an-event-is-named-by-its-own-id — WHICH `id =` NAMES AN EVENT: THE ONE AT THE TOP LEVEL OF ITS OWN BLOCK.
+//
+// An event may fire another before its own id line. Old World Blues' nf_brotherhood_expeditions.701 opens with
+// `immediate = { … country_event = { id = nf_brotherhood_expeditions.702 } }` and only then says `id = …701`; Clausewitz
+// scopes every key to its block, so the id inside `country_event = { id = X }` belongs to the fire effect. Every reader took
+// the FIRST `id =` in the block's raw text instead, so .701 was read as a second .702: the Events list showed two .702 cards
+// and no .701, deleting .702 deleted .701 with it, a Save of .702 put .702's block in place of .701's, and Mod Health indexed
+// .702 twice. Measured: 4 of Old World Blues' 7,030 event blocks (.701, .1306 and .1307 in nf_brotherhood.txt, and
+// nf_new_khans.22), and none in the base game, Millennium Dawn, The Road to 56, Rise of Nations, Novum Vexillum or Hearts of
+// Minecraft. Comments AND quoted strings are blanked first: a `#` inside `log = "… # Manpower event"` is text, and server.js's
+// eventDefinedAtTopLevel, which cut every line at its first `#`, lost the brace after it and with it 29 more of Old World
+// Blues' events (lac_conquest_events, nf_reno, nf_whitelegs), so their Delete and Save could not find them.
+//
+// ONE reader for every place that asks which event a block defines: here (scanEvents), and in server.js the Events list
+// (parseEventsFromFile), its writer (modifyEventInFile), its home-file finder (eventDefinedAtTopLevel), the two preserve
+// readers and the triggers panel. `blockText` runs from the block's `{` (or its keyword) to its matching `}`; a block the game
+// closes at the end of the file may have none. Returns the id as written, or "" when the block names none.
+function ownEventIdOfBlock(blockText) {
+  const src = String(blockText || "");
+  // ⛔ #a-quoted-event-id-named-the-next-key — the quote marks stay in this copy. Blanked with the rest of the string, `id = "nepal.1"`
+  // read on across the blank to the next statement, and the event was named "title" in the Events list and in Mod Health. A
+  // quoted id names no event, as the readers before this one had it.
+  const m = maskCommentsAndStrings(src, true);
+  const open = m.indexOf("{");
+  if (open === -1) return "";
+  const ID = /id\s*=\s*([A-Za-z0-9_.]+)/y;
+  let depth = 0;
+  for (let i = open; i < m.length; i += 1) {
+    const c = m[i];
+    if (c === "{") { depth += 1; continue; }
+    if (c === "}") { depth -= 1; if (depth === 0) return ""; continue; }
+    // A key at the block's own level that is exactly `id` (not the tail of `some_id` or `x.id`).
+    if (depth !== 1 || c !== "i" || (i > 0 && /[\p{L}\p{N}_.\-]/u.test(m[i - 1]))) continue;
+    ID.lastIndex = i;
+    const hit = ID.exec(m);
+    if (hit) return hit[1];
+  }
+  return "";
 }
 
 function findMatchingBrace(text, openIdx) {
@@ -262,7 +376,8 @@ function extractRefs(text) {
   // widened: the base game 7 broken_reference -> 7, The Road to 56 52 -> 53 (that token). So this side and
   // scanCharacters' idea_token class move together or neither does. The one context widened here is
   // recruit_character, at the end.
-  const t = stripLineComments(text);
+  // #text-in-a-string-is-not-a-reference — and what a log line's string says is not a reference.
+  const t = maskSameLineStrings(stripLineComments(text));
   const refs = [];
   // A trailing `.` or `-` is punctuation, never part of an id — the widened classes are greedy, so trim it
   // here rather than relying on a `\b` that no longer means what it did when the class was word-only.
@@ -526,6 +641,40 @@ function extractTechGraphRefs(techInner) {
 // Localization (for display names)
 // ---------------------------------------------------------------------------
 
+// ⛔ #loc-value-ends-at-the-last-quote — WHERE A LOCALISATION VALUE ENDS ON ITS LINE. One answer, for every reader.
+//
+// HOI4 reads a value to the LAST quote on its line, and the base game depends on it: it ships values with UNESCAPED
+// inner quotes, 446 lines of them in its english files (measured 2026-11-29), such as
+//
+//     germany.118.d: "…\n\nOur "friends" in [yalta_partner.GetNameDef] have indicated that … for their sacrifices."
+//
+// server.js's parseLocalizationFile closed the value at the FIRST unescaped quote, so the Events editor showed that
+// description ending at `Our `, and a Save that changed nothing wrote the cut text into the mod. The writers' matcher,
+// locLineRegExp, already took the line to its last quote, so the reader and the writer disagreed about where one value
+// ended.
+//
+// The rule is the answer locLineRegExp's greedy `".*"([ \t]*(?:#…)?)$` gives: the LAST quote followed only by blanks or
+// a `#` comment. A quote behind an odd run of backslashes is text (`\"`). A line with something else after its last
+// quote (none in the base game) still ends at that last quote, so a value never runs on into the next line; only a line
+// with no closing quote at all answers -1, the multi-line shape each reader handles on its own.
+//
+// `openQuote` is the index of the value's opening quote; the answer is the index of its closing quote, or -1.
+function locValueCloseQuote(line, openQuote) {
+  const s = String(line == null ? "" : line);
+  let last = -1;
+  for (let k = s.length - 1; k > openQuote; k--) {
+    if (s[k] !== '"') continue;
+    let bs = 0;
+    for (let p = k - 1; p > openQuote && s[p] === "\\"; p--) bs++;
+    if (bs % 2 !== 0) continue;
+    if (last === -1) last = k;
+    let r = k + 1;
+    while (r < s.length && (s[r] === " " || s[r] === "\t" || s[r] === "\r")) r++;
+    if (r === s.length || s[r] === "#") return k;
+  }
+  return last;
+}
+
 // #loc-replace-folder-unseen — a file inside a `replace` folder OVERRIDES one that is not. The HOI4 wiki
 // gives localisation/<lang>/replace/ as the reliable way to override a string, and Millennium Dawn uses it
 // heavily: 6676 keys in english/replace, 109 of them also defined outside it, and 105 of those with a
@@ -591,20 +740,15 @@ function scanLocalization(root) {
       // Two Mod Health rules read this map, so both were poisoned: 20 of vanilla's missing_localization
       // firings and 13 of its 33 tooltip_key_no_localization firings were keys that DO exist.
       //
-      // Take the value up to the LAST unescaped quote on the line — everything after it is a comment.
+      // Take the value up to the LAST unescaped quote on the line — everything after it is a comment. The same
+      // answer every reader gives, from the one helper that owns it (#loc-value-ends-at-the-last-quote).
       for (const line of txt.split(/\r?\n/)) {
         const head = /^\s*([A-Za-z0-9_.\-]+):\s*\d*\s*"/.exec(line);
         if (!head) continue;
         const key = head[1];
         if (claimed.has(key)) continue;
         const valueStart = head[0].length;
-        let end = -1;
-        for (let i = line.length - 1; i >= valueStart; i--) {
-          if (line[i] !== '"') continue;
-          let slashes = 0;
-          for (let j = i - 1; j >= valueStart && line[j] === "\\"; j--) slashes++;
-          if (slashes % 2 === 0) { end = i; break; }
-        }
+        const end = locValueCloseQuote(line, valueStart - 1);
         claimed.add(key);
         names[key] = end === -1 ? line.slice(valueStart) : line.slice(valueStart, end);
       }
@@ -613,6 +757,218 @@ function scanLocalization(root) {
   absorb(all.filter((f) => !inReplace(f)), new Set());
   absorb(all.filter(inReplace), new Set());
   return names;
+}
+
+// ⛔ #a-misnamed-loc-file-is-not-loaded — WHAT A LOCALISATION FILE'S NAME HAS TO SAY FOR THE GAME TO LOAD IT, ASKED BY EVERY RULE.
+//
+// scanLocalization reads a file only when its name ends in _l_english.yml, after the wiki ("The filename has to contain the language's
+// internal name as the file will not be loaded otherwise"), so a key written only in another .yml is missing to Mod Health. But the
+// rules that judge a file, and their fixes, never asked: "Add the BOM" on Old World Blues' news_events.yml answered "its names will
+// now load in-game", and Nova's next scan still called those names missing; and Fix all wrote a made-up name into another file for
+// every key that The Road to 56 has in SAD_I_english.yml (a capital I for the l), which then fights the author's own text the day the
+// file is renamed ("defined with DIFFERENT text … HOI4 has no defined winner"). So each of them asks this.
+//
+// A name ending in _l_<language>.yml is loaded; so is localisation/languages.yml, the language names the game opens by that name
+// (hoi4.exe holds the string "localisation/languages.yml"). Over the base game and the 15 installed Workshop items (measured
+// 2026-12-01) 12 files are neither: Rise of Nations 6 (RON_Bhutan_I_english.yml, pandemics.yml, _Non_Aligned_Political_l_english.yml.yml
+// …), The Road to 56 3, Old World Blues 1, and two that hold no key, Millennium Dawn's MD_focus_MON_I_english.yml and the base game's
+// french/career_profile_zelosissimo.yml.
+//
+// Returns null for a name the game loads, else { lang, rename }: the language of the file's first `l_<language>:` header (null when it
+// has none), and a name it would load under (null without a language): the corpus's typo put right (SAD_I_english.yml ->
+// SAD_l_english.yml, a doubled .yml dropped), else _l_<language> added to the name. `exists(name)`, when given, says whether the folder
+// already holds a file of that name, and a name taken is never offered.
+function locFileNotLoadedByName(rel, text, exists) {
+  const parts = String(rel || "").replace(/\\/g, "/").split("/").filter(Boolean);
+  const base = parts[parts.length - 1] || "";
+  if (/_l_[a-z_]+\.yml$/i.test(base)) return null;
+  if (parts.length === 2 && /^locali[sz]ation$/i.test(parts[0]) && /^languages\.yml$/i.test(base)) return null;
+  const header = /^[ \t]*l_([a-z_]+)[ \t]*:[ \t]*(?:#.*)?$/im.exec(String(text || "").replace(/^﻿/, ""));
+  const lang = header ? header[1].toLowerCase() : null;
+  if (!lang) return { lang: null, rename: null };
+  const stem = base.replace(/(?:\.yml)+$/i, "");
+  const tail = "_l_" + lang;
+  const typo = new RegExp("_[I1]_" + lang + "$", "i");
+  const names = [
+    ...(stem.toLowerCase().endsWith(tail) ? [stem + ".yml"] : []),
+    ...(typo.test(stem) ? [stem.replace(typo, tail) + ".yml"] : []),
+    stem + tail + ".yml",
+  ];
+  return { lang, rename: names.find((n) => !(typeof exists === "function" && exists(n))) || null };
+}
+
+// The quoted text of a localisation line, as the duplicate-key rules compare two copies (#the-same-text-is-not-different-text): from the
+// first quote to the last, so the indent, the number after the key's colon and a # comment after the value are not text; a line of any
+// other shape is taken whole. scanLocBomIssues compares copies with it, and so does scanMisnamedLocFiles, which predicts that rule.
+function locLineQuotedText(line) {
+  const m = /^\s*[A-Za-z0-9_.\-]+:\d*\s*(".*")[ \t]*(?:#.*)?$/.exec(line);
+  return m ? m[1] : line;
+}
+
+// A localisation file's text, for reading only: UTF-16 decoded by its byte-order mark (the game reads neither kind, but the keys are the
+// author's text all the same, and "Add the BOM" converts such a file), anything else as UTF-8. A file that cannot be opened is
+// recorded by readSafe, as every other reader here records it.
+function readLocTextAnyEncoding(file) {
+  let raw;
+  try { raw = fs.readFileSync(file); } catch (_) { return readSafe(file); }
+  if (raw.length >= 2 && raw[0] === 0xFF && raw[1] === 0xFE) return raw.toString("utf16le");
+  if (raw.length >= 2 && raw[0] === 0xFE && raw[1] === 0xFF) {
+    const s = Buffer.from(raw);
+    for (let i = 0; i + 1 < s.length; i += 2) { const t = s[i]; s[i] = s[i + 1]; s[i + 1] = t; }
+    return s.toString("utf16le");
+  }
+  return raw.toString("utf8");
+}
+
+// ⛔ #a-rename-that-makes-two-texts-compete — RENAME A FILE THE GAME SKIPS ONLY WHEN NO KEY IN IT WOULD THEN COMPETE.
+//
+// Every row on such a file said "rename it", and for an old copy of a file the game loads that is the harm the rows warn against. Rise
+// of Nations' RON_Bhutan_I_english.yml is an older copy of its Bhutan text: 452 English keys, 426 of them already in files the game
+// loads (WW2_l_english.yml and two more), 406 of those with other text ("Re-Think Our Economy" in one, "Economic Reforms Begin" in
+// WW2_l_english.yml). Renamed as 8 of its rows said, Nova's own next scan reported "406 localisation keys are defined with DIFFERENT
+// text in both … HOI4 has no defined winner" (loc_duplicate_key_across_files): the conflict the rows had promised to avoid.
+//
+// So each such file is weighed against the files the game loads the way that rule weighs two of them (scanLocBomIssues): the language
+// comes from the file NAME, copies on both sides of replace/ are the documented override and not a conflict, and what is compared is the
+// quoted text. A key counts in `competing` when that rule would report it once the file is renamed, and in `alreadyLoaded` when a file
+// the game loads defines it at all. Measured 2026-12-01 over the base game and the 15 installed Workshop items: 3 of the 12 skipped files
+// would compete (RON_Bhutan_I_english.yml 406, Rise of Nations' _RON_test.yml 11, The Road to 56's r56_bundeslaender.yml 11); in the
+// other 9 no key is defined anywhere else.
+//
+// rel -> { file, lang, rename, keys, englishKeys, alreadyLoaded, competing } for every .yml under the mod's localisation folders whose
+// name the game skips (locFileNotLoadedByName); `onlyRel`, when given, limits it to that one file. `keys` maps each key of the file's
+// own language sections to the set of its quoted texts; `englishKeys` lists the keys of its `l_english:` sections, which RULE 3 and the
+// tooltip rule ask about. A mod with no such file costs one walk of its folder names.
+function scanMisnamedLocFiles(modRoot, onlyRel) {
+  const out = new Map();
+  if (!modRoot) return out;
+  const only = onlyRel ? String(onlyRel).replace(/\\/g, "/").replace(/^\/+/, "").toLowerCase() : null;
+  const loaded = [];
+  for (const sub of ["localisation", "localization"]) {
+    for (const f of collectFiles(path.join(modRoot, sub), ".yml")) {
+      const rel = path.relative(modRoot, f).replace(/\\/g, "/");
+      const named = /_l_([a-z_]+)\.yml$/i.exec(path.basename(f));
+      if (named) { loaded.push({ f, rel, lang: named[1].toLowerCase() }); continue; }
+      if (only && rel.toLowerCase() !== only) continue;
+      const txt = readLocTextAnyEncoding(f).replace(/^﻿/, "");
+      const info = locFileNotLoadedByName(rel, txt, (n) => fs.existsSync(path.join(path.dirname(f), n)));
+      if (!info) continue;   // localisation/languages.yml
+      const keys = new Map();
+      const englishKeys = [];
+      let section = "";
+      for (const line of txt.split(/\r?\n/)) {
+        const hm = /^\s*(l_[a-z_]+)\s*:\s*(?:#.*)?$/i.exec(line);
+        if (hm) { section = hm[1].toLowerCase(); continue; }
+        if (section === "l_english") {
+          const km = /^\s*([A-Za-z0-9_.\-]+):\s*\d*\s*"/.exec(line);
+          if (km) englishKeys.push(km[1]);
+        }
+        if (!info.lang || section !== "l_" + info.lang) continue;
+        const ck = /^\s*([A-Za-z0-9_.\-]+):\d*\s+"/.exec(line);   // the key as the duplicate-key rules read it
+        if (!ck) continue;
+        if (!keys.has(ck[1])) keys.set(ck[1], new Set());
+        keys.get(ck[1]).add(locLineQuotedText(line.replace(/\s+$/, "")));
+      }
+      out.set(rel, { file: rel, lang: info.lang, rename: info.rename, keys, englishKeys, alreadyLoaded: 0, competing: 0 });
+    }
+  }
+  // The copies the files the game loads hold of those keys, read as loc_duplicate_key_across_files reads them: every line of a file
+  // whose name gives the language, whatever section it is under.
+  const want = new Map();   // language -> the keys some skipped file of that language holds
+  for (const m of out.values()) {
+    if (!m.lang || !m.keys.size) continue;
+    if (!want.has(m.lang)) want.set(m.lang, new Set());
+    for (const k of m.keys.keys()) want.get(m.lang).add(k);
+  }
+  if (!want.size) return out;
+  const copies = new Map();   // "lang|key" -> [{ rel, text }]
+  for (const { f, rel, lang } of loaded) {
+    const keys = want.get(lang);
+    if (!keys) continue;
+    let txt = "";
+    try { txt = fs.readFileSync(f, "utf8"); } catch (_) { continue; }
+    for (const line of txt.split(/\r?\n/)) {
+      const km = /^\s*([A-Za-z0-9_.\-]+):\d*\s+"/.exec(line);
+      if (!km || !keys.has(km[1])) continue;
+      const ck = lang + "|" + km[1];
+      if (!copies.has(ck)) copies.set(ck, []);
+      copies.get(ck).push({ rel, text: locLineQuotedText(line.replace(/\s+$/, "")) });
+    }
+  }
+  const inReplace = (rel) => rel.toLowerCase().split("/").includes("replace");
+  for (const m of out.values()) {
+    for (const [k, texts] of m.keys) {
+      const hits = copies.get(m.lang + "|" + k);
+      if (!hits) continue;
+      m.alreadyLoaded++;
+      const files = [m.file, ...hits.map((h) => h.rel)];
+      if (files.some(inReplace) && files.some((r) => !inReplace(r))) continue;   // the override, not a conflict
+      if (new Set([...texts, ...hits.map((h) => h.text)]).size > 1) m.competing++;
+    }
+  }
+  return out;
+}
+
+// The sentence every rule says of such a file, so the list, its fixes and the "Will it crash?" card say one thing about it. Of a file
+// whose keys are in files the game loads as well, "every name in it shows as its raw key" is not true, so it says only what is.
+function locFileNotLoadedSentence(rel, info) {
+  return `Localisation file "${rel}" is not loaded by HOI4 at all: a localisation file's name has to end in _l_${(info && info.lang) || "<language>"}.yml, and this one's does not, `
+    + (info && info.alreadyLoaded > 0 ? `so the game reads none of it.` : `so every name in it shows as its raw key in-game.`);
+}
+
+// "N of its keys are already defined, with other text, in files the game loads": how many of a skipped file's keys a rename would make
+// compete, as every row on it says it.
+function locKeysAlreadyDefinedClause(n) {
+  return `${n} of its keys ${n === 1 ? "is" : "are"} already defined, with other text, in files the game loads`;
+}
+
+// What to do about such a file, said one way by the list, the "Will it crash?" card and "Add the BOM" (#a-rename-that-makes-two-texts-compete).
+function locFileNotLoadedAdvice(info) {
+  if (info && info.competing > 0) {
+    return `Renaming it is not the fix here: ${locKeysAlreadyDefinedClause(info.competing)}, so after a rename those texts would compete, and HOI4 has no defined winner between two files. Copy any line you still need from it into a file the game loads instead.`;
+  }
+  // (the language when the file names one: the name it would load under is only left out because the folder already holds it)
+  return info && info.rename ? `Rename it to "${info.rename}".` : `Rename it so its name ends in _l_${(info && info.lang) || "<language>"}.yml.`;
+}
+
+// The list's row, and the "Will it crash?" card, for such a file with no BOM. A BOM alone does not make the game load it, so the row
+// offers no "Add the BOM" (scanLocBomIssues marks it `autoFix: false`): after "Add the BOM" or Fix all the row went away, its rescan
+// named the file nowhere, and Fix all counted the file as fixed. Once the file has a name the game loads, its row is the ordinary one.
+function locFileNotLoadedBomMessage(rel, info) {
+  return `${locFileNotLoadedSentence(rel, info)} ${locFileNotLoadedAdvice(info)} It is not saved as UTF-8 with a BOM either, but a BOM alone does not make the game load a file, so Nova adds none here`
+    + (info && info.competing > 0 ? `.` : `: once the file has its new name, Mod Health offers "Add the BOM" for it.`);
+}
+
+// #a-misnamed-loc-file-is-not-loaded — the English keys the MOD's own .yml files define in a file the game does not load because of its
+// name (the keys of its `l_english:` sections): key -> { file (relative to the mod), rename, competing }. The first file met keeps a key.
+// RULE 3 and the tooltip rule ask it, so a row whose text sits in such a file names the file and offers no placeholder for Fix all to
+// write. `misnamed` is scanMisnamedLocFiles' answer, when the caller has it already.
+function scanUnloadedLocKeys(modRoot, misnamed) {
+  const out = new Map();
+  if (!modRoot) return out;
+  for (const m of (misnamed || scanMisnamedLocFiles(modRoot)).values()) {
+    for (const k of m.englishKeys) if (!out.has(k)) out.set(k, { file: m.file, rename: m.rename, competing: m.competing });
+  }
+  return out;
+}
+
+// What RULE 3 and the tooltip rule add to a row whose missing key has its text in such a file: the file, what to do, and the veto on the
+// fix (`autoFix: false`; the card renders no button, Fix all's isDeterministicFix skips it, both fix routes refuse it). What to do is
+// to rename the file, unless that would make its other keys compete (#a-rename-that-makes-two-texts-compete): then it is to copy this
+// key's line across, which `competingKeys` tells the card.
+function markTextInUnloadedFile(row, where) {
+  row.autoFix = false;
+  row.locTextInUnloadedFile = where.file;
+  row.message += ` Its text is in "${where.file}", which HOI4 does not load because of its name: a localisation file's name has to end in _l_english.yml.`;
+  if (where.competing > 0) {
+    row.competingKeys = where.competing;
+    row.message += ` Renaming that file is not the fix here: ${locKeysAlreadyDefinedClause(where.competing)}, so after a rename those texts would compete.`
+      + ` Copy this key's own line from it into a file the game loads instead; Nova writes no made-up text for it.`;
+  } else {
+    row.message += ` Rename that file${where.rename ? ` to "${where.rename}"` : ""} rather than adding the key again: a second text for it would compete with that one`
+      + ` once the file loads, so Nova writes none.`;
+  }
+  return row;
 }
 
 // #modhealth-vanilla-substring, A SECOND TIME — ASK WHICH ROOT IS THE GAME, DO NOT READ A PATH.
@@ -701,9 +1057,12 @@ function looksLikeVanilla(root) {
 // HOI4 localisation .yml files MUST be saved as UTF-8 WITH a byte-order mark (BOM). Without it the
 // game fails to read the file, so EVERY name in that file shows as its raw key in-game — a silent,
 // classic bug. Our own parser reads BOM-less files fine (so missing_localization won't catch it),
-// which is exactly why this needs its own check. Only the mod's own loc files are scanned.
-function scanLocBomIssues(modRoot) {
+// which is exactly why this needs its own check. Only the mod's own loc files are scanned. `misnamed` is scanMisnamedLocFiles' answer,
+// when the caller has it already.
+function scanLocBomIssues(modRoot, misnamed) {
   const problems = [];
+  let misnamedFiles = misnamed || null;
+  const misnamedInfo = (rel) => (misnamedFiles || (misnamedFiles = scanMisnamedLocFiles(modRoot))).get(rel);
   const dirs = [path.join(modRoot, "localisation"), path.join(modRoot, "localization")];
   const seen = new Set();
   // #cross-file-duplicate-keys-were-invisible — and the rule had it exactly backwards. See the pass at the
@@ -722,6 +1081,14 @@ function scanLocBomIssues(modRoot) {
     for (let i = 0; i < s.length; i++) h = (((h << 5) + h) ^ s.charCodeAt(i)) >>> 0;
     return h;
   };
+  // ⛔ #the-same-text-is-not-different-text — what a line SAYS is its quoted value: from the first quote to the last on the line,
+  // where a # comment after it is not text, as locLineRegExp (server.js) and the game read it. The indent, the number after the
+  // key's colon and that comment are not text a player sees. Both rules below compared whole lines, so ` k:0 "Same" # a note` and
+  // ` k:1 "Same"` were "DIFFERENT things": 38 cross-file cards named only keys whose copies say the same (36 of Rise of Nations'
+  // 235, one each for The Road to 56 and Old World Blues), 285 keys in all (277 of RoN's 1,454), and 37 same-file rows said
+  // "DIFFERENT" wrongly (15, 14, 8). Measured 2026-11-29; the base game and Millennium Dawn had none. A line of any other shape
+  // is taken whole. (locLineQuotedText, which scanMisnamedLocFiles reads copies with too.)
+  const valueOfLine = locLineQuotedText;
   for (const d of dirs) {
     for (const f of collectFiles(d, ".yml")) {
       const rel = path.relative(modRoot, f).replace(/\\/g, "/");
@@ -731,13 +1098,26 @@ function scanLocBomIssues(modRoot) {
       try { txt = fs.readFileSync(f, "utf8"); } catch (_) { continue; }
       if (!txt) continue; // empty file: nothing to mis-read
       if (txt.charCodeAt(0) !== 0xFEFF) {
+        // #a-misnamed-loc-file-is-not-loaded — a BOM alone does not make the game load a file whose name it skips, so the row says
+        // both, and offers no "Add the BOM" for it (`autoFix: false`): the button and Fix all added the BOM, the row went away, and
+        // the rescan named the file nowhere. Once it has a name the game loads, its row is the ordinary one, with the button.
+        // #a-rename-that-makes-two-texts-compete — and it says "rename it" only when that would make none of its keys compete.
+        const byName = locFileNotLoadedByName(rel, txt, (n) => fs.existsSync(path.join(path.dirname(f), n)));
+        const unloaded = byName ? (misnamedInfo(rel) || byName) : null;
         problems.push({
           severity: "warning",
           rule: "loc_missing_bom",
           entityType: "localisation",
           entityId: rel.split("/").pop(),
           file: rel,
-          message: `Localisation file "${rel}" is not saved as UTF-8 with a BOM. HOI4 won't read it, so every name in it shows as its raw key in-game. Re-save it as "UTF-8 with BOM" (a.k.a. UTF-8-BOM).`,
+          message: unloaded
+            ? locFileNotLoadedBomMessage(rel, unloaded)
+            : `Localisation file "${rel}" is not saved as UTF-8 with a BOM. HOI4 won't read it, so every name in it shows as its raw key in-game. Re-save it as "UTF-8 with BOM" (a.k.a. UTF-8-BOM).`,
+          ...(unloaded ? {
+            notLoadedByName: true,
+            autoFix: false,
+            ...(unloaded.competing > 0 ? { competingKeys: unloaded.competing } : unloaded.rename ? { rename: unloaded.rename } : {}),
+          } : {}),
         });
       }
 
@@ -778,7 +1158,8 @@ function scanLocBomIssues(modRoot) {
         if (!km) continue;
         if (lang) {
           const ck = lang + "|" + km[1];
-          const entry = rel + "|" + hashLine(line.replace(/\s+$/, ""));
+          // #the-same-text-is-not-different-text — the copies' text, not their whole lines
+          const entry = rel + "|" + hashLine(valueOfLine(line.replace(/\s+$/, "")));
           const prev = crossKeys.get(ck);
           if (prev === undefined) crossKeys.set(ck, entry);              // the common case: one short string
           else if (typeof prev === "string") crossKeys.set(ck, [prev, entry]);
@@ -799,7 +1180,11 @@ function scanLocBomIssues(modRoot) {
       }
       for (const [key, groups] of repeated) {
         const copies = groups.reduce((n, g) => n + g.length, 0);
+        // allIdentical is still the WHOLE line: it gates the fix, which deletes whole lines (locRemoveIdenticalDuplicates,
+        // server.js, re-derives it the same way), and a comment on an earlier copy would go with it.
         const allIdentical = groups.every((g) => new Set(g).size === 1);
+        // #the-same-text-is-not-different-text — what the message says about the TEXT is judged on the text.
+        const sameText = allIdentical || groups.every((g) => new Set(g.map(valueOfLine)).size === 1);
         problems.push({
           severity: "warning",
           rule: "loc_duplicate_key",
@@ -808,10 +1193,13 @@ function scanLocBomIssues(modRoot) {
           file: rel,
           copies,
           allIdentical,
+          sameText,
           message: `Localisation key "${key}" is defined ${copies} times in "${rel}". HOI4 keeps only the last one, so the earlier copies are dead text — `
             + (allIdentical
               ? `and here every copy says the same thing, so removing the earlier ones changes nothing in game.`
-              : `but the copies say DIFFERENT things, so which one you meant is your call: keep the right text, or rename them if they were meant to be different keys.`),
+              : sameText
+                ? `and every copy says the same thing, but the lines differ outside the quotes (a comment, the number after the colon, or the spacing), so Nova leaves them to you: delete the earlier copies, keeping any note you want.`
+                : `but the copies say DIFFERENT things, so which one you meant is your call: keep the right text, or rename them if they were meant to be different keys.`),
         });
       }
 
@@ -893,7 +1281,8 @@ function scanLocBomIssues(modRoot) {
   //   · skip keys whose copies straddle replace/ and non-replace/ — that is the documented override, and
   //     it is how a mod is SUPPOSED to overwrite a string. Two copies BOTH inside replace/ are kept: same
   //     tier, no tiebreak, and that is exactly where Millennium Dawn's real conflicts live;
-  //   · skip byte-identical copies — whichever file wins, the player sees the same string.
+  //   · skip copies whose text is the same — whichever file wins, the player sees the same string. (The text is the quoted value,
+  //     #the-same-text-is-not-different-text: a comment or a version number on one copy is not a different string.)
   // After all three: 1,565 conflicting keys, and VANILLA REPORTS ZERO across its 2,073 loc files.
   //
   // Emitted ONE FINDING PER FILE PAIR, not per key. Per key would be 1,565 cards, 1,245 of them on Rise of
@@ -913,7 +1302,7 @@ function scanLocBomIssues(modRoot) {
     if (files.length < 2) continue;
     const inReplace = (f) => f.toLowerCase().split("/").includes("replace");
     if (files.some(inReplace) && files.some((f) => !inReplace(f))) continue;
-    if (new Set(hits.map((e) => e.slice(cut(e) + 1))).size === 1) continue;   // every copy identical
+    if (new Set(hits.map((e) => e.slice(cut(e) + 1))).size === 1) continue;   // every copy says the same
     const id = files.slice().sort().join(" | ");
     if (!pairKeys.has(id)) pairKeys.set(id, []);
     pairKeys.get(id).push(ck.slice(ck.indexOf("|") + 1));
@@ -1083,8 +1472,12 @@ function firstTraitOf(inner) {
 //   hiddenSlots    — the slots of categories declaring `hidden = yes` (a category with no `slot =` lines is its own
 //                    slot), and only where every category declaring that slot says so. #a-hidden-idea-needs-no-name
 //   `ledger = hidden` is not this: the national-spirit category `country` declares it, and its ideas are on screen.
+//   slots          — every explicit `slot = X` of a category that is not hidden, for RULE 1: an idea in slot X is one the player
+//                    picks into that slot, a law or a designer, not one a script grants (#a-law-is-not-an-orphan-spirit). Never the
+//                    category key a category with no `slot =` line stands for: that would take in `country`, every national spirit.
 function readIdeaCategories(roots) {
   const characterSlots = new Set();
+  const slots = new Set();
   const declared = new Map(); // slot -> [hidden?, ...] one per category declaring it
   const taken = new Set();
   for (const root of roots || []) {
@@ -1099,15 +1492,16 @@ function readIdeaCategories(roots) {
         for (const cat of topLevelBlocks(top.inner)) {
           const own = topLevelStatements(cat.inner);
           const hidden = /(^|\s)hidden\s*=\s*yes\b/i.test(own);
-          const slots = [...own.matchAll(/(^|\s)slot\s*=\s*([A-Za-z0-9_.-]+)/g)].map((m) => m[2]);
+          const ownSlots = [...own.matchAll(/(^|\s)slot\s*=\s*([A-Za-z0-9_.-]+)/g)].map((m) => m[2]);
           for (const m of own.matchAll(/(^|\s)character_slot\s*=\s*([A-Za-z0-9_.-]+)/g)) characterSlots.add(m[2]);
-          for (const s of slots.length ? slots : [cat.key]) { if (!declared.has(s)) declared.set(s, []); declared.get(s).push(hidden); }
+          for (const s of ownSlots.length ? ownSlots : [cat.key]) { if (!declared.has(s)) declared.set(s, []); declared.get(s).push(hidden); }
+          if (!hidden) for (const s of ownSlots) slots.add(s);
         }
       }
     }
   }
   const hiddenSlots = new Set([...declared].filter(([, flags]) => flags.every(Boolean)).map(([s]) => s));
-  return { characterSlots, hiddenSlots };
+  return { characterSlots, hiddenSlots, slots };
 }
 
 // #a-trait-names-an-advisor-only-if-the-game-loads-it — the leader traits the game loads (common/country_leader's
@@ -1133,6 +1527,70 @@ function readLeaderTraits(roots) {
     }
   }
   return out;
+}
+
+// ⛔ #an-ai-only-decision-needs-no-name — the decision categories (common/decisions/categories) that only the AI's countries are
+// given, for RULE 3: the category's `allowed` holds `is_ai = yes` as one of its own statements and says `is_ai = no` nowhere. A
+// category's allowed is read once, at the start of the game, so a player's country never has these decisions and never sees
+// their names. Millennium Dawn has 44 such categories (AFG_ai_path_category: `allowed = { is_ai = yes original_tag = AFG }`), and
+// 261 of its 447 missing_localization warnings were decisions in them; Fix all wrote a made-up name for each into its
+// localisation. (Measured 2026-11-29: Old World Blues has 1 such category and 21 such warnings, Rise of Nations 1 and 10, the
+// base game and The Road to 56 none.)
+// Only that exact gate: an is_ai inside an OR or a NOT, a category that also says is_ai = no anywhere in its allowed, a gate in
+// `visible`, and a category with no allowed are still a player's. Roots highest priority first, a same-path file replacing the
+// lower one, as readIdeaCategories; and a category the loaded files define more than once is the AI's only where every one of
+// those definitions says so.
+function readAiOnlyDecisionCategories(roots) {
+  return decisionCategoriesWhere(roots, (inner) => {
+    const allowed = [...topLevelBlocks(inner)].filter((b) => b.key === "allowed");
+    return allowed.length === 1
+      && /(^|\s)is_ai\s*=\s*yes\b/i.test(topLevelStatements(allowed[0].inner))
+      && !/(^|\s)is_ai\s*=\s*no\b/i.test(allowed[0].inner);
+  });
+}
+
+// The decision categories (common/decisions/categories) of which `judge(category body)` holds, for RULE 3. Roots highest priority
+// first, a same-path file replacing the lower one, as readIdeaCategories; and a category the loaded files define more than once
+// counts only where every one of those definitions passes. The body's comments are gone and its one-line strings blanked.
+function decisionCategoriesWhere(roots, judge) {
+  const verdicts = new Map(); // category -> [judge's answer, ...] one per definition the game loads
+  const taken = new Set();
+  for (const root of roots || []) {
+    if (!root) continue;
+    const dir = path.join(root, "common", "decisions", "categories");
+    for (const file of collectFiles(dir, ".txt")) {
+      const rel = path.relative(dir, file).replace(/\\/g, "/").toLowerCase();
+      if (taken.has(rel)) continue;
+      taken.add(rel);
+      for (const cat of topLevelBlocks(maskSameLineStrings(stripLineComments(readSafe(file))))) {
+        if (!verdicts.has(cat.key)) verdicts.set(cat.key, []);
+        verdicts.get(cat.key).push(!!judge(cat.inner));
+      }
+    }
+  }
+  return new Set([...verdicts].filter(([, flags]) => flags.every(Boolean)).map(([k]) => k));
+}
+
+// ⛔ #a-debug-decision-needs-no-name — A DECISION ONLY DEBUG MODE SHOWS IS NEVER ON A PLAYER'S SCREEN, SO IT NEEDS NO NAME.
+//
+// `is_debug = yes` "returns true if game is in debug mode (launched with -debug argument)" (the game's own
+// documentation/triggers_documentation.md). As one of the own statements of a category's or a decision's `allowed` or `visible`, the
+// two blocks that decide whether a decision is on screen at all, it keeps the decision off every screen of a game not started with
+// -debug. Paradox ships 257 such decisions without a name, of the 329 nameless-decision rows of the base game's common/decisions
+// copied as a mod (154 through their category: debug_decisions, NOR_debug_decisions_category, NORDIC_…, SWI_…,
+// category_faction_debug_decisions, category_test_decisions; 103 through their own visible), and Fix all wrote a made-up name for
+// each into the modder's localisation (" DEBUG_MUN_show_skoda:0 "DEBUG MUN Show Skoda""). The Road to 56 drew 253 of its 454.
+// Only that gate: an is_debug inside an OR, a NOT or any other block of its own, `is_debug = no`, a gate in `available` (a decision
+// it greys out is still shown), a block written twice, and a gate that is only a comment are still a player's to see.
+function debugGatedBy(inner) {
+  for (const key of ["allowed", "visible"]) {
+    const blocks = [...topLevelBlocks(inner)].filter((b) => b.key === key);
+    if (blocks.length === 1 && /(^|\s)is_debug\s*=\s*yes\b/i.test(topLevelStatements(blocks[0].inner))) return true;
+  }
+  return false;
+}
+function readDebugOnlyDecisionCategories(roots) {
+  return decisionCategoriesWhere(roots, debugGatedBy);
 }
 
 function scanIdeas(root) {
@@ -1245,7 +1703,20 @@ function scanDecisions(root) {
     const txt = stripLineComments(readSafe(file));
     for (const category of topLevelBlocks(txt)) {
       for (const dec of topLevelBlocks(category.inner)) {
-        out.push({ type: "decision", id: dec.key, category: category.key, file, refs: extractRefs(dec.inner) });
+        // ⛔ #a-decision-named-by-its-name-key — a decision that declares its own `name =` is shown under THAT key, as an idea or a
+        // character is (#missing-loc-ignores-own-name), and RULE 3 already tested e.ownName for decisions too; this never recorded
+        // it, so the rule tested the id, and Fix all wrote a key for each id, a line the game never reads. Measured 2026-12-01: of
+        // the 329 nameless-decision rows of the base game's common/decisions copied as a mod, 51 named themselves that way, 43 by a
+        // key the base game localises (CZE_fortify_the_polish_border_no_72 is `name = CZE_fortify_the_polish_border_with_72`,
+        // "Fortify the Polish Border") and 8 by a quoted text the game prints as written; Millennium Dawn 44 of its 50
+        // (heavy_industry_project4 is `name = heavy_industry_project`), The Road to 56 84 of 454, The Digital Frontier 31 of 86.
+        // No row was added: no decision of those whose id has a name declares a key that has none.
+        out.push({
+          type: "decision", id: dec.key, category: category.key, file, ownName: ownDisplayName(dec.inner),
+          // #a-debug-decision-needs-no-name — its own allowed or visible passes only in debug mode (debugGatedBy)
+          ...(debugGatedBy(maskSameLineStrings(dec.inner)) ? { debugOnly: true } : {}),
+          refs: extractRefs(dec.inner),
+        });
       }
     }
   }
@@ -1257,14 +1728,21 @@ function scanEvents(root) {
   const re = /\b(country_event|news_event|state_event|unit_leader_event|operative_leader_event)\s*=\s*\{/g;
   for (const file of collectFiles(path.join(root, "events"), ".txt")) {
     const txt = stripLineComments(readSafe(file));
+    // ⛔ #one-file-ends-where-the-next-begins — ONE regex serves every file, and a file that stopped part way through left its
+    // lastIndex behind: the next file was scanned from that offset, and lost every event before it (Old World Blues' nf_res.txt,
+    // all 18). Every file starts at its first character.
+    re.lastIndex = 0;
     let m;
     while ((m = re.exec(txt)) !== null) {
       const open = txt.indexOf("{", m.index);
-      const close = findMatchingBrace(txt, open);
-      if (close === -1) break;
+      // An event whose block never closes runs to the end of the file, where HOI4 closes it, so the rest of the file is its block
+      // (as topLevelBlocks reads one): stopping there dropped the event itself.
+      let close = findMatchingBrace(txt, open);
+      if (close === -1) close = txt.length;
       const inner = txt.slice(open + 1, close);
-      const idM = /\bid\s*=\s*([A-Za-z0-9_][A-Za-z0-9_.]*)/.exec(inner);
-      if (idM) {
+      // The block's OWN id, not the first `id =` in it: a fire effect above the id line names another event. #an-event-is-named-by-its-own-id
+      const ownId = ownEventIdOfBlock(txt.slice(open, close + 1));
+      if (ownId) {
         // Capture whether the event is hidden and whether each `option = { ... }` has a name. A
         // VISIBLE event whose option has no name shows no clickable button in game (the player can't
         // dismiss it — a soft-lock); a hidden event legitimately uses a nameless option, so it's
@@ -1294,7 +1772,7 @@ function scanEvents(root) {
         // Triggered-only means the event has no mean-time-to-happen of its own, so SOMETHING has to fire it
         // or it can never occur. Case-insensitive for the same reason as `hidden` above — vanilla varies.
         const triggeredOnly = /\bis_triggered_only\s*=\s*yes/i.test(inner);
-        out.push({ type: "event", id: idM[1], file, refs: extractRefs(inner), hidden, hasTitle, options, triggeredOnly });
+        out.push({ type: "event", id: ownId, file, refs: extractRefs(inner), hidden, hasTitle, options, triggeredOnly });
       }
       re.lastIndex = close + 1;
     }
@@ -1506,11 +1984,14 @@ function scanFocuses(root) {
   const re = /\b(shared_focus|joint_focus|focus)\s*=\s*\{/g;
   for (const file of collectFiles(path.join(root, "common", "national_focus"), ".txt")) {
     const txt = stripLineComments(readSafe(file));
+    // #one-file-ends-where-the-next-begins — as scanEvents: every file is read from its start, and a focus whose block never
+    // closes takes the rest of the file, where HOI4 closes it.
+    re.lastIndex = 0;
     let m;
     while ((m = re.exec(txt)) !== null) {
       const open = txt.indexOf("{", m.index);
-      const close = findMatchingBrace(txt, open);
-      if (close === -1) break;
+      let close = findMatchingBrace(txt, open);
+      if (close === -1) close = txt.length;
       const inner = txt.slice(open + 1, close);
       // #focus-id-truncated — a focus id may contain a hyphen or a dot, and both occur in shipped content.
       // Stopping at the first one silently TRUNCATED the id, which is a straight bug rather than a tuning
@@ -1905,6 +2386,47 @@ const BROKEN_REFERENCE_SKIPPED_CONTEXTS = new Set(["add_ideas_prefix", "recruit_
 // index (ef73e93e), which gave no reason; measured 2026-11-04, no installed content resolves only through it.
 const BROKEN_REFERENCE_ALSO_RESOLVES = new Map([["focus_tree", ["focus"]]]);
 
+// #a-character-is-not-an-idea — what a problem row calls its entity: the word in its message, and the entityType Mod Health
+// shows and deep-links by. A character is INDEXED as an idea (scanCharacters marks it fromCharacter), so `add_ideas = <its
+// advisor token>` resolves and the orphan rule can tell it apart; but it is not one, and the rows said it was: "Duplicate idea
+// ID", "Missing localization name key … for idea", and an "Open in National Spirits" link on a character. Only the rows
+// change; the entity keeps its index type, which the counts, the orphan rule and the reference lookups read.
+function entityKind(e) {
+  return e && e.fromCharacter ? "character" : e && e.type;
+}
+
+// ⛔ #a-replace-path-is-named-by-the-descriptor-that-declares-it (LB-3) — WHOSE replace_path UNLOADED IT, for the two messages that
+// explain a reference or a namespace the chain unloaded.
+//
+// They said "this mod's descriptor declares a replace_path over the folder it lives in … or drop that replace_path" whatever declared
+// it. On an add-on over Millennium Dawn that was 160 rows naming a line its descriptor does not have, and a remedy the modder cannot take:
+// the line is Millennium Dawn's. The id sets cannot say whose line unloaded an id (the base game answers to the whole chain's replace_path,
+// a base mod to this mod's own), but this mod's own list (roots.ownReplacedFolders, buildModIndex's dependencyReplacedFolders) says whose
+// it may be: with no base mod it is this mod's ("own", worded as it always was); with base mods and no line of its own, a base mod's
+// ("base", and no drop); with both, either ("either", the drop offered only for a line of its own). A namespace lives in events/ alone,
+// so its row is exact: this mod's own when it replaces events/ (or has no base mod), a base mod's otherwise.
+function whoseReplacePath(roots, folder) {
+  const deps = Array.isArray(roots && roots.dependencyRoots) ? roots.dependencyRoots.filter(Boolean) : [];
+  const own = roots && roots.ownReplacedFolders;
+  if (!deps.length || !own) return "own";
+  if (folder) return own.has(folder) ? "own" : "base";
+  return own.size ? "either" : "base";
+}
+function unloadedReferenceSentence(host, fromId, type, id, via, whose) {
+  const head = `${host} "${fromId}" references ${type} "${id}" via ${via}. That ${type} exists in the base game or a mod below this one, but `;
+  if (whose === "base") {
+    return head + `a mod this one is built on declares a replace_path over the folder it lives in, so the game never loads it and the ${via} silently does nothing. Define your own "${id}".`;
+  }
+  if (whose === "either") {
+    return head + `a replace_path over the folder it lives in, in this mod's descriptor.mod or in a mod it is built on, means the game never loads it and the ${via} silently does nothing. Define your own "${id}"; if that replace_path is this mod's own, dropping it also works.`;
+  }
+  return head + `this mod's descriptor declares a replace_path over the folder it lives in, so the game never loads it and the ${via} silently does nothing. Define your own "${id}", or drop that replace_path.`;
+}
+function unloadedNamespaceSentence(eventId, ns, whose) {
+  const by = whose === "base" ? "a mod this one is built on declares" : "this mod's descriptor declares";
+  return `Event "${eventId}" uses the namespace "${ns}". It IS declared by "add_namespace = ${ns}" in the base game or a mod below this one — but ${by} a replace_path over the folder that declaration lives in, so the game never loads it and the event won't register. Add "add_namespace = ${ns}" to one of this mod's own event files.`;
+}
+
 // roots: { modRoot, vanillaRoot, dependencyRoots } — needed by rules that ask WHOSE content a problem is,
 // rather than only what the parsed entities say. Optional, so callers that only want entity-level rules still work.
 function validate(entities, modIds, vanillaIds, modLocKeys = new Set(), vanillaLocKeys = new Set(), knownFolders = new Set(), knownNamespaces = new Set(), dependencyGrantedIdeas = new Set(), roots = {}) {
@@ -1960,7 +2482,7 @@ function validate(entities, modIds, vanillaIds, modLocKeys = new Set(), vanillaL
       const MAX_NAMED = 6;
       const named = uniqueFiles.slice(0, MAX_NAMED).join(", ")
         + (uniqueFiles.length > MAX_NAMED ? ` and ${uniqueFiles.length - MAX_NAMED} more` : "");
-      const type = list[0].type;
+      const type = entityKind(list[0]); // a character's own key holds only characters (above)
       const id = list[0].id;
       problems.push({
         severity: "error",
@@ -2015,11 +2537,20 @@ function validate(entities, modIds, vanillaIds, modLocKeys = new Set(), vanillaL
     if (/^(political_advisor|army_chief|navy_chief|air_chief|high_command|theorist)$/.test(c)) return true;
     return false;
   };
+  // ⛔ #a-law-is-not-an-orphan-spirit — …and the list above was typed by hand, so it missed every slot it did not name. A law is
+  // picked in its slot (the base game's common/idea_tags declares `government = { slot = mobilization_laws slot = trade_laws
+  // slot = economy … }`), never granted by script, and so is any idea in a slot a mod declares for the player to fill: a mod carrying
+  // the base game's _economic.txt and _manpower.txt unchanged got 32 orphan_spirit warnings on Home and in Mod Health, one per
+  // law, with advice to grant the law to a country at game start, and +++Easybuff 75, every idea of its own cheat slots. So every
+  // slot a loaded category that is not hidden declares (readIdeaCategories' `slots`) is one the player fills; a hidden category's
+  // ideas are still a script's to grant, and still reported.
+  const playerFilledSlots = (roots && roots.ideaCategories && roots.ideaCategories.slots) || new Set();
 
   // RULE 1 — orphan national spirit: a mod idea that nothing ever adds.
   for (const e of entities) {
     if (e.type !== "idea" || e.fromCharacter) continue; // characters are recruited/hired, not added
     if (isNeverGrantedCategory(e.category)) continue;   // designer/spirit/advisor categories are chosen, not added
+    if (playerFilledSlots.has(e.category)) continue;    // #a-law-is-not-an-orphan-spirit — a slot the player fills
     // Granted by THIS mod, or by a dependency (an add-on may override a dep spirit the dep still grants).
     if (grantedPrefixes.some((p) => e.id.startsWith(p))) continue; // granted through a runtime-built id
     if (!grantedIdeas.has(e.id) && !dependencyGrantedIdeas.has(e.id)) {
@@ -2166,6 +2697,8 @@ function validate(entities, modIds, vanillaIds, modLocKeys = new Set(), vanillaL
   // text (0.3%) and 77 of Millennium Dawn's 6132 (1.3%). Comparable to the unbalanced-braces rule and far
   // from the 5-20% ideas that were dropped. Only the ACTIVE MOD's own script is scanned, and a key with text
   // anywhere — the mod, a dependency, or the base game — counts as resolved.
+  // #a-misnamed-loc-file-is-not-loaded — the keys the mod writes only in a .yml the game skips because of its name (scanUnloadedLocKeys)
+  const unloadedLocKeys = (roots && roots.unloadedLocKeys) || new Map();
   for (const ref of scanTooltipKeyRefs(roots.modRoot)) {
     if (modLocKeys.has(ref.key) || vanillaLocKeys.has(ref.key)) continue;
     // #a-name-the-game-cannot-localise — the same repair as RULE 3's, so the same refusal: a key no localisation
@@ -2175,16 +2708,22 @@ function validate(entities, modIds, vanillaIds, modLocKeys = new Set(), vanillaL
     // None is installed: over the base game and the 15 installed Workshop items every bare tooltip value not built at
     // run time can be a key (measured 2026-11-19). Novum Vexillum's quoted "Yes:"/"No:"/"Abstained:" were the only such rows.
     const writable = canBeLocalizationKey(ref.key);
-    problems.push(markUnwritableLocKey({
+    // #a-misnamed-loc-file-is-not-loaded — the key's text is in a file the game skips: the row names it, and asks for no second text
+    const elsewhere = unloadedLocKeys.get(ref.key);
+    const tooltipRow = markUnwritableLocKey({
       severity: "warning",
       rule: "tooltip_key_no_localization",
       entityType: "localisation",
       entityId: ref.key,
       file: ref.file,
-      message: writable
-        ? `custom_effect_tooltip shows "${ref.key}", but no localisation defines that key — in game the player sees the raw id instead of a sentence. Add ${ref.key} to a localisation file, or drop the tooltip line.`
-        : `custom_effect_tooltip shows "${ref.key}", and no localisation can define that key — in game the player sees the raw id instead of a sentence.`,
-    }, ref.key, `The repair is in the script: point the tooltip at an ASCII key and localise that, write the text itself as a quoted literal (custom_effect_tooltip = "…"), which the game prints as written, or drop the tooltip line.`));
+      message: !writable
+        ? `custom_effect_tooltip shows "${ref.key}", and no localisation can define that key — in game the player sees the raw id instead of a sentence.`
+        : elsewhere
+          ? `custom_effect_tooltip shows "${ref.key}", but no localisation the game loads defines that key — in game the player sees the raw id instead of a sentence.`
+          : `custom_effect_tooltip shows "${ref.key}", but no localisation defines that key — in game the player sees the raw id instead of a sentence. Add ${ref.key} to a localisation file, or drop the tooltip line.`,
+    }, ref.key, `The repair is in the script: point the tooltip at an ASCII key and localise that, write the text itself as a quoted literal (custom_effect_tooltip = "…"), which the game prints as written, or drop the tooltip line.`);
+    if (elsewhere && writable) markTextInUnloadedFile(tooltipRow, elsewhere);
+    problems.push(tooltipRow);
   }
 
   // RULE 2 — broken reference: a ref whose target exists in neither mod nor vanilla.
@@ -2274,10 +2813,11 @@ function validate(entities, modIds, vanillaIds, modLocKeys = new Set(), vanillaL
         // #an-event-call-is-named-as-written — the keyword the file wrote (news_event, state_event…), where the context
         // files several under one name; refContext stays the context, which the reference test and the callers key on.
         const via = r.call || r.context;
+        const host = entityKind(e); // #a-character-is-not-an-idea
         problems.push({
           severity: "error",
           rule: "broken_reference",
-          entityType: e.type,
+          entityType: host,
           entityId: e.id,
           file: e.file,
           refContext: r.context,
@@ -2285,14 +2825,15 @@ function validate(entities, modIds, vanillaIds, modLocKeys = new Set(), vanillaL
           refType: r.type,
           refId: r.id,
           message: (other && other !== r.type)
-            ? `${e.type} "${e.id}" references ${r.type} "${r.id}" via ${via}, but no ${r.type} by that name exists — there IS a ${other} called "${r.id}", so this is a type mix-up (a typo or leftover): the ${via} silently does nothing in game.`
+            ? `${host} "${e.id}" references ${r.type} "${r.id}" via ${via}, but no ${r.type} by that name exists — there IS a ${other} called "${r.id}", so this is a type mix-up (a typo or leftover): the ${via} silently does nothing in game.`
             // #replace-path — A REFERENCE THE MOD UNLOADED IS A DIFFERENT PROBLEM FROM A TYPO, AND SAYING
             // "does not exist" ABOUT IT IS SIMPLY WRONG. It does exist; this mod's own descriptor stopped
             // the game loading it. A modder told the first thing greps the base game, finds it, and
             // concludes Nova is broken — so name the cause and the two ways out.
+            // …and say WHOSE descriptor it is (#a-replace-path-is-named-by-the-descriptor-that-declares-it)
             : (roots.unloadedIds && roots.unloadedIds[r.type] && roots.unloadedIds[r.type].has(r.id))
-              ? `${e.type} "${e.id}" references ${r.type} "${r.id}" via ${via}. That ${r.type} exists in the base game or a mod below this one, but this mod's descriptor declares a replace_path over the folder it lives in, so the game never loads it and the ${via} silently does nothing. Define your own "${r.id}", or drop that replace_path.`
-              : `${e.type} "${e.id}" references ${r.type} "${r.id}" via ${via}, but that ${r.type} does not exist in the mod or vanilla.`,
+              ? unloadedReferenceSentence(host, e.id, r.type, r.id, via, whoseReplacePath(roots))
+              : `${host} "${e.id}" references ${r.type} "${r.id}" via ${via}, but that ${r.type} does not exist in the mod or vanilla.`,
           // ⛔ NOT AUTO-FIXABLE, and the card must know without parsing the sentence above.
           //
           // An ordinary broken_reference is a mistyped id, and a model correcting it to the near-match is a
@@ -2367,7 +2908,7 @@ function validate(entities, modIds, vanillaIds, modLocKeys = new Set(), vanillaL
           // the base game, finds the declaration, and concludes Nova is wrong. The repair is the same line
           // either way, but the reason they are typing it is not.
           message: (roots.unloadedNamespaces && roots.unloadedNamespaces.has(nm[1].toLowerCase()))
-            ? `Event "${e.id}" uses the namespace "${nm[1]}". It IS declared by "add_namespace = ${nm[1]}" in the base game or a mod below this one — but this mod's descriptor declares a replace_path over the folder that declaration lives in, so the game never loads it and the event won't register. Add "add_namespace = ${nm[1]}" to one of this mod's own event files.`
+            ? unloadedNamespaceSentence(e.id, nm[1], whoseReplacePath(roots, "events"))
             : `Event "${e.id}" uses the namespace "${nm[1]}", but no "add_namespace = ${nm[1]}" is declared in the mod, its dependencies, or vanilla — the event won't register and won't fire.`,
         });
       }
@@ -2487,8 +3028,16 @@ function validate(entities, modIds, vanillaIds, modLocKeys = new Set(), vanillaL
   const namedByItsTrait = (e) => (e.fromCharacter
     ? Array.isArray(e.advisorTraits) && e.advisorTraits.length > 0 && e.advisorTraits.every(namesAnAdvisor)
     : e.type === "idea" && ideaCats.characterSlots.has(e.category) && namesAnAdvisor(e.firstTrait));
+  // #an-ai-only-decision-needs-no-name — the categories only the AI's countries are given (readAiOnlyDecisionCategories).
+  const aiOnlyDecisionCats = (roots && roots.aiOnlyDecisionCategories) || new Set();
+  // #a-debug-decision-needs-no-name — the categories only debug mode shows (readDebugOnlyDecisionCategories).
+  const debugOnlyDecisionCats = (roots && roots.debugOnlyDecisionCategories) || new Set();
   for (const e of entities) {
     if (e.type !== "focus" && e.type !== "idea" && e.type !== "decision") continue;
+    // #an-ai-only-decision-needs-no-name — a decision in such a category is never on a player's screen, so it needs no name.
+    if (e.type === "decision" && aiOnlyDecisionCats.has(e.category)) continue;
+    // #a-debug-decision-needs-no-name — nor is one that only debug mode shows, through its category or its own allowed or visible.
+    if (e.type === "decision" && (e.debugOnly || debugOnlyDecisionCats.has(e.category))) continue;
     // #a-hidden-idea-needs-no-name — an idea in a slot its category declares `hidden = yes` is never on screen, so it needs
     // no name: the base game leaves its 46 hidden_ideas ones unlocalised (32 in comchina.txt), and Fix all named them.
     if (e.type === "idea" && !e.fromCharacter && ideaCats.hiddenSlots.has(e.category)) continue;
@@ -2521,10 +3070,11 @@ function validate(entities, modIds, vanillaIds, modLocKeys = new Set(), vanillaL
     if (missing.length && !namedByItsTrait(e)) {
       const { key: locKey, d: declared, fromInstance } = missing[0];
       const field = (declared && declared.field) || "name";
+      const kind = entityKind(e); // #a-character-is-not-an-idea
       const row = {
         severity: "warning",
         rule: "missing_localization",
-        entityType: e.type,
+        entityType: kind,
         entityId: e.id,
         file: e.file,
         // #autofix-writes-the-entity-id — THE KEY TO WRITE, not the id to write it under. The rule learned
@@ -2537,12 +3087,17 @@ function validate(entities, modIds, vanillaIds, modLocKeys = new Set(), vanillaL
         // Name the key the GAME looks up, which is not always the id — otherwise the message sends the
         // author to add a key that would still not be read.
         message: (locKey === e.id
-          ? `Missing localization name key "${e.id}" for ${e.type} "${e.id}". In-game, the ID will be displayed instead of a proper name.`
+          ? `Missing localization name key "${e.id}" for ${kind} "${e.id}". In-game, the ID will be displayed instead of a proper name.`
           : fromInstance
-            ? `Missing localization key "${locKey}" for ${e.type} "${e.id}" — an instance of it declares name = ${locKey}, so that is the key HOI4 reads whenever that instance applies, not its id. In-game the raw key will be displayed instead of a proper name.`
-            : `Missing localization key "${locKey}" for ${e.type} "${e.id}" — it declares ${field} = ${locKey}, so that is the key HOI4 reads, not its id. In-game the raw key will be displayed instead of a proper name.`)
+            ? `Missing localization key "${locKey}" for ${kind} "${e.id}" — an instance of it declares name = ${locKey}, so that is the key HOI4 reads whenever that instance applies, not its id. In-game the raw key will be displayed instead of a proper name.`
+            : `Missing localization key "${locKey}" for ${kind} "${e.id}" — it declares ${field} = ${locKey}, so that is the key HOI4 reads, not its id. In-game the raw key will be displayed instead of a proper name.`)
           + (missing.length > 1 ? ` It can also show ${missing.slice(1).map((k) => `"${k.key}"`).join(", ")}, which no localisation defines either.` : ""),
       };
+      // #a-misnamed-loc-file-is-not-loaded — the mod has this key's text, in a .yml the game skips because of its name: the row names
+      // the file and the rename, and Fix all writes no placeholder to compete with that text once the file is renamed. Measured
+      // 2026-12-01: The Road to 56 8 such rows (SAD_I_english.yml, SIC_I_english.yml), Rise of Nations 15 (13 of them decisions named in
+      // _Non_Aligned_Political_l_english.yml.yml), and 6 more of its tooltip rows above (RON_Bhutan_I_english.yml).
+      if (unloadedLocKeys.has(locKey)) markTextInUnloadedFile(row, unloadedLocKeys.get(locKey));
       // #a-name-the-game-cannot-localise — the key the game reads is reported whole now, and it may be one no
       // localisation line can hold: Rise of Nations' `name = GER_jürgen_wagner` cannot be named by any line, so
       // writing it would break a .yml and writing anything else would be a key nothing reads. The repair is in
@@ -2770,15 +3325,29 @@ function buildModIndex(modRoot, opts = {}) {
     ...(_repDeps.has("common/country_leader") ? [] : _depRootList),
     ...(_repVanilla.has("common/country_leader") ? [] : [opts.vanillaRoot]),
   ]);
+  // #an-ai-only-decision-needs-no-name — the same layers, for common/decisions/categories.
+  const decisionCategoryRoots = [
+    modRoot,
+    ...(_repDeps.has("common/decisions/categories") ? [] : _depRootList),
+    ...(_repVanilla.has("common/decisions/categories") ? [] : [opts.vanillaRoot]),
+  ];
+  const aiOnlyDecisionCategories = readAiOnlyDecisionCategories(decisionCategoryRoots);
+  // #a-debug-decision-needs-no-name — the same layers.
+  const debugOnlyDecisionCategories = readDebugOnlyDecisionCategories(decisionCategoryRoots);
 
   const dependencyGrantedIdeas = getDependencyGrantedIdeaSet(opts.dependencyRoots);
+  // #a-misnamed-loc-file-is-not-loaded — the mod's own files only, like the BOM and duplicate-key rules below; read once for both
+  const misnamedLocFiles = looksLikeVanilla(modRoot) ? new Map() : scanMisnamedLocFiles(modRoot);
   const problems = validate(entities, modIds, vanillaIds, modLocKeys, vanillaLocKeys, knownFolders, knownNamespaces, dependencyGrantedIdeas,
     // unloadedIds rides in `roots` for the same reason everything else does: validate() takes its extras in
     // this bag rather than as bare bindings. It explains a failed reference; it never resolves one.
-    { modRoot, vanillaRoot: opts.vanillaRoot, dependencyRoots: opts.dependencyRoots, unloadedIds, unloadedNamespaces, ideaCategories, leaderTraits });
+    // ownReplacedFolders: this mod's own replace_path, which says whose line unloaded them (whoseReplacePath)
+    { modRoot, vanillaRoot: opts.vanillaRoot, dependencyRoots: opts.dependencyRoots, unloadedIds, unloadedNamespaces, ownReplacedFolders: _repDeps, ideaCategories, leaderTraits,
+      aiOnlyDecisionCategories, debugOnlyDecisionCategories,
+      unloadedLocKeys: scanUnloadedLocKeys(modRoot, misnamedLocFiles) });
   // Loc-file BOM check (mod only — vanilla's files are correct and there are thousands of them).
   if (!looksLikeVanilla(modRoot)) {
-    problems.push(...scanLocBomIssues(modRoot));
+    problems.push(...scanLocBomIssues(modRoot, misnamedLocFiles));
   }
 
   // #a-file-nova-could-not-read-scanned-as-clean — say what this scan could NOT look at.
@@ -2830,6 +3399,13 @@ module.exports = {
   takeReadFailures,
   resetReadFailures,
   scanLocalization, // exported so the replace/-folder precedence can be tested directly
+  locValueCloseQuote, // #loc-value-ends-at-the-last-quote — where a loc value ends; server.js's readers import it from here
+  locFileNotLoadedByName,   // #a-misnamed-loc-file-is-not-loaded — whether the game loads a .yml by its name; server.js's BOM fix and
+  locFileNotLoadedSentence, // "Will it crash?" card ask it, and say this sentence, as the list does
+  scanMisnamedLocFiles,     // #a-rename-that-makes-two-texts-compete — and whether renaming it would make its keys compete, and what
+  locFileNotLoadedAdvice,   // to do about it, said one way by every one of them
+  locFileNotLoadedBomMessage,
+  ownEventIdOfBlock,  // #an-event-is-named-by-its-own-id — which event a block defines; server.js's event readers import it from here
   scanFocuses,
   scanIdeas,
   scanEvents,
@@ -2844,6 +3420,7 @@ module.exports = {
   HOI4_GAME_MARKERS,
   BROKEN_REFERENCE_SKIPPED_CONTEXTS, // RULE 2's own choices — the reference test classifies by them and pins them
   BROKEN_REFERENCE_ALSO_RESOLVES,
+  entityKind,                // #a-character-is-not-an-idea — what a row calls its entity; the reference test labels by it
   getDependencyIdSet,
   getDependencyLocSet,
   // low-level (exported for tests)

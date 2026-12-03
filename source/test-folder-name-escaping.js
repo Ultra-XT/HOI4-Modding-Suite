@@ -84,7 +84,11 @@ const server = app.listen(PORT, async () => {
     const fn = src.slice(src.indexOf("function upsertCustomFolderNameLoc"), src.indexOf("function removeTechnologyFolderDef"));
     ok("the writer uses escapeLocalizationValue", /const esc = escapeLocalizationValue\(display\);/.test(fn), fn.slice(0, 600));
     ok("…and no longer swaps quotes for apostrophes", !/replace\(\/"\/g, "'"\)/.test(fn), fn.slice(0, 600));
-    ok("the match regex is the greedy form", /".\*"/.test(fn.replace(/\\\\/g, "")) || /"\.\*"/.test(fn), fn.slice(0, 900));
+    // The writer now edits the line through the shared setLocLineValue (#loc-writer-keeps-the-line), whose matcher is
+    // locLineRegExp: the greedy form has to be THERE, then.
+    const lre = src.slice(src.indexOf("function locLineRegExp"), src.indexOf("function setLocLineValue"));
+    const viaShared = /setLocLineValue\(txt, folderKey, esc\)/.test(fn) && /\)"\.\*"\(/.test(lre) && /locLineRegExp\(key, "gm"\)/.test(src.slice(src.indexOf("function setLocLineValue"), src.indexOf("function locTextUnchanged")));
+    ok("the match regex is the greedy form", /".\*"/.test(fn.replace(/\\\\/g, "")) || /"\.\*"/.test(fn) || viaShared, fn.slice(0, 900));
     ok("…and no longer uses the negated class", !/"\[\^"\]\*"/.test(fn), fn.slice(0, 900));
     ok("it reads through the encoding guard too", /readLocalizationTextForWrite\(file\)/.test(fn), fn.slice(0, 600));
     ok("…and it explains why", /#folder-name-unescaped/.test(fn), "no marker comment");

@@ -81,10 +81,13 @@ console.log("\n[the server says what it wrote]");
 
 console.log("\n[the client adopts it]");
 {
-  const at = APP.indexOf("async function cfSaveSharedConnection(sharedId, enabled)");
+  const at = APP.indexOf("async function cfSaveSharedConnection(sharedId, enabled");
   let fn = "";
   if (at !== -1) {
-    let i = APP.indexOf("{", at), d = 0;
+    // the body's brace is the first "{" after the parameter list closes: a default such as `opts = {}` is not the body
+    let p = APP.indexOf("(", at), pd = 0;
+    for (; p < APP.length; p++) { if (APP[p] === "(") pd++; else if (APP[p] === ")") { pd--; if (pd === 0) break; } }
+    let i = APP.indexOf("{", p), d = 0;
     for (; i < APP.length; i++) { if (APP[i] === "{") d++; else if (APP[i] === "}") { d--; if (d === 0) { fn = APP.slice(at, i + 1); break; } } }
   }
   rec("cfSaveSharedConnection was extracted", fn.length > 400, fn.length);
@@ -120,9 +123,11 @@ console.log("\n[⭐ every endpoint that writes the LOADED tree must re-anchor]")
       rec(`${ep}: not called by the client, so nothing can go stale`, true, "");
       continue;
     }
-    // Within the calling function, the client must either re-load (which re-fingerprints) or adopt one.
-    const window = APP.slice(calledAt, calledAt + 1600);
-    const reanchors = /await loadFile\(\)/.test(window) || /loadedFingerprint = data\.fingerprint/.test(window);
+    // Within the calling function (to its closing brace at column 0), the client must either re-load (which re-fingerprints,
+    // whatever options the load is given: the focus page's tree list opens trees with { keepRoot, entry }) or adopt one.
+    const endAt = APP.indexOf("\n}", calledAt);
+    const window = APP.slice(calledAt, endAt === -1 ? calledAt + 1600 : endAt);
+    const reanchors = /await loadFile\(/.test(window) || /loadedFingerprint = data\.fingerprint/.test(window);
     rec(`${ep}: the client re-anchors after calling it`, reanchors,
       `${ep} rewrites the open file and the editor keeps a stale fingerprint — its next save 409s`);
   }

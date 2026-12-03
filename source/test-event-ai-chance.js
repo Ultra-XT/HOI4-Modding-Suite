@@ -132,7 +132,9 @@ const server = app.listen(PORT, async () => {
     const r3 = await save(ev3, { options: withNew });
     ok("adding an option succeeds", r3 && r3.ok !== false && !r3.error, r3);
     const after3 = fs.readFileSync(FILE, "utf8");
-    ok("…the new option gets a plain ai_chance", /probe\.1\.d[\s\S]{0,220}?base\s*=\s*5/.test(after3), after3);
+    // The page sent it as probe.1.d, which is this event's own DESCRIPTION key (desc = probe.1.d), so the server names it
+    // probe.1.e instead: an option under `.d` wrote its button text over the description (#a-fourth-option-took-the-description).
+    ok("…the new option gets a plain ai_chance", /name = probe\.1\.e\s+add_manpower = 100[\s\S]{0,120}?base\s*=\s*5/.test(after3), after3);
     ok("…and nothing else lost its weighting", /factor\s*=\s*90/.test(after3) && /has_war_with\s*=\s*FROM/.test(after3), after3);
 
     console.log("\ntest-event-ai-chance: " + pass + "/" + total + " checks passed");

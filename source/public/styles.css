@@ -306,6 +306,12 @@ body.app-dirty .title-row h1::after {
   margin-bottom: 0;
 }
 
+/* #a-hidden-button-is-hidden — the display:block above outranks the browser's own [hidden] rule, so the focus menu's
+   "Remove prerequisite", which ships hidden and is hidden by app.js when the focus has none, was always offered. */
+.effects-menu-btn[hidden] {
+  display: none;
+}
+
 .effects-menu-btn:hover {
   background: #36475f;
   border-color: #5f7697;
@@ -4734,6 +4740,19 @@ html body .ch-btn {
    Toggle THIS class instead of el.style.display so the hide actually wins. */
 html body .btn.is-hidden,
 html body .ch-btn.is-hidden { display: none !important; }
+/* #a-hidden-button-is-hidden — …and so do the two ways the code really hides a button. Four buttons the pages hide with
+   el.style.display = "none" or a shipped style="display:none" lost to the rule above and were ALWAYS on screen: Research's
+   Remove (offered for a tech the country does not have, and that click copied the base game's whole history file into the
+   mod) and its "⚠ Layout file" chip, Characters' Remove, and Country Setup's "Give it a name pool" after it had worked.
+   These selectors outrank the shared rule and research.html's own copy of it, so the hide wins on every page; a show
+   (el.style.display = "") takes the declaration away again and the shared rule shows the button as before. The hidden
+   attribute is held to the same rule. test-a-hidden-button-is-hidden.js renders every page that loads this file. */
+html body .btn[style*="display: none"],
+html body .btn[style*="display:none"],
+html body .ch-btn[style*="display: none"],
+html body .ch-btn[style*="display:none"],
+html body .btn[hidden],
+html body .ch-btn[hidden] { display: none !important; }
 
 /* Primary Green Save/Action Buttons */
 html body .btn:not(.btn-secondary):not(.btn-fix):not(#deleteEventBtn):not(#deleteIdeaBtn):not(#deleteCharBtn):not(#deleteTechBtn):not(#generateAiEventBtn):not(#generateAiIdeaBtn):not(#generateAiCharBtn),
@@ -5195,3 +5214,77 @@ html body .cs-add-section {
 .nc-v { color: #e6edf3; font-size: 12.5px; font-family: 'JetBrains Mono', Consolas, monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .nc-t { color: #8b949e; font-size: 11px; white-space: nowrap; flex: none; max-width: 55%; overflow: hidden; text-overflow: ellipsis; }
 .nc-more { color: #6e7681; font-size: 11px; padding: 6px 9px; }
+/* ── The focus page's tree picker and country view (app.js, focus-tree-picker.js) #generic-tree-list #country-view ──────────
+   The picker is a search box over every country of the mod; its panel uses the page's own font, not the code font other
+   pickers list ids in. The banner says what the open tree is for a country that starts with the generic tree or a group tree.
+   [hidden] is restated: an author display rule beats the browser's own [hidden] rule (#a-hidden-button-is-hidden). */
+.tree-picker-input { width: 240px; padding: 4px 8px; background: #0d1117; border: 1px solid #30363d; color: #c9d1d9; border-radius: 6px; font-size: 12px; }
+.tree-picker-input:focus { outline: none; border-color: #58a6ff; }
+.tree-picker-wait { font-size: 11px; color: #8b949e; }
+.tree-picker-wait:empty { display: none; }
+.nova-combo.nova-combo--trees .nc-v { font-family: inherit; }
+/* #a-wide-panel-moves-left — a row's hint says what tree the country gets, whose file it is and whether it can be saved here; cut to
+   one line it lost the end ("· read-only") on nearly every row of Millennium Dawn. In this list it wraps, and so does a long label. */
+.nova-combo.nova-combo--trees .nc-v { white-space: normal; overflow-wrap: anywhere; }
+.nova-combo.nova-combo--trees .nc-t { white-space: normal; overflow-wrap: anywhere; max-width: 60%; text-align: right; line-height: 1.35; }
+/* #a-picker-under-the-toolbar — the toolbar is z-index 1000000 (its menus draw over the canvas), and this box sits IN it: at the
+   panels' 9999 the first rows (the 🌐 generic tree, and the only match of a search) were drawn under the toolbar, out of sight. */
+.nova-combo.nova-combo--trees { z-index: 1000001; }
+.tree-view-banner { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 6px 0 0; padding: 8px 12px;
+  border: 1px solid rgba(88, 166, 255, 0.45); border-left: 4px solid #58a6ff; border-radius: 8px; background: rgba(56, 139, 253, 0.08);
+  color: #cdd9f0; font-size: 12.5px; line-height: 1.5; }
+.tree-view-banner[hidden] { display: none; }
+.tree-view-banner strong { color: #f0f6fc; }
+.tree-view-banner .tvb-text { flex: 1 1 480px; min-width: 0; }
+.tree-view-banner .tvb-after { color: #9aa8bf; }
+.tree-view-banner .tvb-give { padding: 5px 12px; border-radius: 6px; border: 1px solid #2ea043; background: #238636; color: #fff;
+  font-weight: 600; font-size: 12.5px; cursor: pointer; white-space: nowrap; }
+.tree-view-banner .tvb-give:hover { background: #2ea043; }
+.sf-note { font-size: 11.5px; color: #9aa8bf; max-width: 420px; line-height: 1.35; }
+.node--shared.node--shared-maybe { opacity: 0.45; }
+.give-own-tree-dialog { width: min(580px, calc(100vw - 32px)); }
+.give-own-tree-body p { margin: 0 0 10px; font-size: 12.5px; line-height: 1.5; color: #cdd9e8; }
+.give-own-tree-body h3 { margin: 12px 0 4px; font-size: 11px; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; color: #7289da; }
+.give-own-tree-body ul { margin: 0 0 10px; padding-left: 18px; font-size: 12px; line-height: 1.45; color: #b9c5d6; }
+.give-own-tree-body .gotd-wait { color: #9aa8bf; font-style: italic; }
+.give-own-tree-body .gotd-refused { color: #ffb4ad; }
+.give-own-tree-choice { display: flex; align-items: flex-start; gap: 8px; margin: 4px 0; font-size: 12px; color: #cdd9e8; cursor: pointer; }
+.give-own-tree-choice input { width: auto; flex: 0 0 auto; margin-top: 2px; accent-color: #5b7fb5; }
+.give-own-tree-choice small { display: block; color: #8b9aae; font-size: 11px; }
+.effect-amount-actions button.give-own-tree-primary { background: #238636; border-color: #2ea043; font-weight: 600; }
+.effect-amount-actions button.give-own-tree-primary:hover:not(:disabled) { background: #2ea043; }
+.give-own-tree-body .gotd-asked { padding: 7px 10px; border: 1px solid rgba(88, 166, 255, 0.4); border-radius: 6px; background: rgba(56, 139, 253, 0.08); color: #cdd9f0; }
+/* ── 🔗 Shared tree (C3), going back to the generic tree (C4), a tree from a layer below (C5) ─────────────────────────────────── */
+.tree-view-banner .tvb-keep { padding: 5px 12px; border-radius: 6px; border: 1px solid #30363d; background: #21262d; color: #c9d1d9;
+  font-size: 12.5px; cursor: pointer; white-space: nowrap; }
+.tree-view-banner .tvb-keep:hover { background: #30363d; }
+.tree-view-banner.tree-view-banner--held { border-color: rgba(210, 153, 34, 0.5); border-left-color: #d29922; background: rgba(210, 153, 34, 0.08); }
+.tree-view-banner.tree-view-banner--pending { border-color: rgba(46, 160, 67, 0.5); border-left-color: #2ea043; background: rgba(46, 160, 67, 0.08); }
+.sf-dialog { width: min(620px, 94vw); background: linear-gradient(150deg, #141a2e 0%, #0d1117 70%); border: 1px solid rgba(88, 166, 255, 0.4);
+  border-radius: 14px; box-shadow: 0 24px 70px rgba(0, 0, 0, 0.65); padding: 20px; color: #e6edf3; font-size: 12.5px; line-height: 1.5; }
+.sf-dialog-top { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+.sf-dialog-top h2 { margin: 0; font-size: 16px; font-weight: 600; color: #dbe7ff; }
+.sf-dialog-top [data-sf-x] { background: none; border: none; color: #aab6e0; font-size: 22px; line-height: 1; cursor: pointer; }
+.sf-dialog-intro { margin: 0 0 12px; color: #9aa8bf; }
+.sf-dialog-heading { margin: 14px 0 6px; font-size: 11px; font-weight: 700; letter-spacing: 0.03em; color: #8fa6ec; }
+.sf-dialog-row { display: flex; align-items: center; gap: 10px; padding: 7px 0; border-bottom: 1px solid rgba(255, 255, 255, 0.06); }
+.sf-dialog-row-text { flex: 1; min-width: 0; }
+.sf-dialog-row-name { color: #dbe7ff; overflow-wrap: anywhere; }
+.sf-dialog-row-reach { color: #8b9aae; font-size: 11.5px; overflow-wrap: anywhere; }
+.sf-dialog-row button, .sf-dialog-add-row button { padding: 5px 12px; font-size: 12px; border-radius: 7px; cursor: pointer; }
+.sf-dialog-row button { background: rgba(248, 81, 73, 0.12); border: 1px solid rgba(248, 81, 73, 0.5); color: #ff7b72; }
+.sf-dialog-add-row { display: flex; gap: 8px; align-items: center; }
+.sf-dialog-add-row select { flex: 1; min-width: 0; padding: 7px 9px; background: #0d1117; border: 1px solid #30363d; color: #e6edf3; border-radius: 7px; font-size: 12px; }
+.sf-dialog-add-row button { background: linear-gradient(135deg, #3072e6, #7a51d8); border: none; color: #fff; font-weight: 600; }
+.sf-dialog button:disabled { opacity: 0.45; cursor: not-allowed; }
+.sf-dialog-pick-why { margin: 6px 0 0; color: #8b9aae; font-size: 11.5px; min-height: 1em; overflow-wrap: anywhere; }
+.sf-dialog-none, .sf-dialog-wait { margin: 4px 0; color: #8b949e; }
+.sf-dialog-wait { font-style: italic; }
+.sf-dialog-held { margin: 0 0 10px; padding: 9px 12px; border: 1px solid rgba(210, 153, 34, 0.5); border-radius: 8px; background: rgba(210, 153, 34, 0.08); color: #f0d9a8; }
+.sf-dialog-held p { margin: 0 0 6px; }
+.sf-dialog-held button { padding: 5px 12px; border-radius: 6px; border: 1px solid #2ea043; background: #238636; color: #fff; font-weight: 600; cursor: pointer; }
+.new-tree-choice { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; width: 100%; margin: 0 0 8px; padding: 10px 12px; text-align: left;
+  background: #161b22; border: 1px solid #30363d; border-radius: 8px; color: #c9d1d9; font: inherit; font-size: 12.5px; line-height: 1.45; cursor: pointer; }
+.new-tree-choice strong { color: #f0f6fc; font-size: 13px; }
+.new-tree-choice:hover:not(:disabled), .new-tree-choice:focus-visible { border-color: #58a6ff; background: #1c2432; }
+.new-tree-choice:disabled { opacity: 0.55; cursor: not-allowed; }

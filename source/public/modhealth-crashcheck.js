@@ -92,23 +92,83 @@
     return /steamapps[\\/](?:common)[\\/]Hearts of Iron IV/i.test(mp);
   }
 
+  // ⛔ #a-gone-mod-folder-called-healthy — WHICH CHECK IS THE NEWEST. A switch of mod, or a second Re-check, starts a check while the
+  // last one may still be waiting on the server, and the map check is the slow one: it builds the whole map, the game's and every
+  // dependency's under the mod's own. The older check drew its verdict and published its rows whenever it answered: a check of the
+  // mod switched away from, answering after the gone folder's instant refusal, made the card under "<name> (not detected)" read
+  // "Good to launch", and 📋 Copy report said the check "has not finished" until Re-check. So each check takes a number, and one a
+  // newer check has replaced stops at its next answer: it draws nothing, publishes nothing and asks the server nothing more.
+  let runSeq = 0;
+  // ⛔ #a-fix-note-for-the-mod-switched-away-from — …AND WHICH CHECK THE CARD ON SCREEN IS. The two fix buttons below post the fix for the
+  // mod the card was about, re-check, and then add their note — what was removed or aligned, and where the copies went — under
+  // whatever card is there. A modder who picked another mod while the fix was out (on a big mod a fix waits behind Mod Health's own
+  // scan for seconds) got the other mod's verdict with the first mod's note under it, so the mod that had NOT been touched seemed to
+  // have been written and backed up; switched during the re-check instead, the note went under the newer check's "checking…" card
+  // and was wiped when it drew. The mod the fix ran on WAS written, and a copy taken, so its note is never dropped: under the card it
+  // belongs to as before, or, once the modder has switched, led by that mod's name; and held until the newest check has drawn.
+  // (bug pass 5, a follow-up — …AND ITS LEAD IS DECIDED WHEN IT IS DRAWN. A held note was kept as finished HTML, its lead decided when the
+  // fix answered: fixed on A, switched to another mod and back to A before A's card drew, the note under A's own card, with A selected,
+  // read "On A, which you switched away from: …"; made while A was selected and drawn after a switch to B, it went under B's card with no
+  // name. A held note keeps its mod, text and tail, and fixNoteHtml words it against the mod selected when it is drawn.)
+  let shownSeq = 0;     // the check whose card is on screen: the newest one once it has drawn (runSeq), an older one before that
+  let heldNotes = [];   // fix notes waiting for the newest check to draw its card: { mp, text, tail, snapshot }
+
+  /** The card is drawn by check `my`: it is on screen now, and so are the notes held for it. */
+  function settle(my) {
+    shownSeq = my;
+    if (!heldNotes.length) return;
+    const panel = $("mhCrashCheck");
+    if (panel) panel.insertAdjacentHTML("beforeend", heldNotes.map(fixNoteHtml).join(""));
+    heldNotes = [];
+  }
+  /** The name the Active Mod list shows for a mod path, or its folder's name. */
+  function modName(mp) {
+    const sel = $("modSelector");
+    const opts = sel && sel.options ? Array.prototype.slice.call(sel.options) : [];
+    const o = opts.find((x) => x && samePath(x.value, mp));
+    const name = o ? String(o.text || o.textContent || "").trim() : "";
+    return name || String(mp).split(/[\\/]/).filter(Boolean).pop() || String(mp);
+  }
+  /** A fix's note (`text` is HTML, already escaped) for the mod `mp` the fix ran on, under the card on screen; `tail` is said only while
+   *  that mod is the one selected. */
+  function showFixNote(mp, text, res, tail = "") {
+    const panel = $("mhCrashCheck");
+    if (!panel) return;
+    const note = { mp, text, tail, snapshot: snapshotHtml(res) };
+    if (shownSeq === runSeq) panel.insertAdjacentHTML("beforeend", fixNoteHtml(note));
+    else heldNotes.push(note);
+  }
+  /** A fix note as it is drawn now: led by its mod's name unless that mod is the one selected now. */
+  function fixNoteHtml(n) {
+    const mine = samePath(modPath(), n.mp);
+    const lead = mine ? "" : `On <b>${esc(modName(n.mp))}</b>, which you switched away from: `;
+    return `<div style="margin-top:8px; font-size:12px; color:#8b949e;">${lead}${n.text}${mine ? n.tail : ""}</div>` + n.snapshot;
+  }
+
   async function run() {
+    const my = ++runSeq;
     const panel = $("mhCrashCheck");
     if (!panel) return;
     const mp = modPath();
     // Don't run the alarming "will crash" check on the vanilla game files — they're read-only and
     // obviously load fine, so reporting their inherent quirks as crashes just cries wolf.
-    if (await isVanilla(mp)) {
+    const vanilla = await isVanilla(mp);
+    if (my !== runSeq) return;
+    if (vanilla) {
       panel.innerHTML = card("#1f6feb", "🛫 Will it crash? — crash checks run on your mod",
         "<div style='margin-top:6px; font-size:12.5px; color:#8b949e;'>You're viewing the <b>vanilla game files</b> (read-only), which already load fine. " +
         "Pick your mod in the “Active Mod” dropdown above to run the map crash checks and the game-version check on it.</div>");
+      settle(my);
       return;
     }
     panel.innerHTML = card("#8b949e", "🛫 Will it crash? — checking…", "");
     let validate = null, version = null, loc = null;
     try { validate = await fetch("/api/map/validate?modPath=" + encodeURIComponent(mp)).then((r) => r.json()); } catch (_) {}
+    if (my !== runSeq) return;
     try { version = await fetch("/api/modversion?modPath=" + encodeURIComponent(mp)).then((r) => r.json()); } catch (_) {}
+    if (my !== runSeq) return;
     try { loc = await fetch("/api/modhealth/loc-check?modPath=" + encodeURIComponent(mp)).then((r) => r.json()); } catch (_) {}
+    if (my !== runSeq) return;
 
     const problems = (validate && validate.ok && Array.isArray(validate.problems)) ? validate.problems : [];
     // #a-map-summary-counts-rules-not-what-they-found — this panel's verdict counts RULES, like the map editor's Save
@@ -140,8 +200,12 @@
     // the server's message as written, which carries the one thing to do about it (roll back through Steam's Betas tab if the game
     // misbehaves). A real fatal map rule still turns the card red on its own.
     // Publish for the "Copy report" button (modhealth.js) so the report also covers the map and version problems.
+    // ⛔ #a-gone-mod-folder-called-healthy — with the mod it is about, and, when the map check gave no answer, its reason. A refused
+    // check published no rows, which the report read as "✓ No map or version problems found." for a folder that is not there.
     try {
       window.__mhCrashReport = {
+        modPath: mp,
+        notChecked: (!validate || !validate.ok) ? String((validate && validate.error) || "the map check gave no answer") : "",
         items: [].concat(
           errors.map((p) => ({ sev: "error", label: ruleLabel(p.rule), msg: p.message })),
           locErrors.map((p) => ({ sev: "error", label: "Localisation file ignored", msg: p.message })),
@@ -175,7 +239,9 @@
     const fatalRules = errors.filter((p) => isFatal(p.rule)).map((p) => p.rule);
     const verdict = fatalRules.length && typeof MLh.fatalVerdict === "function" ? MLh.fatalVerdict(fatalRules) : null;
     let head, color;
-    if (!validate || !validate.ok) { head = "🛫 Will it crash? — couldn't read the map (no mod selected, or no map files)"; color = "#8b949e"; }
+    // ⛔ #a-gone-mod-folder-called-healthy — the server's own reason when it gave one (a mod folder that is no longer there says so),
+    // and the guess only when it gave none. card() escapes the heading: the reason names a path.
+    if (!validate || !validate.ok) { head = "🛫 Will it crash? — couldn't read the map" + (validate && validate.error ? ": " + String(validate.error) : " (no mod selected, or no map files)"); color = "#8b949e"; }
     else if (totalBad === 0 && totalWarn === 0) { head = "✅ Will it crash? — no map, version or localisation problems found. Good to launch."; color = "#2ea043"; }
     else if (totalBad === 0) { head = `⚠ Will it crash? — ${totalWarn} warning(s), but nothing that crashes the game.${mapScale ? ` The map problems name ${mapScale}.` : ""}`; color = "#9e6a00"; }
     else if (crashCount > 0) {
@@ -272,10 +338,7 @@
         const res = await fetch("/api/map/fix-duplicate-states", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ modPath: mp }) }).then((r) => r.json());
         if (!res || !res.ok) { fd.textContent = "Fix failed: " + ((res && res.error) || "unknown"); fd.disabled = false; return; }
         await run();
-        const note = $("mhCrashCheck");
-        if (note) note.insertAdjacentHTML("beforeend",
-          `<div style="margin-top:8px; font-size:12px; color:#8b949e;">${duplicateFixNote(res)}</div>` +
-          snapshotHtml(res));
+        showFixNote(mp, duplicateFixNote(res), res);
       } catch (e) { fd.textContent = "Fix failed: " + e.message; fd.disabled = false; }
     });
     const fr = $("mhFixRegions");
@@ -285,17 +348,16 @@
         const res = await fetch("/api/map/repair-region-overlaps", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ modPath: mp }) }).then((r) => r.json());
         if (!res || !res.ok) { fr.textContent = "Fix failed: " + ((res && res.error) || "unknown"); fr.disabled = false; return; }
         await run();
-        const note = $("mhCrashCheck");
-        if (note) note.insertAdjacentHTML("beforeend",
-          `<div style="margin-top:8px; font-size:12px; color:#8b949e;">Aligned ${res.statesAligned || 0} split state(s) to a single strategic region (moved ${res.provincesMoved || 0} province(s); each split state now sits wholly in the region most of its provinces were already in).`
+        showFixNote(mp, `Aligned ${res.statesAligned || 0} split state(s) to a single strategic region (moved ${res.provincesMoved || 0} province(s); each split state now sits wholly in the region most of its provinces were already in).`
           + (res.orphansPlaced ? ` Put ${res.orphansPlaced} province(s) that were in no strategic region into the region the rest of their state is in.` : "")
           // #a-region-repair-adds-before-it-removes — a file the repair cannot write is now REPORTED instead of
           // thrown, so it has to be said here or a refused write reads as nothing more than "Aligned 0".
-          + ((res.errors || []).length ? ` ⛔ ${res.errors.length} strategic-region file(s) could not be written (${esc((res.errors[0] && res.errors[0].error) || "unknown")}) — nothing was taken out of a region for a province that could not be put into its new one.` : "")
-          + ` Re-checking…</div>`
-          + snapshotHtml(res));
+          + ((res.errors || []).length ? ` ⛔ ${res.errors.length} strategic-region file(s) could not be written (${esc((res.errors[0] && res.errors[0].error) || "unknown")}) — nothing was taken out of a region for a province that could not be put into its new one.` : ""),
+          // the card under it is that mod's re-check only while it is still the mod selected (fixNoteHtml asks when it draws the note)
+          res, " Re-checking…");
       } catch (e) { fr.textContent = "Fix failed: " + e.message; fr.disabled = false; }
     });
+    settle(my);
   }
 
   // ⛔ #a-recovery-copy-nobody-is-told-about — WHERE THE TWO BUTTONS ABOVE PUT THE COPIES THEY TOOK.

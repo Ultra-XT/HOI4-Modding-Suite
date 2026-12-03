@@ -119,11 +119,23 @@ const base = (p) => String(p || "").split(/[\\/]/).filter(Boolean).pop() || "(em
     // they are what keeps the picker and the icon upload right even before any refresh has happened.
     const guarded = (CODE.match(/inferModRootFromFocusPath\(loadedPath\) \|\| (String\()?editorActiveRootPath/g) || []).length;
     rec("the belt-and-braces call sites survive", guarded >= 3, guarded);
-    // And nothing should be assigning this variable from anywhere else. Three sites total: the `let`
-    // declaration, fetchRoot at page init, and the refresh in loadFile. A fourth means someone has started
-    // setting it from a path that may not agree with the server, which is the whole bug.
+    // And nothing should be assigning this variable from anywhere else. The writers, by their form: the `let` declaration,
+    // fetchRoot at page init, the refresh in loadFile — and, since the focus page's tree list opens every tree with keepRoot
+    // (the server then adopts nothing, #a-lower-layer-file-is-viewed-not-adopted), the mod "Active mod" names: in loadFile for
+    // such a load, and in the selector's change handler the moment it changes (#country-view-outlives-its-mod). One of any other
+    // form means someone has started setting it from a path that agrees with neither the server nor the modder's choice, which
+    // is the whole bug.
+    const FORMS = [
+      /\blet editorActiveRootPath = "";/g,
+      /editorActiveRootPath = String\(payload\.activeRoot/g,
+      /if \(loadedModRoot\) editorActiveRootPath = loadedModRoot;/g,
+      /if \(workingMod\) editorActiveRootPath = workingMod;/g,
+      /if \(focusModSelectorEl\.value\) editorActiveRootPath = focusModSelectorEl\.value;/g,
+    ];
     const writers = (CODE.match(/editorActiveRootPath = /g) || []).length;
-    rec("it is written in exactly three places (declaration + page init + load)", writers === 3, writers);
+    const each = FORMS.map((re) => (CODE.match(re) || []).length);
+    rec("it is written only in those places, once each (declaration, page init, a load, the working mod for a keepRoot load and for \"Active mod\")",
+      writers === FORMS.length && each.every((n) => n === 1), { writers, each });
   }
 
   try { fs.rmSync(ROOT, { recursive: true, force: true }); } catch (_) {}

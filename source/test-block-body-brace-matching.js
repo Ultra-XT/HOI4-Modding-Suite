@@ -73,11 +73,18 @@ fs.writeFileSync(path.join(MOD, "interface", "countrytechtreeview.gui"),
   "guiTypes = {\n" +
   "\tcontainerWindowType = {\n\t\tname = \"nova_brace_folder\"\n\t\tposition = { x = 0 y = 0 }\n\t\tsize = { width = 100 height = 100 }\n" +
   "\t\tgridBoxType = {\n\t\t\tname = \"nova_anchor_tree\"\n\t\t\tposition = { x = 10 y = 20 }\n\t\t\tsize = { width = 100 height = 100 }\n\t\t\tslotsize = { width = 10 height = 10 }\n\t\t\tformat = \"UP\"\n\t\t}\n" +
+  "\t}\n" +
+  // #delete-tab-rehomes-into-a-missing-folder — the tab a deleted tab's techs move into must be one the game has: declared by a
+  // technology_tags file it loads (00_technology.txt below, which replaces the base game's) and drawn by this research screen,
+  // with a gridbox to anchor theirs on. This fixture had neither, so the delete moved the techs into a folder the game would not
+  // load, and the count it answered was the techs moved, not the gridboxes written.
+  "\tcontainerWindowType = {\n\t\tname = \"infantry_folder\"\n\t\tposition = { x = 0 y = 0 }\n\t\tsize = { width = 100 height = 100 }\n" +
+  "\t\tgridBoxType = {\n\t\t\tname = \"nova_infantry_anchor_tree\"\n\t\t\tposition = { x = 10 y = 20 }\n\t\t\tsize = { width = 100 height = 100 }\n\t\t\tslotsize = { width = 10 height = 10 }\n\t\t\tformat = \"UP\"\n\t\t}\n" +
   "\t}\n}\n");
 
 // …and a technology whose folder position is an @variable, the way most shipped mods write it.
 fs.writeFileSync(path.join(MOD, "common", "technology_tags", "00_technology.txt"),
-  "technology_categories = {\n\tnova_brace_cat\n}\n");
+  "technology_categories = {\n\tnova_brace_cat\n}\ntechnology_folders = {\n\tinfantry_folder = {\n\t\tledger = army\n\t}\n}\n");
 // Registered as a Nova-created tab — the delete endpoint deliberately refuses any folder not listed here,
 // because stripping a base-game folder's container would stop every technology in it appearing in game.
 fs.writeFileSync(path.join(MOD, "common", "technology_tags", "zz_nova_custom_folders.txt"),

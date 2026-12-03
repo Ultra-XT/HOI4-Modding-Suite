@@ -1,23 +1,17 @@
-// A Steam Workshop download takes no file from a route that writes without safeModWrite either: the mod-root gate refuses it too.
-// ⛔ #nova-wrote-into-a-workshop-download (B2-20, B0-4) — review of group s's 8f4500a3
+// A Steam Workshop download the modder picks takes every write their own mod takes, from the routes that write without safeModWrite too.
+// ⛔ #a-workshop-download-is-the-users-to-edit (the owner, 2026-12-03)
 //
-// THE GAP. 8f4500a3 put the Workshop refusal into assertModWritablePath, the gate safeModWrite asks before every write. But the
-// comment at checkActiveRootNotGameRoot says ~100 write routes also write WITHOUT safeModWrite ("a .dds copied in, an asset upload"),
-// which that gate never sees — and B0-4's own evidence is one of them: Rise of Nations' Workshop item held three nova_event_*.dds
-// files that 🗞 Apply newspaper style copied in with fs.copyFileSync (2026-09-23), weeks before its .gfx and .gui landed. Measured at
-// the branch tip ff6c5a99 with a decoy Workshop item: POST /api/events/apply-newspaper-style { modPath, source: "vanilla" } (the body
-// public/events.js applyNewspaperStyle sends) answered 400 with the Workshop sentence — and the item held three new .dds files; and
-// { source: "remove" } deleted the files an earlier visit had left in it. So the mod-root gate refuses a Workshop download as well,
-// before "Allow editing vanilla game files" is asked (that setting is about the game's folder, not an author's mod), as
-// #two-documents-folders put its copy check into both gates. The world run keeps its own refusal code and words.
-//
-// …AND THE FLAG IMPORT, WHICH ASKS NEITHER GATE. POST /api/flags/import-custom-image writes its .tga files with fs.promises.writeFile,
-// asks only assertPathNotInGameRoot, and resolveAllowedModDirectory lets a Workshop folder in (for reading): aimed at a Workshop item
-// it wrote fifteen .tga files into it (three sizes of five names) and deleted the author's same-stem .png flag. It refuses a Workshop download too now.
-//
-// …AND THE EVENTS PAGE'S OWN GET. GET /api/events/newspaper-styles?modPath= "heals" an event window an older Nova left (buildStrippedEventGui):
-// it copies the .nova-orig back over the mod's eventwindow.gui and deletes the .nova-orig with raw fs calls, before safeModWrite is asked
-// for the override. On a Workshop download that restored and deleted the author's files just by opening the page. It heals nothing there now.
+// 1.0.7 refused every write into a Workshop download (#nova-wrote-into-a-workshop-download, 8f4500a3), and because ~100 write routes
+// write WITHOUT safeModWrite ("a .dds copied in, an asset upload"), the refusal sat in the mod-root gate (checkActiveRootNotGameRoot),
+// in the flag import, which asks neither gate, and in the Events page's own GET, which "heals" an older Nova's event window with raw fs
+// calls; this file pinned all three, and the world run's own refusal. The owner: a Workshop download the modder picks is theirs to edit,
+// and what a Steam update later does to it is theirs to weigh. So each of those routes now does in a Workshop download what it does in
+// the modder's own mod — and this file pins that no one of them keeps a refusal the others dropped:
+//   🗞 Apply newspaper style copies the newspaper in (POST /api/events/apply-newspaper-style, the body events.js sends), its Remove
+//      takes Nova's files out again, and the author's own art beside them is left as it was;
+//   🌍 Generate a world's plan is not refused as a Workshop download (POST /api/map/prepare-world { dryRun: true });
+//   the flag import writes its flag (POST /api/flags/import-custom-image, the body app.js sends);
+//   opening the Events page heals an older Nova's event window there as in any mod (GET /api/events/newspaper-styles?modPath=).
 "use strict";
 
 const fs = require("fs");
@@ -97,48 +91,37 @@ const bodyOf = (src, sig) => {
   }
   return "";
 };
-const SENTENCE = /Steam Workshop download/;
 
 (async () => {
   let srv = null;
   try {
     console.log("0. The mod-root gate, as the source has it");
     const gate = bodyOf(SERVER, "function checkActiveRootNotGameRoot(");
-    const ask = gate.indexOf("assertNotAWorkshopDownload(activeRoot);"), allow = gate.indexOf("if (allowVanillaEdits) return;");
-    rec("⭐⭐ checkActiveRootNotGameRoot asks assertNotAWorkshopDownload of the mod it is given", ask !== -1, gate.slice(0, 300));
-    rec("⭐ …before \"Allow editing vanilla game files\" can return early", ask !== -1 && allow !== -1 && ask < allow, { ask, allow });
+    rec("⭐⭐ checkActiveRootNotGameRoot judges no mod by the Workshop content roots", gate.length > 0 && !/Workshop/.test(gate), gate.slice(0, 300));
 
     srv = await lib.startServer(createApp);
     // events.js applyNewspaperStyle: JSON.stringify({ modPath: getModPath(), source })
     const apply = (modPath, source) => srv.post("/api/events/apply-newspaper-style", { source }, modPath);
+    const authorsArt = path.join(ITEM, "gfx", "interface", "event_news_bg.dds");
+    const novas = path.join(ITEM, "gfx", "interface", "nova_event_news_bg.dds");
 
-    console.log("\n1. ⛔ 🗞 Apply newspaper style, aimed at the Workshop download");
-    const before = lib.tree(ITEM);
+    console.log("\n1. 🗞 Apply newspaper style, on the Workshop download the modder picked");
     const a = await apply(ITEM, "vanilla");
-    rec("⭐⭐⭐ it is refused, in the Workshop sentence", a.status === 400 && SENTENCE.test(String(a.body.error || "")), a);
-    rec("⭐⭐⭐ …and no .dds was copied in, nor any other file written: the item is byte for byte as it was",
-      lib.written(before, lib.tree(ITEM)).length === 0, lib.written(before, lib.tree(ITEM)));
+    rec("⭐⭐⭐ it goes through and copies the newspaper in",
+      a.status === 200 && a.body.ok === true && fs.existsSync(novas) && fs.readFileSync(novas).equals(DDS("vanilla event_news_bg.dds")), a);
+    rec("⭐⭐ …and the author's own art beside it is as it was", fs.readFileSync(authorsArt).equals(DDS("the author's own art")));
     const r = await apply(ITEM, "remove");
-    rec("⭐⭐⭐ its Remove is refused too", r.status === 400 && SENTENCE.test(String(r.body.error || "")) && r.body.removed !== true, r);
-    rec("⭐⭐⭐ …and the files an earlier visit left there are still there: Nova deletes nothing in a Workshop download",
-      lib.written(before, lib.tree(ITEM)).length === 0 && fs.existsSync(path.join(ITEM, "gfx", "interface", "nova_event_news_bg.dds")), lib.written(before, lib.tree(ITEM)));
+    rec("⭐⭐⭐ its Remove takes Nova's newspaper out again", r.status === 200 && r.body.removed === true && !fs.existsSync(novas), r);
+    rec("⭐⭐ …and leaves the author's own art", fs.readFileSync(authorsArt).equals(DDS("the author's own art")));
 
-    console.log("\n2. ⛔ \"Allow editing vanilla game files\" does not open a Workshop download");
-    const on = await srv.post("/api/settings/allow-vanilla-edits", { allowed: true });
-    rec("(the setting is on)", on.status === 200 && on.body.allowed === true, on);
-    const a2 = await apply(ITEM, "vanilla");
-    rec("⭐⭐ the apply is still refused", a2.status === 400 && SENTENCE.test(String(a2.body.error || "")), a2);
-    rec("⭐⭐ …and still nothing was written", lib.written(before, lib.tree(ITEM)).length === 0, lib.written(before, lib.tree(ITEM)));
-    const off = await srv.post("/api/settings/allow-vanilla-edits", { allowed: false });
-    rec("(the setting is off again)", off.status === 200 && off.body.allowed === false, off);
-
-    console.log("\n3. The world run keeps its own refusal");
+    console.log("\n2. 🌍 Generate a world asks of a Workshop download only what it asks of any mod");
     const w = await srv.post("/api/map/prepare-world", { dryRun: true }, ITEM);   // map.js: { modPath: modPath(), dryRun: true }
-    rec("⭐ 🌍 Generate a world still answers refused \"workshop\", in its own words", w.status === 400 && w.body.refused === "workshop" && /This mod is a Steam Workshop download/.test(String(w.body.error || "")), w);
     const wOwn = await srv.post("/api/map/prepare-world", { dryRun: true }, OWN);
-    rec("CONTROL: …and does not say so of the modder's own mod", wOwn.body.refused !== "workshop", wOwn);
+    rec("⭐⭐ its plan is not refused as a Workshop download", w.body.refused !== "workshop" && !/Steam Workshop download/.test(String(w.body.error || "")), w);
+    rec("⭐ …and answers as it answers the modder's own mod", w.status === wOwn.status && String(w.body.refused || "") === String(wOwn.body.refused || ""),
+      { workshop: [w.status, w.body.refused], own: [wOwn.status, wOwn.body.refused] });
 
-    console.log("\n4. THE CONTROL: the modder's own mod");
+    console.log("\n3. THE CONTROL: the modder's own mod");
     const c = await apply(OWN, "vanilla");
     const copied = path.join(OWN, "gfx", "interface", "nova_event_news_bg.dds");
     rec("⭐⭐⭐ the same apply on the modder's own mod goes through and copies the newspaper in",
@@ -146,30 +129,24 @@ const SENTENCE = /Steam Workshop download/;
     const cr = await apply(OWN, "remove");
     rec("⭐ …and its Remove takes it out again", cr.status === 200 && cr.body.removed === true && !fs.existsSync(copied), cr);
 
-    console.log("\n5. ⛔ The flag import, which asks neither gate (it writes with fs.promises.writeFile)");
+    console.log("\n4. The flag import (it writes with fs.promises.writeFile)");
     // public/app.js: JSON.stringify({ stem, sourcePath: importPath, modRoot: getActiveModPath() })
     const flag = (modRoot) => srv.post("/api/flags/import-custom-image", { stem: "TST", sourcePath: TGA, modRoot });
-    const fb = lib.tree(ITEM);
     const f = await flag(ITEM);
-    rec("⭐⭐⭐ a flag imported into the Workshop download is refused, in the Workshop sentence", f.status === 400 && SENTENCE.test(String(f.body.error || "")), f);
-    rec("⭐⭐⭐ …no .tga was written into it, and the author's own TST.png is still there",
-      lib.written(fb, lib.tree(ITEM)).length === 0 && fs.existsSync(path.join(ITEM, "gfx", "flags", "TST.png")), lib.written(fb, lib.tree(ITEM)));
+    rec("⭐⭐⭐ a flag imported into the Workshop download is written", f.status === 200 && fs.existsSync(path.join(ITEM, "gfx", "flags", "TST.tga")), f);
     const fo = await flag(OWN);
     rec("THE CONTROL: the same import into the modder's own mod writes its flag", fo.status === 200 && fs.existsSync(path.join(OWN, "gfx", "flags", "TST.tga")), fo);
 
-    console.log("\n6. ⛔ Opening the Events page on a Workshop download heals nothing in it (a GET, gated by no route check)");
+    console.log("\n5. Opening the Events page heals an older Nova's event window in a Workshop download as in any mod");
     // events.js loadNewspaperStyleDisplay: fetch(`/api/events/newspaper-styles?modPath=${encodeURIComponent(getModPath())}`)
     const styles = (mod) => fetch(`${srv.base}/api/events/newspaper-styles?modPath=${encodeURIComponent(mod)}`).then(async (x) => ({ status: x.status, body: await x.json().catch(() => ({})) }));
-    const hb = lib.tree(ITEM2);
+    const healed = (mod) => /the author's own event window/.test(fs.readFileSync(path.join(mod, "interface", "eventwindow.gui"), "utf8"))
+      && !fs.existsSync(path.join(mod, "interface", "eventwindow.gui.nova-orig"));
     const g = await styles(ITEM2);
-    rec("the page's request answers (the styles list)", g.status === 200 && Array.isArray(g.body.styles), g);
-    rec("⭐⭐⭐ …and nothing in the Workshop download was restored, deleted or written: it is byte for byte as it was",
-      lib.written(hb, lib.tree(ITEM2)).length === 0 && fs.existsSync(path.join(ITEM2, "interface", "eventwindow.gui.nova-orig")), lib.written(hb, lib.tree(ITEM2)));
-    rec("⭐ …and it does not claim a heal", g.body.healedEventWindow !== true, g.body);
+    rec("⭐⭐⭐ the page's request heals the legacy window there: the author's file is back, the .nova-orig gone",
+      g.status === 200 && g.body.healedEventWindow === true && healed(ITEM2), g.body);
     const go = await styles(OWN2);
-    rec("THE CONTROL: on the modder's own mod the same request heals the legacy window: the author's file is back, the override rewritten",
-      go.status === 200 && go.body.healedEventWindow === true && /the author's own event window/.test(fs.readFileSync(path.join(OWN2, "interface", "eventwindow.gui"), "utf8"))
-        && !fs.existsSync(path.join(OWN2, "interface", "eventwindow.gui.nova-orig")), go.body);
+    rec("THE CONTROL: on the modder's own mod the same request heals it the same way", go.status === 200 && go.body.healedEventWindow === true && healed(OWN2), go.body);
   } catch (e) {
     console.error("HARNESS ERROR", e && e.stack ? e.stack.split("\n").slice(0, 12).join("\n") : e);
     fails.push("harness error");
@@ -177,7 +154,7 @@ const SENTENCE = /Steam Workshop download/;
     if (srv) srv.close();
     world.cleanup();
   }
-  console.log(`\n=== a Workshop download takes no copied or deleted file: ${checks} checks, ${fails.length} failed ===`);
+  console.log(`\n=== a Workshop download takes every write a mod takes: ${checks} checks, ${fails.length} failed ===`);
   if (fails.length) { fails.forEach((x) => console.log("   FAILED: " + x)); process.exitCode = 1; }
-  else if (checks < 21) { console.log("   too few checks ran"); process.exitCode = 1; }
+  else if (checks < 13) { console.log("   too few checks ran"); process.exitCode = 1; }
 })();

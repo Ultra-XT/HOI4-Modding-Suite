@@ -127,8 +127,11 @@ const server = app.listen(PORT, async () => {
 
     // ── the source ──────────────────────────────────────────────────────────────────────────────
     const src = fs.readFileSync(path.join(__dirname, "server.js"), "utf8");
+    // The call, not its last argument: since #mio-rename-rebuilds-the-company the company's loc keys MOVE to the new id
+    // before this runs, so whether the twin's removal also takes localisation (keepLocalization) depends on whether the
+    // organization still names a key of the old id. The behaviour itself is checked above (twin_alpha is gone).
     ok("the rename removes the idea twin as well",
-      src.includes('deleteIdeaDefinitionFromIdeasFile(activeRoot, "nova_companies.txt", prevMioId, "", "", false);'), "twin not removed");
+      src.includes('deleteIdeaDefinitionFromIdeasFile(activeRoot, "nova_companies.txt", prevMioId, "", "", '), "twin not removed");
     ok("…and explains why", /#mio-rename-leaves-idea-twin/.test(src), "no marker comment");
     ok("the handler reads a previous id", /const prevMioId = String\(b\.previousId \|\| ""\)\.trim\(\);/.test(src), "no previousId");
     ok("…refuses to leave an unbalanced file", /if \(!bracesAreBalanced\(next\)\) continue;/.test(src), "no brace guard");

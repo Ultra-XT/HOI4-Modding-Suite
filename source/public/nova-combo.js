@@ -27,8 +27,14 @@
   // whatever you type still stands. The panel is position:FIXED off the input's rect, so no ancestor's
   // overflow can clip it — which is why it works inside the scrolling editor panes. #combo
   let _comboPanel = null, _comboInput = null, _comboIdx = -1, _placeCombo = null;
-  function closeCombo() { if (_comboPanel) _comboPanel.remove(); _comboPanel = null; _comboInput = null; _comboIdx = -1; _placeCombo = null; }
-  document.addEventListener("mousedown", (e) => { if (_comboPanel && !_comboPanel.contains(e.target) && e.target !== _comboInput) closeCombo(); });
+  let _comboCloses = 0;   // how many times the panel was closed (a pick, Escape, a press outside it): a reopen scheduled before must not undo one
+  function closeCombo() { _comboCloses++; if (_comboPanel) _comboPanel.remove(); _comboPanel = null; _comboInput = null; _comboIdx = -1; _placeCombo = null; }
+  const closeIfOutside = (e) => { if (_comboPanel && !_comboPanel.contains(e.target) && e.target !== _comboInput) closeCombo(); };
+  document.addEventListener("mousedown", closeIfOutside);
+  // #combo-stays-open-over-the-canvas — a press on something that cancels its pointerdown (the focus tree's canvas does, to drag)
+  // sends no mousedown at all, so the panel stayed open over the canvas, still filtered, under the box that kept the focus. Every
+  // press is a pointerdown first, and the capture phase sees it before anything below can cancel it.
+  document.addEventListener("pointerdown", closeIfOutside, true);
   window.addEventListener("resize", closeCombo);
   // THE PANEL WAS KILLING ITSELF (#combo-scroll-self-dismiss). This was an unconditional
   // `closeCombo` in the CAPTURE phase on window, so it saw scroll events from ANY element — including the
@@ -48,9 +54,20 @@
     if (!r || r.bottom < 0 || r.top > window.innerHeight) { closeCombo(); return; }
     if (_placeCombo) _placeCombo();
   }, true);
-  // options: array of "value" strings, or { v, t } for value + a right-aligned hint (e.g. its display name).
-  function novaCombo(input, options) {
+  // options: array of "value" strings, or { v, t } for value + a right-aligned hint (e.g. its display name); `s`, when given, is more
+  // text an option is found by and that is not drawn (the focus page: every other name the game can show for a country).
+  // opts (a caller's, all optional; leaving them out is the widget every maker had):
+  //   cap               how many rows to draw (default 400, then "keep typing"); the focus page's tree picker draws them all
+  //   emptyText         what an empty match says (a string, or a function asked at each render)
+  //   rank(q, option)   orders what matches (lower first; ties keep the list's order)
+  //   selectAllOnFocus  focusing the box selects what is in it, so typing replaces it
+  //   enterPicksFirst   Enter with nothing highlighted takes the first match (only once something is typed)
+  //   panelClass        an extra class on the panel while it is this input's; panelMinWidth  its least width in px
+  // #generic-tree-list — the focus page's search box over every country of a mod (393 on Millennium Dawn) needs all five.
+  function novaCombo(input, options, opts) {
     if (!input || input._novaCombo) return;
+    const copts = opts || {};
+    const rowCap = Number.isFinite(copts.cap) && copts.cap > 0 ? Math.floor(copts.cap) : 400;
     input._novaCombo = true;
     input.removeAttribute("list");            // kill the native popup
     input.setAttribute("autocomplete", "off");
@@ -71,11 +88,19 @@
     // `filtered` only once the user actually types. Opening a field that already holds a value must show
     // the WHOLE list — otherwise clicking a filled box filters to the one thing already in it and you can
     // never see the alternatives, which is exactly the trap the variant picker fell into.
+    let _filteredNow = false;   // the panel shows a match for typed text (not the whole list)
     const render = (filtered) => {
       const q = filtered ? String(input.value || "").toLowerCase().trim() : "";
+      _filteredNow = !!q;
+      input._novaComboFiltered = !!filtered;
       const all = norm();
-      const list = q ? all.filter((o) => String(o.v).toLowerCase().includes(q) || String(o.t || "").toLowerCase().includes(q)) : all;
-      if (!_comboPanel) { _comboPanel = document.createElement("div"); _comboPanel.className = "nova-combo"; }
+      let list = q ? all.filter((o) => String(o.v).toLowerCase().includes(q) || String(o.t || "").toLowerCase().includes(q) || String(o.s || "").toLowerCase().includes(q)) : all;
+      if (q && typeof copts.rank === "function") {
+        list = list.map((x, i) => [x, i, Number(copts.rank(q, x)) || 0]).sort((a, b) => a[2] - b[2] || a[1] - b[1]).map((x) => x[0]);
+      }
+      const emptyText = typeof copts.emptyText === "function" ? copts.emptyText() : (copts.emptyText || "No match — what you type is still used.");
+      if (!_comboPanel) { _comboPanel = document.createElement("div"); }
+      _comboPanel.className = "nova-combo" + (copts.panelClass ? " " + copts.panelClass : "");   // one panel, every input's
       // #combo-modal — THE PANEL HAS TO LIVE INSIDE THE MODAL, NOT BESIDE IT.
       //
       // A <dialog> opened with showModal() does two things to the rest of the document: it paints above it
@@ -96,9 +121,9 @@
       if (_comboPanel.parentElement !== host) host.appendChild(_comboPanel);
       _comboInput = input;
       _comboPanel.innerHTML = list.length
-        ? list.slice(0, 400).map((o, i) => `<button type="button" class="nc-opt${i === _comboIdx ? " on" : ""}" data-v="${esc(o.v)}"><span class="nc-v">${esc(o.v)}</span>${o.t ? `<span class="nc-t">${esc(o.t)}</span>` : ""}</button>`).join("")
-          + (list.length > 400 ? `<div class="nc-more">${list.length - 400} more — keep typing to narrow</div>` : "")
-        : '<div class="nc-more">No match — what you type is still used.</div>';
+        ? list.slice(0, rowCap).map((o, i) => `<button type="button" class="nc-opt${i === _comboIdx ? " on" : ""}" data-v="${esc(o.v)}"><span class="nc-v">${esc(o.v)}</span>${o.t ? `<span class="nc-t">${esc(o.t)}</span>` : ""}</button>`).join("")
+          + (list.length > rowCap ? `<div class="nc-more">${list.length - rowCap} more — keep typing to narrow</div>` : "")
+        : `<div class="nc-more">${esc(emptyText)}</div>`;
       // Placement is its own step so an outer scroll can re-run it and keep the panel glued to its input,
       // instead of the panel being destroyed. #combo-scroll-self-dismiss
       place();
@@ -107,8 +132,19 @@
     function place() {
       if (!_comboPanel || !_comboInput) return;
       const r = _comboInput.getBoundingClientRect();
-      _comboPanel.style.left = Math.round(r.left) + "px";
-      _comboPanel.style.width = Math.max(180, Math.round(r.width)) + "px";
+      const minW = Math.max(180, Number(copts.panelMinWidth) || 0);
+      let left = Math.round(r.left);
+      let width = Math.min(Math.max(minW, Math.round(r.width)), Math.max(180, window.innerWidth - left - 8));
+      // #a-wide-panel-moves-left — a caller that asks for a least width gets it near the window's right edge too: the panel moves
+      // left (never past the window's own edge) instead of shrinking below it. The focus page's tree list sits right of the middle of
+      // the toolbar, and squeezed to the room on its right it cut the hint of 404 of Millennium Dawn's 405 rows (the tree, its file,
+      // whether it can be saved). Pickers that ask for no least width keep their old placement.
+      if (copts.panelMinWidth && width < minW) {
+        width = Math.min(minW, Math.max(180, window.innerWidth - 16));
+        left = Math.max(8, Math.min(left, window.innerWidth - width - 8));
+      }
+      _comboPanel.style.left = left + "px";
+      _comboPanel.style.width = width + "px";
       // Put it wherever there's more room, and CAP it to the room that's actually there. A fixed flip
       // threshold isn't enough: with, say, 220px below, it wouldn't flip yet a 264px panel still overhangs.
       // Sizing to the space is the only version that can never run off an edge.
@@ -131,7 +167,20 @@
       else { _comboPanel.style.bottom = "auto"; _comboPanel.style.top = topPx + "px"; }
       _placeCombo = place;
     }
-    input.addEventListener("focus", () => { _comboIdx = -1; render(false); });   // show everything
+    input._novaComboRender = render;
+    // selectAllOnFocus: the click that focuses the box would put the caret where it landed and undo the selection, so the
+    // mouseup of that one click is held back — only that one (a later click places the caret as usual).
+    let _justFocused = false, _justFocusedTimer = 0;
+    input.addEventListener("focus", () => {
+      _comboIdx = -1; render(false);   // show everything
+      if (!copts.selectAllOnFocus) return;
+      try { input.select(); } catch (_) {}
+      _justFocused = true;
+      clearTimeout(_justFocusedTimer);
+      _justFocusedTimer = setTimeout(() => { _justFocused = false; }, 500);
+    });
+    input.addEventListener("mouseup", (e) => { if (_justFocused) { _justFocused = false; e.preventDefault(); } });
+    input.addEventListener("blur", () => { _justFocused = false; });
     // A DISMISSED PANEL LEFT THE BOX DEAD. The panel only opened on `focus`, and after any dismissal the
     // input still HELD focus — so clicking the same box fired no focus event and nothing happened. That is
     // the "I can't click on anything" half of the report: not the click failing, but there being nothing
@@ -139,10 +188,19 @@
     input.addEventListener("mousedown", () => {
       if (_comboPanel && _comboInput === input) return; // already open — let the normal dismiss logic run
       _comboIdx = -1;
-      setTimeout(() => render(false), 0); // after focus/dismiss handlers have settled
+      // after focus/dismiss handlers have settled — and only if nothing happened meanwhile: the panel closed since the press (a
+      // pick: the whole list came back over the choice just made, when the typing and the Enter beat this timer; or a press on the
+      // focus tree's canvas, which keeps the box focused: a busy page runs input before timers, and the list came back over the
+      // focus just clicked), a panel the focus already opened, or the focus gone elsewhere. #combo-reopens-after-a-pick
+      const closesAtPress = _comboCloses;
+      setTimeout(() => {
+        if (_comboCloses !== closesAtPress || (_comboPanel && _comboInput === input) || document.activeElement !== input) return;
+        render(false);
+      }, 0);
     });
     input.addEventListener("input", () => { if (_picking) return; _comboIdx = -1; render(true); });    // now narrow it
     input.addEventListener("keydown", (e) => {
+      _justFocused = false;
       if (e.key === "Escape") { closeCombo(); return; }
       if (!_comboPanel || _comboInput !== input) return;
       const opts = [..._comboPanel.querySelectorAll(".nc-opt")];
@@ -153,7 +211,12 @@
         opts.forEach((o, i) => o.classList.toggle("on", i === _comboIdx));
         const on = opts[_comboIdx]; if (on) on.scrollIntoView({ block: "nearest" });
       } else if (e.key === "Enter" && _comboIdx >= 0) { e.preventDefault(); pick(opts[_comboIdx].dataset.v); }
+      else if (e.key === "Enter" && copts.enterPicksFirst && _filteredNow) { e.preventDefault(); pick(opts[0].dataset.v); }
     });
+  }
+  // Re-draw an open panel from its options (a page whose list arrived while the panel was open).
+  function refreshCombo(input) {
+    if (_comboPanel && _comboInput === input && typeof input._novaComboRender === "function") input._novaComboRender(!!input._novaComboFiltered);
   }
   // Convert every `<input list="…">` to the real dropdown, reading its <datalist> for options. Existing
   // markup keeps working untouched — the datalist stays as the data source, it just stops being the popup.
@@ -182,6 +245,7 @@
   scheduleComboScan();
 
   // Exposed so a page that renders inputs outside the observer's reach can force a pass, and so a maker
-  // can dismiss the panel when it tears down a dialog.
-  window.NovaCombo = { upgrade: upgradeCombos, close: closeCombo };
+  // can dismiss the panel when it tears down a dialog. `attach(input, options, opts)` upgrades one input with a caller's
+  // options (no <datalist>); `refresh(input)` re-draws its panel if it is open.
+  window.NovaCombo = { upgrade: upgradeCombos, close: closeCombo, attach: novaCombo, refresh: refreshCombo };
 })();

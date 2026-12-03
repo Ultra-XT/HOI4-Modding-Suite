@@ -26,9 +26,10 @@ const { spawn } = require("child_process");
 const PORT = Number(process.env.NOVA_TEST_PORT || 53689);
 
 let pass = 0, fail = 0;
+const failed = [];   // named again at the end: the runner shows only the last lines of a failing file
 const ok = (c, m, x) => {
   if (c) { pass++; console.log("  ok   " + m); }
-  else { fail++; console.log("  FAIL " + m + (x !== undefined ? "   -> " + JSON.stringify(x).slice(0, 300) : "")); }
+  else { fail++; failed.push(m); console.log("  FAIL " + m + (x !== undefined ? "   -> " + JSON.stringify(x).slice(0, 300) : "")); }
 };
 const roots = [];
 const mkMod = (files) => {
@@ -54,8 +55,9 @@ const EV = (ns, n) => `country_event = {
 
 const appdata = fs.mkdtempSync(path.join(os.tmpdir(), "nova-nsfix-appdata-"));
 roots.push(appdata);
+// GEMINI_API_KEY empty: the card's request below must never reach a model, even when the code under test sends it to the AI path
 const srv = spawn(process.execPath, [path.join(__dirname, "server.js")], {
-  env: { ...process.env, PORT: String(PORT), APPDATA: appdata },
+  env: { ...process.env, PORT: String(PORT), APPDATA: appdata, GEMINI_API_KEY: "" },
   stdio: ["ignore", "pipe", "pipe"],
 });
 srv.stdout.on("data", () => {}); srv.stderr.on("data", () => {});
@@ -64,7 +66,14 @@ const scan = async (root) => (await fetch(`http://127.0.0.1:${PORT}/api/mod/inde
 const fixAll = async (root, problems) => (await fetch(`http://127.0.0.1:${PORT}/api/modhealth/fix-batch`, {
   method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ modPath: root, problems }),
 })).json();
+// what the card's own Auto-fix sends (modhealth.js's click handler): { modPath, problem, apiKey: <stored key> } — none stored, so ""
+const fixOne = async (root, problem) => (await fetch(`http://127.0.0.1:${PORT}/api/modhealth/fix`, {
+  method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ modPath: root, problem, apiKey: "" }),
+})).json();
 const nsProblems = (j) => (j.problems || []).filter((p) => p.rule === "event_namespace_undeclared");
+const BOM = String.fromCharCode(0xFEFF);
+const backupsDir = () => path.join(appdata, "NovaModdingSuite", "backups");
+const backupsOf = (root, base) => { try { return fs.readdirSync(backupsDir()).filter((b) => b.includes(path.basename(root)) && b.endsWith("__" + base)); } catch (_) { return []; } };
 
 (async () => {
   try {
@@ -162,6 +171,102 @@ const nsProblems = (j) => (j.problems || []).filter((p) => p.rule === "event_nam
       const tier = blk.slice(blk.indexOf("{"), blk.indexOf("\n  };") + 4);
       ok(/event_namespace_undeclared\s*:\s*true/.test(tier),
         "event_namespace_undeclared is in the client's deterministic tier", tier.slice(0, 160));
+      // …and the card's dialog says what the repair does. It ADDS a line, and the generic "Re-save <file>?" is consent to something
+      // else (#confirm-names-the-wrong-file). The ternary's first matching branch wins, so this one must come before the generic one.
+      const { stripJsComments } = require("./testlib-strip-comments.js");
+      const code = stripJsComments(src);
+      const cAt = code.indexOf("const confirmMsg"), cEnd = code.indexOf("if (!confirm(confirmMsg))", cAt);
+      const confirmBlock = cAt >= 0 && cEnd > cAt ? code.slice(cAt, cEnd) : "";
+      const nsAt = confirmBlock.indexOf('problem.rule === "event_namespace_undeclared"');
+      const genericAt = confirmBlock.indexOf('Re-save "${problem.file}"');
+      ok(nsAt > 0 && genericAt > nsAt, "⭐ the card's confirm has a branch of its own for the rule, ahead of the generic re-save", { nsAt, genericAt });
+      const nsBranch = nsAt > 0 && genericAt > nsAt ? confirmBlock.slice(nsAt, genericAt) : "";
+      ok(/add_namespace = \$\{/.test(nsBranch) && /\$\{problem\.file\}/.test(nsBranch), "…naming the line it adds and the file it adds it to", nsBranch.slice(0, 200));
+    }
+
+    console.log("\n-- ⭐⭐⭐ the CARD's own Auto-fix repairs it too, with no AI (#the-namespace-card-went-to-the-ai) --");
+    {
+      // The card posted to /api/modhealth/fix, which had no branch for this rule and fell through to the AI path: "No Gemini API key
+      // found" without a key, the file unchanged — and with a key stored, the whole events file sent to an online model. "Fix all"
+      // shows only for two fixable problems or more, so in a mod with just this one problem the card was the only way.
+      // CRLF, a BOM and a header comment, as a file saved on Windows usually is.
+      const ORIGINAL = BOM + "# Header note\r\n\r\n" + EV("zz_card", 1).replace(/\n/g, "\r\n");
+      const root = mkMod({ "events/card.txt": ORIGINAL });
+      const file = path.join(root, "events", "card.txt");
+      const before = nsProblems(await scan(root));
+      ok(before.length === 1, "the one undeclared namespace is reported", before.map((p) => p.entityId));
+      const bytesBefore = fs.readFileSync(file);
+      const res = before.length ? await fixOne(root, before[0]) : {};
+      ok(res.ok === true && !res.error, "⭐⭐⭐ the card's request is repaired, not sent to the AI", res);
+      ok(res.mode === "add_namespace" && res.file === "events/card.txt", "…by the add_namespace repair, in the event's own file", { mode: res.mode, file: res.file });
+      ok(/add_namespace = zz_card/.test(String(res.summary || "")), "…and the answer says what it added", res.summary);
+      const txt = fs.readFileSync(file, "utf8");
+      ok((txt.match(/add_namespace = zz_card/g) || []).length === 1, "the declaration is in the file exactly once", txt.slice(0, 80));
+      ok(txt.startsWith(BOM + "# Header note"), "…after the BOM and the header comment, which stay first", JSON.stringify(txt.slice(0, 30)));
+      ok(!/[^\r]\n/.test(txt), "…and every line keeps its CRLF ending", JSON.stringify(txt));
+      ok(txt.endsWith(EV("zz_card", 1).replace(/\n/g, "\r\n")), "…and the event is untouched");
+      const taken = backupsOf(root, "card.txt");
+      ok(taken.length === 1 && fs.readFileSync(path.join(backupsDir(), taken[0])).equals(bytesBefore),
+        "…after one backup of the file, byte-identical to what was there", taken);
+      ok(nsProblems(await scan(root)).length === 0, "…so a rescan reports nothing");
+      const again = before.length ? await fixOne(root, before[0]) : {};
+      ok(again.ok === true && (again.namespaces || []).length === 0, "replaying the click adds nothing", again);
+      ok((fs.readFileSync(file, "utf8").match(/add_namespace = zz_card/g) || []).length === 1 && backupsOf(root, "card.txt").length === 1,
+        "…the file still declares it once, and no second backup was taken", backupsOf(root, "card.txt"));
+    }
+
+    console.log("\n-- an events file that is not UTF-8 is refused, by the card and by Fix all, and left byte for byte --");
+    {
+      // A Windows-1252 comment: 0xC9 and 0xE9 are É and é there, and not UTF-8. The pass read the file as utf8, so each came back as
+      // U+FFFD and was written that way to add one line — the comment's accents lost for good. It is refused instead.
+      const LEGACY = Buffer.concat([Buffer.from("# \xC9v\xE9nements de la crise\r\n\r\n", "latin1"), Buffer.from(EV("zz_legacy", 1).replace(/\n/g, "\r\n"), "utf8")]);
+      const root = mkMod({});
+      const file = path.join(root, "events", "legacy.txt");
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, LEGACY);
+      ok(!Buffer.from(LEGACY.toString("utf8"), "utf8").equals(LEGACY), "THE CONTROL: the file really is not UTF-8");
+      const before = nsProblems(await scan(root));
+      ok(before.length === 1, "its undeclared namespace is reported", before.map((p) => p.entityId));
+      const one = before.length ? await fixOne(root, before[0]) : {};
+      ok(!one.ok && /not valid UTF-8/.test(String(one.error || "")), "⭐⭐ the card refuses it, saying why", one);
+      ok(fs.readFileSync(file).equals(LEGACY), "…and the file is byte-identical");
+      const all = before.length ? await fixAll(root, before) : {};
+      const row = (all.results || []).find((r) => r.rule === "event_namespace_undeclared") || {};
+      ok(!row.ok && /not valid UTF-8/.test(String(row.error || "")), "⭐⭐ Fix all refuses it too", all);
+      ok(fs.readFileSync(file).equals(LEGACY) && backupsOf(root, "legacy.txt").length === 0, "…and it is still byte-identical, with nothing written", backupsOf(root, "legacy.txt"));
+    }
+
+    console.log("\n-- ⭐⭐ a namespace with a dot in it, by the card and by Fix all (#a-namespace-may-have-dots) --");
+    {
+      // The base game declares `add_namespace = MUN_czech.news`, and an event id splits on its LAST dot, so `zz_my.mod.5` is the
+      // namespace "zz_my.mod". The repair refused every such id with "No event file and namespace to derive the declaration from."
+      const root = mkMod({ "events/dotted.txt": EV("zz_my.mod", 5) });
+      const file = path.join(root, "events", "dotted.txt");
+      const before = nsProblems(await scan(root));
+      ok(before.length === 1 && before[0].entityId === "zz_my.mod.5", "the dotted id is reported", before.map((p) => p.entityId));
+      const res = before.length ? await fixOne(root, before[0]) : {};
+      ok(res.ok === true && !res.error && (res.namespaces || [])[0] === "zz_my.mod", "⭐⭐ the card's request adds its namespace", res);
+      const txt = fs.readFileSync(file, "utf8");
+      ok((txt.match(/^add_namespace = zz_my\.mod$/gm) || []).length === 1, "…once, in the event's own file", txt.slice(0, 80));
+      ok(nsProblems(await scan(root)).length === 0, "…so a rescan reports nothing");
+    }
+    {
+      // Fix all, on a file that declares a namespace one character away. Unescaped, the dot in "zz_party.coalition" matched the X of
+      // `add_namespace = zz_partyXcoalition`, so the pass took the namespace for declared, wrote nothing, and called it fixed.
+      const DECOY = "add_namespace = zz_partyXcoalition\n\n";
+      const root = mkMod({ "events/coalition.txt": DECOY + EV("zz_party.coalition", 1) + EV("zz_party.coalition", 2) });
+      const file = path.join(root, "events", "coalition.txt");
+      const before = nsProblems(await scan(root));
+      ok(before.length === 2 && before.every((p) => p.entityId.startsWith("zz_party.coalition.")),
+        "both dotted ids are reported: the decoy declares neither", before.map((p) => p.entityId));
+      const all = before.length ? await fixAll(root, before) : {};
+      const rows = (all.results || []).filter((r) => r.rule === "event_namespace_undeclared");
+      ok(rows.length === 2 && rows.every((r) => r.ok === true), "⭐⭐ Fix all repairs both", all);
+      const txt = fs.readFileSync(file, "utf8");
+      ok((txt.match(/^add_namespace = zz_party\.coalition$/gm) || []).length === 1,
+        "⭐ …by writing the one declaration, though a namespace a dot away is declared", txt.slice(0, 120));
+      ok(txt.indexOf(DECOY) !== -1, "…and the decoy's line stays as it was");
+      ok(nsProblems(await scan(root)).length === 0, "…so a rescan reports nothing");
     }
 
     console.log("\n-- the file is backed up first, like every other fix --");
@@ -179,6 +284,7 @@ const nsProblems = (j) => (j.problems || []).filter((p) => p.rule === "event_nam
     try { srv.kill(); } catch (_) {}
     setTimeout(() => { try { srv.kill("SIGKILL"); } catch (_) {} }, 800);
     for (const r of roots) { try { fs.rmSync(r, { recursive: true, force: true }); } catch (_) { /* scratch only */ } }
+    for (const m of failed) console.log("   FAILED: " + m);
     console.log("\n" + (fail ? "FAILED " + fail + "/" + (pass + fail) : "PASSED " + pass + "/" + pass));
     process.exitCode = fail ? 1 : 0;
     setTimeout(() => process.exit(fail ? 1 : 0), 1200);

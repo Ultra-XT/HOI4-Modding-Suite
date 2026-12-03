@@ -13,6 +13,13 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   } catch (_) {}
 
+  // #idea-picture-trailing-blank — the spirit's `picture = …` line, read the way the game reads it. The old pattern
+  // wanted the end of the line straight after the token (or a comment), so `picture = ger_mefo_bills ` with one
+  // trailing blank matched nothing: the box fell back to GFX_idea_<id> and Save wrote `picture = <id>`, a sprite
+  // that does not exist, so the icon went blank in game. 259 base-game idea lines end in a blank after the token.
+  // Blanks after the token are allowed now; the server's reader (ideaPictureTokenOf) uses the same pattern.
+  const IDEA_PICTURE_LINE_RE = /^\s*picture\s*=\s*"?([A-Za-z0-9_\.:-]+)"?[ \t]*(?:#.*)?$/m;
+
   // Exact inverse of the server's escapeLocalizationValue (loc stores a line break as the two-char "\n",
   // a quote as \" and a backslash as \\). Loading the RAW loc form into the editor and re-saving would
   // re-escape the backslashes (\n -> \\n -> ...), corrupting the text a little more on EVERY save — the
@@ -54,6 +61,8 @@ document.addEventListener("DOMContentLoaded", () => {
   const ideaPictureUpload = document.getElementById("ideaPictureUpload");
   const ideaPictureId = document.getElementById("ideaPictureId");
   const uploadStatus = document.getElementById("uploadStatus");
+  // What the upload line says before anything is uploaded, so a mod switch can put it back (events.js keeps the same).
+  const uploadStatusIdle = uploadStatus ? { text: uploadStatus.textContent, color: uploadStatus.style.color } : null;
   const ideaPicturePreview = document.getElementById("ideaPicturePreview");
 
   // The file this spirit was LOADED from. Changing the target file box moves it, and the save has to be told
@@ -72,6 +81,14 @@ document.addEventListener("DOMContentLoaded", () => {
   // block to remove or the old spirit stays defined and keeps being granted (#spirit-rename). Null when the
   // form holds something that is not on disk yet (New, Duplicate, a draft).
   let loadedIdeaId = null;
+  // ⛔ #a-mod-switch-carries-the-open-item-into-the-next-mod — which fill of the form is the current one. Opening a
+  // spirit waits on two fetches, and one still in flight when the mod changed (or when another spirit was clicked)
+  // landed on whatever the form had become by then: the spirit of the mod just left, in an editor now saving into
+  // another. Every open and every clear takes a new number, and a fill whose number is no longer current is dropped.
+  let ideaLoadGen = 0;
+  // ⛔ #a-late-fill-lands-on-a-new-form — the open whose fill is still on its way (its ideaLoadGen), 0 when none is: until it lands the
+  // form holds placeholders ("Loading..." in Modifiers), which ⧉ Duplicate must not copy into a spirit of its own.
+  let ideaOpeningGen = 0;
   const ideaCategory = document.getElementById("ideaCategory");
 
   // HOI4 idea categories fall into 3 behavioral kinds, each with different valid fields:
@@ -400,6 +417,9 @@ document.addEventListener("DOMContentLoaded", () => {
     const isVanilla = !!(sel.options[sel.selectedIndex] && sel.options[sel.selectedIndex].dataset.vanilla === "1");
     banner.style.display = isVanilla ? "" : "none";
     setWriteControlsLocked(isVanilla && !vanillaEditsAllowed);
+    // ⛔ #a-label-never-says-read-only-while-save-writes — with "Allow editing vanilla game files" on, Save is not locked above and
+    // writes into the game's own files: the banner says so instead of "read-only" (loading-overlay.js, novaVanillaBanner).
+    if (typeof window.novaVanillaBanner === "function") window.novaVanillaBanner(banner, { editsAllowed: isVanilla && vanillaEditsAllowed });
   }
 
   // Initialize Active Mod Selector
@@ -639,6 +659,7 @@ document.addEventListener("DOMContentLoaded", () => {
               ideaUnsaved.confirmDiscard("Switch spirit", () => itemDiv.click());
               return;
             }
+            const myGen = ++ideaLoadGen; // #a-mod-switch-carries-the-open-item-into-the-next-mod
             document.querySelectorAll(".decision-item.active").forEach(el => {
               el.classList.remove("active");
             });
@@ -663,7 +684,7 @@ document.addEventListener("DOMContentLoaded", () => {
               { const rb = document.getElementById("ideaResearchBonus"); if (rb) rb.value = extractBraceBlock(block, "research_bonus") || ""; }
               { const vis = document.getElementById("ideaVisible"); if (vis) vis.value = extractBraceBlock(block, "visible") || ""; }
               { const oa = document.getElementById("ideaOnAdd"); if (oa) { oa.value = extractBraceBlock(block, "on_add") || ""; oa.dispatchEvent(new Event("input")); } }
-              const picMatch = block.match(/^\s*picture\s*=\s*"?([A-Za-z0-9_\.:-]+)"?(?:\s*#.*)?$/m);
+              const picMatch = block.match(IDEA_PICTURE_LINE_RE); // #idea-picture-trailing-blank
               const pic = picMatch ? picMatch[1].trim() : "GFX_idea_generic_morale_bonus";
               document.getElementById("ideaPictureId").value = pic;
               updateIconPreview(pic);
@@ -700,6 +721,7 @@ document.addEventListener("DOMContentLoaded", () => {
               document.getElementById("aiStatus").style.color = "#8fa4b8";
               if (document.getElementById("deleteIdeaBtn")) document.getElementById("deleteIdeaBtn").classList.remove("is-hidden");
 
+              ideaOpeningGen = myGen; // #a-late-fill-lands-on-a-new-form
               try {
                 const defFile = item.definitionFile || pathBasename(file);
                 loadedDefinitionFile = defFile;
@@ -713,8 +735,12 @@ document.addEventListener("DOMContentLoaded", () => {
                 // "Could not read idea definition file." The catalog already carries sourceRoot per item
                 // (server.js:1138/1169) — use it, and fall back only when the item does not say.
                 const itemRoot = item.sourceRoot || getModPath();
-                const editRes = await fetch(`/api/ideas/edit-payload?ideaId=${item.ideaId}&definitionFile=${encodeURIComponent(defFile)}&sourceRoot=${encodeURIComponent(itemRoot)}`);
+                // …and name the ACTIVE mod as well, so a name the entry's own root does not define is read from the
+                // layers the game loads under this mod — the same mod the Save writes into. #spirit-name-shows-id-over-inherited-loc
+                const editRes = await fetch(`/api/ideas/edit-payload?ideaId=${item.ideaId}&definitionFile=${encodeURIComponent(defFile)}&sourceRoot=${encodeURIComponent(itemRoot)}&modPath=${encodeURIComponent(getModPath())}`);
                 const editData = await editRes.json();
+                // A newer open, or a mod switch, has taken the form since this one started: leave it alone.
+                if (myGen !== ideaLoadGen) return;
 
                 // Fetch the full block text from the server to extract sub-blocks
                 let fullBlock = "";
@@ -723,6 +749,7 @@ document.addEventListener("DOMContentLoaded", () => {
                   const blockData = await blockRes.json();
                   fullBlock = blockData.blockText || "";
                 } catch (_) {}
+                if (myGen !== ideaLoadGen) return;
 
                 // Use the full block text for sub-block extraction
                 if (fullBlock) {
@@ -734,7 +761,7 @@ document.addEventListener("DOMContentLoaded", () => {
                   const rb = document.getElementById("ideaResearchBonus"); if (rb) rb.value = extractBraceBlock(fullBlock, "research_bonus") || "";
                   { const vis = document.getElementById("ideaVisible"); if (vis) vis.value = extractBraceBlock(fullBlock, "visible") || ""; }
                   { const oa = document.getElementById("ideaOnAdd"); if (oa) { oa.value = extractBraceBlock(fullBlock, "on_add") || ""; oa.dispatchEvent(new Event("input")); } }
-                  const picMatch = fullBlock.match(/^\s*picture\s*=\s*"?([A-Za-z0-9_\.:-]+)"?(?:\s*#.*)?$/m);
+                  const picMatch = fullBlock.match(IDEA_PICTURE_LINE_RE); // #idea-picture-trailing-blank
                   if (picMatch) {
                     document.getElementById("ideaPictureId").value = picMatch[1].trim();
                     updateIconPreview(picMatch[1].trim());
@@ -780,10 +807,13 @@ document.addEventListener("DOMContentLoaded", () => {
 
                 updateStartupCheckbox(); // show which countries already start with this spirit
               } catch (err) {
+                if (myGen !== ideaLoadGen) return;
                 console.error("Failed to load spirit data:", err);
                 document.getElementById("ideaModifiers").value = "";
                 document.getElementById("aiStatus").textContent = `Error loading ${item.ideaId}: ${err.message}`;
                 document.getElementById("aiStatus").style.color = "#f85149";
+              } finally {
+                if (ideaOpeningGen === myGen) ideaOpeningGen = 0; // landed, failed or dropped: nothing of this open is on its way
               }
             }
             updateLivePreview();
@@ -865,11 +895,15 @@ document.addEventListener("DOMContentLoaded", () => {
   updateShowBaseIdeasButton();
 
   // Load Spirits List Sidebar
+  // The newest call wins: a list still loading for the mod just left must not land over the new mod's, or Save
+  // decides "edit or create" against the wrong mod's spirits. #a-mod-switch-carries-the-open-item-into-the-next-mod
+  let ideaListSeq = 0;
   async function loadIdeasList() {
     const ideasList = document.getElementById("ideasList");
     if (!ideasList) return;
     // In designers mode the sidebar lists COMPANIES (MIOs), which the MIO editor owns — don't overwrite it with ideas.
     if (ideaMode === "designers") { if (mioEditor) mioEditor.refreshList(); return; }
+    const seq = ++ideaListSeq;
     ideasList.innerHTML = `<div style="padding: 12px; color: #8b949e; font-size: 13px;">Loading Spirits...</div>`;
 
     const modPath = getModPath();
@@ -890,6 +924,7 @@ document.addEventListener("DOMContentLoaded", () => {
       // implies this mod is the whole database.
       const response = await fetch(`/api/ideas/catalog?includeVanilla=${SHOW_BASE_IDEAS ? 1 : 0}&includeWorkshop=0&includeActiveMod=1&includeModsRoot=0&sourcePath=${encodeURIComponent(modPath)}&modPath=${encodeURIComponent(modPath)}`);
       const data = await response.json();
+      if (seq !== ideaListSeq) return;
 
       // Show only the items for the active mode: country national spirits (spirits mode) or the five
       // designer/manufacturer categories (designers mode). Advisors & military chiefs aren't ideas at
@@ -907,6 +942,7 @@ document.addEventListener("DOMContentLoaded", () => {
           const fullData = await fullRes.json();
           baseIdeaCount = Math.max(0, (fullData.items || []).filter(itemMatchesMode).length - allSpirits.length);
         } catch (_) { baseIdeaCount = 0; }
+        if (seq !== ideaListSeq) return;
       } else {
         baseIdeaCount = allSpirits.filter((it) => it && it.sourceType && it.sourceType !== "active_mod").length;
       }
@@ -914,6 +950,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const searchVal = searchInput ? searchInput.value.toLowerCase().trim() : "";
       renderIdeasList(allSpirits, searchVal);
     } catch (err) {
+      if (seq !== ideaListSeq) return;
       ideasList.innerHTML = `<div style="padding: 12px; color: #f85149; font-size: 13px;">Error: ${err.message}</div>`;
     }
   }
@@ -944,7 +981,11 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   // Icon Preview Helper
+  // The newest call wins, so a picture still resolving for the spirit (or the mod) just left cannot land over the
+  // one the form now names — resolving a key can take ~18 s cold on a big base mod. #a-mod-switch-carries-the-open-item-into-the-next-mod
+  let iconPreviewSeq = 0;
   async function updateIconPreview(gfxKey, directTexturefile) {
+    const seq = ++iconPreviewSeq;
     const liveIconEl = document.getElementById("previewIdeaIcon");
     // The live preview icon set its src directly with no fallback, so a spirit with no custom GFX
     // showed a broken image (the adjacent picture preview already falls back). Attach a one-shot
@@ -978,6 +1019,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const modPath = getModPath();
       const res = await fetch(`/api/ideas/sprite-url?key=${encodeURIComponent(gfxKey)}&modPath=${encodeURIComponent(modPath)}`);
       const data = await res.json();
+      if (seq !== iconPreviewSeq) return;
       if (data.url) {
         ideaPicturePreview.innerHTML = `<img src="${data.url}" alt="Spirit Icon" data-fallback="/api/vanilla-ui?rel=gfx/interface/ideas/idea_unknown.dds" style="max-width: 100%; max-height: 100%; object-fit: contain;" />`;
         if (liveIconEl) liveIconEl.src = data.url;
@@ -987,6 +1029,7 @@ document.addEventListener("DOMContentLoaded", () => {
         if (liveIconEl) liveIconEl.src = fallback;
       }
     } catch (err) {
+      if (seq !== iconPreviewSeq) return;
       ideaPicturePreview.innerHTML = `<span style="font-size: 11px; color: #f85149;">Error</span>`;
       if (liveIconEl) liveIconEl.src = "/api/vanilla-ui?rel=gfx/interface/ideas/idea_unknown.dds";
     }
@@ -1345,6 +1388,9 @@ document.addEventListener("DOMContentLoaded", () => {
   ideaPictureUpload.addEventListener("change", async (e) => {
     if (!e.target.files || e.target.files.length === 0) return;
     const file = e.target.files[0];
+    // #event-picture-repick-does-nothing — clear the input's value so picking the SAME file again still fires a change
+    // event, as the Decisions page does (public/decisions.js); without it a retry with the same picture sent nothing.
+    const resetPicker = () => { try { e.target.value = ""; } catch (_) {} };
     const formData = new FormData();
     formData.append("image", file);
     
@@ -1374,9 +1420,11 @@ document.addEventListener("DOMContentLoaded", () => {
       // doesn't fire the input listener, so the live icon never updated after an upload. Pass the DDS path so
       // it loads instantly (no cold-map sprite-url miss).
       updateIconPreview(data.spriteName, data.ddsPath);
+      resetPicker();
     } catch (err) {
       uploadStatus.textContent = `Error: ${err.message}`;
       uploadStatus.style.color = "#f85149";
+      resetPicker(); // …especially after a failure, so the same file can simply be tried again
     }
   });
 
@@ -1623,6 +1671,7 @@ The JSON object must have this exact structure:
       // as a rename and delete the spirit the user was only looking at. ⧉ Duplicate clears this for the same
       // reason and says so; the AI path never did.
       loadedIdeaId = null;
+      ideaLoadGen++; // …and a spirit still opening does not fill over what was generated (#a-late-fill-lands-on-a-new-form)
 
       if (designerMode) {
         document.getElementById("ideaId").value = cleanScriptId(parsedData.id, "custom_company_1");
@@ -1695,6 +1744,13 @@ The JSON object must have this exact structure:
         (window.nbAlert || window.alert)("Load or select a national spirit first — Duplicate then makes an editable copy of it.");
         return;
       }
+      // ⛔ #a-late-fill-lands-on-a-new-form — the spirit is still opening: the form holds its placeholders, not its script, and its
+      // fill would land on the copy afterwards (its name back, "Loaded …!", the copy marked saved). It is copied once it has loaded.
+      if (ideaOpeningGen && ideaOpeningGen === ideaLoadGen) {
+        (window.nbAlert || window.alert)(`${cur} is still loading. Duplicate it once it has loaded: nothing was copied.`);
+        return;
+      }
+      ideaLoadGen++; // nothing still on its way may fill the copy (#a-mod-switch-carries-the-open-item-into-the-next-mod)
       const copyId = uniqueSpiritId(cur);
       // A copy is a NEW spirit. Forget which id the form was loaded as, or the save reads the changed id as a
       // rename and deletes the spirit being copied — the mistake this loop already made on characters.
@@ -1728,6 +1784,9 @@ The JSON object must have this exact structure:
         ideaUnsaved.confirmDiscard("Start a new one", () => newIdeaBtn.click());
         return;
       }
+      // ⛔ #a-late-fill-lands-on-a-new-form — a spirit still opening fills the form when its answer comes: on the new blank, until
+      // the draft selected itself 50 ms later (its name, its modifiers, "Loaded …!"). The new form takes a number of its own.
+      ideaLoadGen++;
       loadedIdeaId = null; // a blank form has nothing to rename from
       // Designers mode is the COMPANY (MIO) editor — start a blank company, not an idea draft. #companies-mio
       if (ideaMode === "designers") { if (mioEditor) mioEditor.newCompany(); return; }
@@ -1899,6 +1958,9 @@ The JSON object must have this exact structure:
       // copying a base-mod spirit stays faithful. mergePlainStringEffectsIntoIdeaBlock emits it as-is, and on a
       // later edit the backend preserves un-modeled sections byte-for-byte, so it round-trips.
       if (extraScript) selectedEffects.push(extraScript);
+      // The id this Save renames the spirit from, as previousIdeaId below sends it: the owner chips were read for it, and the
+      // rename re-points its grants (#a-duplicated-event-is-fired-by-its-chips).
+      const renamesFrom = loadedIdeaId && loadedIdeaId !== ideaId ? loadedIdeaId : null;
 
       try {
         const response = await fetch("/api/ideas/upsert-definition", {
@@ -1960,7 +2022,7 @@ The JSON object must have this exact structure:
         // the result away meant a refused owner write (no mod selected, a read-only vanilla root, an item type
         // the endpoint will not grant) ended with "Successfully saved". The bridge's own amber status line is
         // wiped moments later by the list reload and auto-select below, so the modal is where this has to go.
-        const ownerSync = ideaBridge ? await ideaBridge.sync(ideaId) : null;
+        const ownerSync = ideaBridge ? await ideaBridge.sync(ideaId, renamesFrom) : null;
         const ownerWarn = (ownerSync && ownerSync.failed.length)
           ? "\n\n⚠️ The spirit was saved, but " + ownerSync.failed.length + " owner setting" +
             (ownerSync.failed.length === 1 ? "" : "s") + " could not be written:\n" +
@@ -2082,10 +2144,69 @@ The JSON object must have this exact structure:
     }
   }
 
+  // ⛔ #a-mod-switch-carries-the-open-item-into-the-next-mod — SWITCHING MOD MUST EMPTY THE EDITOR.
+  //
+  // This callback reloaded the list and never touched the form, so a spirit opened in one mod stayed in the editor
+  // after the header switched to another. The unsaved-work guard asks only about a form that was EDITED, and an
+  // opened, untouched one is not. Save then wrote it into the mod now selected, telling it where the spirit had come
+  // from (`sourceRoot`, the mod just left) — measured: the other mod gained an ideas file and a localisation file
+  // holding the first mod's spirit, under "Successfully saved". The company form in Designers mode did the same with
+  // a company.
+  //
+  // The Event and Decision makers already clear theirs (clearEventEditorForModSwitch, clearDecisionEditorForModSwitch);
+  // this is the same reset. Like the Event Maker it clears every field under the root the unsaved-work watcher watches,
+  // so a field added later is cleared without being listed — except the parts that are not this form's to blank: the
+  // AI prompt (an instruction to the generator, never written), the category (fixed by the mode), the owner chips and
+  // the company form, which each reset themselves.
+  function clearIdeaEditorForModSwitch() {
+    ideaLoadGen++; // a spirit still opening belongs to the mod being left
+    loadedIdeaId = null;
+    loadedDefinitionFile = null;
+    loadedSourceRoot = null;
+    activeDraft = null;
+    autoSelectId = null;
+    allSpirits = []; // the mod being left's spirits; the new list replaces it
+    allVanillaSprites = null; // the icon picker lists the mod's own sprites, so it is per-mod (characters.js does the same)
+    const panel = document.querySelector(".idea-editor-panel");
+    if (panel) {
+      panel.querySelectorAll("input, textarea, select").forEach((el) => {
+        if (el.id === "aiIdeaPrompt" || el.id === "ideaCategory") return;
+        if (el.closest("#mioEditorMount, #ideaOwnerBridge")) return;
+        // Where a new spirit goes is not part of the one that was open: back to the page's own default.
+        if (el.id === "ideaTargetFile") { el.value = el.defaultValue; return; }
+        if (el.type === "checkbox" || el.type === "radio") el.checked = false;
+        else if (el.tagName === "SELECT") el.selectedIndex = 0;
+        else el.value = "";
+      });
+    }
+    if (ideaBridge) ideaBridge.clear();
+    if (mioEditor && typeof mioEditor.resetForModSwitch === "function") {
+      // Drawn only while it is on screen: its preview writes into the card the Spirit maker shares with it.
+      mioEditor.resetForModSwitch({ preview: ideaMode === "designers" });
+    }
+    const del = document.getElementById("deleteIdeaBtn");
+    if (del) del.classList.add("is-hidden");
+    document.querySelectorAll("#ideasList .decision-item.active").forEach((el) => el.classList.remove("active"));
+    const status = document.getElementById("aiStatus");
+    if (status) {
+      status.textContent = ideaMode === "designers"
+        ? "Pick a company from the list, or create a new one."
+        : "Pick a spirit from the list, or create a new one.";
+      status.style.color = "#8b949e";
+    }
+    if (uploadStatus && uploadStatusIdle) { uploadStatus.textContent = uploadStatusIdle.text; uploadStatus.style.color = uploadStatusIdle.color; }
+    try { updateIconPreview(""); } catch (_) {}
+    try { refreshIdeaGenesisPreview(); } catch (_) {}
+    try { updateLivePreview(); } catch (_) {}
+    // Re-baselined last: the form is empty ON PURPOSE, so it must not read as unsaved work the user did.
+    if (ideaUnsaved) ideaUnsaved.markClean();
+  }
+
   // Startup Init
   // Background pre-warm of the icon sprite maps so the first picture browse/preview is instant (#2/#3).
   function warmSprites() { try { fetch(`/api/mod/warm-sprites?modPath=${encodeURIComponent(getModPath())}`).catch(() => {}); } catch (_) {} }
   initModSelector(() => {
+    clearIdeaEditorForModSwitch();
     loadIdeasList();
     initCountryDatalist();
     warmSprites();

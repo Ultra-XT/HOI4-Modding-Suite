@@ -52,10 +52,10 @@ const GAME = "D:/SteamLibrary/steamapps/common/Hearts of Iron IV";
 const MOD = fs.mkdtempSync(path.join(os.tmpdir(), "nova-override-mod-"));
 fs.writeFileSync(path.join(MOD, "descriptor.mod"), 'name="Override Probe"\nsupported_version="1.16.*"\n', "utf8");
 
-// DERIVED: base-game folder keys read from the install, never typed into this test.
+// DERIVED: base-game folder keys, each with its own ledger ("" for none), read from the install, never typed into this test.
 function baseFolderKeys() {
   const dir = path.join(GAME, "common", "technology_tags");
-  const keys = new Set();
+  const keys = new Map();
   let files = [];
   try { files = fs.readdirSync(dir).filter((f) => f.toLowerCase().endsWith(".txt")); } catch (_) { return keys; }
   for (const f of files) {
@@ -72,9 +72,10 @@ function baseFolderKeys() {
     const re = /([A-Za-z0-9_]+)\s*=\s*\{/g;
     let mm;
     while ((mm = re.exec(body))) {
-      keys.add(mm[1]);
       let o2 = body.indexOf("{", mm.index), dd = 0, c2 = -1;
       for (let j = o2; j < body.length; j++) { if (body[j] === "{") dd++; else if (body[j] === "}") { dd--; if (!dd) { c2 = j; break; } } }
+      const lm = c2 === -1 ? null : /(?:^|\s)ledger\s*=\s*"?([A-Za-z_]+)"?/.exec(body.slice(o2 + 1, c2));
+      if (!keys.has(mm[1])) keys.set(mm[1], lm ? lm[1] : "");
       if (c2 === -1) break;
       re.lastIndex = c2 + 1;
     }
@@ -107,36 +108,52 @@ function baseFolderKeys() {
     } else {
       const base = baseFolderKeys();
       rec("the base game defines folders to override", base.size > 5,
-        `${base.size}, e.g. ${[...base].slice(0, 4).join(", ")}`);
+        `${base.size}, e.g. ${[...base.keys()].slice(0, 4).join(", ")}`);
 
       server = await new Promise((r) => { const s = createApp().listen(PORT, () => r(s)); });
-      const create = async (folderKey) => {
+      const create = async (folderKey, ledger) => {
         const r = await fetch(`http://127.0.0.1:${PORT}/api/research/create-custom-folder`, {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ folderKey, ledger: "army", modPath: MOD, name: "Probe" }),
+          body: JSON.stringify({ folderKey, ledger, modPath: MOD, name: "Probe" }),
         });
         return { status: r.status, body: await r.json() };
       };
+      // #an-icon-edit-redraws-a-base-tab — an override is written for what it CHANGES, so each base folder here is sent a ledger
+      // other than its own. This test used to send "army" to all four, and all four are army tabs: that is the icon-only edit
+      // whose copy of the base block is no longer written.
+      const LEDGERS = ["army", "navy", "air", "civilian"];
+      const otherLedger = (k) => LEDGERS.find((l) => l !== base.get(k));
 
       // ⭐ CONTROL: a genuinely new tab must still be created AND still be claimed, or the guard has simply
       // been turned off and custom tabs stop being laid out.
-      const ok = await create("probe_scratch_folder");
+      const ok = await create("probe_scratch_folder", "army");
       rec("a new tab is created", ok.status === 200 && ok.body.ok === true, ok.status);
       rec("…and IS claimed as Nova's", (getNovaCreatedTechFolders(MOD) || []).includes("probe_scratch_folder"),
         "without this, Nova would stop laying out the tabs it makes");
 
       // The override must still be ACCEPTED — it is how a base tab's icon and ledger are changed.
-      const tryKeys = [...base].filter((k) => /^[a-z_][a-z0-9_]*$/.test(k)).slice(0, 4);
+      const tryKeys = [...base.keys()].filter((k) => /^[a-z_][a-z0-9_]*$/.test(k)).slice(0, 4);
       rec("there are base keys to override", tryKeys.length >= 2, tryKeys);
       for (const k of tryKeys) {
-        const r = await create(k);
+        const r = await create(k, otherLedger(k));
         rec(`overriding "${k}" is still allowed`, r.status === 200 && r.body.ok === true,
           `${r.status} ${String(r.body.error || "").slice(0, 70)}`);
       }
       // …and the entry really is written, or the icon/ledger override would be a no-op.
-      const raw = fs.readFileSync(path.join(MOD, "common", "technology_tags", "zz_nova_custom_folders.txt"), "utf8");
+      const tagsFile = path.join(MOD, "common", "technology_tags", "zz_nova_custom_folders.txt");
+      const raw = fs.readFileSync(tagsFile, "utf8");
       rec("the override entry is written to the file", tryKeys.every((k) => new RegExp(`\\b${k}\\s*=\\s*\\{`).test(raw)),
         "the override is the whole point — it must land on disk");
+      // …while a base folder sent its OWN ledger, as Edit Tab does for an icon-only edit, gets no entry: the copy would only
+      // stop the folder following the layer below.
+      const same = [...base.keys()].find((k) => /^[a-z_][a-z0-9_]*$/.test(k) && base.get(k) && !tryKeys.includes(k));
+      if (same) {
+        const r = await create(same, base.get(same));
+        const after = fs.readFileSync(tagsFile, "utf8");
+        rec(`"${same}" sent its own ledger (${base.get(same)}) writes no entry`,
+          r.status === 200 && r.body.wroteDef === false && after === raw && !new RegExp(`\\b${same}\\s*=\\s*\\{`).test(after),
+          `${r.status} wroteDef=${r.body.wroteDef}`);
+      } else rec("a base folder with a ledger of its own to send", false, "none found");
 
       console.log("\n3. ⛔ …but none of them is claimed as Nova-created");
       const reg = getNovaCreatedTechFolders(MOD) || [];

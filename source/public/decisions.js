@@ -130,6 +130,9 @@ document.addEventListener("DOMContentLoaded", () => {
     const isVanilla = !!(sel.options[sel.selectedIndex] && sel.options[sel.selectedIndex].dataset.vanilla === "1");
     banner.style.display = isVanilla ? "" : "none";
     setWriteControlsLocked(isVanilla && !vanillaEditsAllowed);
+    // ⛔ #a-label-never-says-read-only-while-save-writes — with "Allow editing vanilla game files" on, Save is not locked above and
+    // writes into the game's own files: the banner says so instead of "read-only" (loading-overlay.js, novaVanillaBanner).
+    if (typeof window.novaVanillaBanner === "function") window.novaVanillaBanner(banner, { editsAllowed: isVanilla && vanillaEditsAllowed });
   }
 
   // Initialize Active Mod Selector
@@ -313,6 +316,14 @@ document.addEventListener("DOMContentLoaded", () => {
   // for the decision anyway, so an empty or stale answer here is safe — this only makes it exact.
   function homeFileFor(categoryId, decisionId) {
     const cats = allCategories || [];
+    // ⛔ #a-decision-in-two-files-is-saved-where-it-was-opened — the card the modder opened names its own file. The first file
+    // holding the id is only a guess, and with the id defined once in each of two files it was the OTHER file's copy that took
+    // the Save, the rename and the Delete. Still checked against the list, so a stale identity falls back to the guess below.
+    const opened = loadedIdentity && loadedIdentity.fileName && loadedIdentity.id === decisionId && loadedIdentity.categoryId === categoryId
+      ? cats.find((c) => c && c.id === categoryId && c.fileName === loadedIdentity.fileName &&
+        (c.decisions || []).some((d) => d && d.id === decisionId))
+      : null;
+    if (opened) return opened.fileName;
     const withDecision = cats.find((c) => c && c.id === categoryId && c.fileName &&
       (c.decisions || []).some((d) => d && d.id === decisionId));
     if (withDecision) return withDecision.fileName;
@@ -324,6 +335,13 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const expandedCategories = new Set();
   let autoSelectId = null;
+  let autoSelectFile = "";   // …and the file a Save wrote it into (#a-decision-in-two-files-is-saved-where-it-was-opened)
+
+  // ⛔ #a-decision-in-two-files-is-saved-where-it-was-opened — the file whose card a Save selects again: the one it wrote, when the
+  // list shows the id there; "" (the first card with the id, as before) when it does not, so a card is always selected.
+  function autoSelectFileIn(categories, id, file) {
+    return file && (categories || []).some((c) => c && c.fileName === file && (c.decisions || []).some((d) => d && d.id === id)) ? file : "";
+  }
 
   function getKnownDecisionCategories() {
     const ids = new Set(["custom_decisions"]);
@@ -432,6 +450,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     let anyMatched = false;
+    const autoSelectIn = autoSelectId ? autoSelectFileIn(renderCategories, autoSelectId, autoSelectFile) : "";
     renderCategories.forEach(cat => {
       const isDraftFolder = cat.id === "Drafts";
       let matchedDecisions = cat.decisions || [];
@@ -547,9 +566,12 @@ document.addEventListener("DOMContentLoaded", () => {
             document.getElementById("decisionId").value = dec.id;
             // Remember what it's saved as, so renaming it moves it instead of cloning it. An unsaved draft
             // has no on-disk identity to move.
-            loadedIdentity = (isDraftFolder || dec.isDraft) ? null : { id: dec.id, categoryId: cat.id };
+            loadedIdentity = (isDraftFolder || dec.isDraft) ? null : { id: dec.id, categoryId: cat.id, fileName: cat.fileName || "" };
             const nameInput = document.getElementById("decisionName");
             if (nameInput) nameInput.value = unescapeLocForEdit(dec.name || makeReadableDecisionName(dec.id));
+            // …and the title it shows, so a Save can say whether the modder changed it: one still saying this is not written over
+            // text the file may have gained since. #a-decision-title-fixed-outside-nova-is-not-written-back
+            if (loadedIdentity && nameInput) loadedIdentity.name = nameInput.value.trim();
             // A decision with no `cost` line costs 0 PP in-game — show 0, not a blank box. (Missions
             // hide the cost field entirely, handled by updateDecisionTypeLabels.)
             document.getElementById("decisionCost").value = (dec.cost !== "" && dec.cost != null) ? dec.cost : "0";
@@ -627,7 +649,7 @@ document.addEventListener("DOMContentLoaded", () => {
             setTimeout(() => item.click(), 50);
           }
 
-          if (autoSelectId && dec.id === autoSelectId) {
+          if (autoSelectId && dec.id === autoSelectId && (!autoSelectIn || cat.fileName === autoSelectIn)) {
             autoSelectId = null;
             setTimeout(() => item.click(), 50);
           }
@@ -698,12 +720,20 @@ document.addEventListener("DOMContentLoaded", () => {
   // Live search input filtering
   const decisionsSearchInput = document.getElementById("decisionsListSearch");
 
+  // ⛔ #a-mod-switch-carries-the-open-item-into-the-next-mod — the newest list wins. A list still loading for the mod just
+  // left landed over the next mod's, and a decision clicked in it opened with its own file: Save then wrote the first mod's
+  // decision into the second. The Spirit, Character and Event lists drop a stale answer the same way.
+  let decisionsListSeq = 0;
+  // True from a mod switch until the next mod's list is drawn: the search then has nothing to redraw (see the switch's clear).
+  let decisionsListAwaitsMod = false;
   async function loadDecisionsList() {
     const decisionsList = document.getElementById("decisionsList");
     if (!decisionsList) return;
+    const seq = ++decisionsListSeq;
     try {
       const response = await fetch(`/api/decisions/list?modPath=${encodeURIComponent(getModPath())}`);
       const data = await response.json();
+      if (seq !== decisionsListSeq) return;
       if (data.error) throw new Error(data.error);
 
       if (!data.categories || data.categories.length === 0) {
@@ -711,16 +741,21 @@ document.addEventListener("DOMContentLoaded", () => {
       } else {
         allCategories = data.categories;
       }
+      decisionsListAwaitsMod = false;
       populateDecisionCategoryOptions(document.getElementById("decisionCategory")?.value || "custom_decisions");
       const searchVal = decisionsSearchInput ? decisionsSearchInput.value.toLowerCase().trim() : "";
       renderDecisionsList(allCategories, searchVal);
     } catch (err) {
+      if (seq !== decisionsListSeq) return;
+      decisionsListAwaitsMod = false;
       decisionsList.innerHTML = `<div style="padding: 12px; color: #f85149; font-size: 13px;">Error: ${err.message}</div>`;
     }
   }
 
   if (decisionsSearchInput) {
     decisionsSearchInput.addEventListener("input", (e) => {
+      // Still loading the mod just switched to: the list it draws reads the search box when it lands.
+      if (decisionsListAwaitsMod) return;
       const val = e.target.value.toLowerCase().trim();
       renderDecisionsList(allCategories, val);
     });
@@ -739,6 +774,15 @@ document.addEventListener("DOMContentLoaded", () => {
     activeDraft = null;
     autoSelectId = null;
     allCategories = [];
+    // ⛔ #a-mod-switch-carries-the-open-item-into-the-next-mod — …and the list on screen, which stayed until the next mod's
+    // arrived (seconds, on a big mod) while the line below said to pick a decision from it. Each card opens its decision
+    // from what the list read, so a card clicked in that time put the mod being left's decision into this emptied editor,
+    // and Save wrote it into the mod now selected. It says Loading at once, as the Spirit and Character lists do.
+    decisionsListAwaitsMod = true;
+    {
+      const list = document.getElementById("decisionsList");
+      if (list) list.innerHTML = `<div style="padding: 12px; color: #8b949e; font-size: 13px;">Loading decisions…</div>`;
+    }
     allDecisionSprites = null; // the icon list is per-mod; it was fetched once and never refreshed
     const clear = (id, v = "") => { const el = document.getElementById(id); if (el) el.value = v; };
     ["decisionId", "decisionName", "decisionAvailable", "decisionModifier", "decisionEffect",
@@ -1810,7 +1854,11 @@ The JSON object must have this exact structure:
             categoryIcon: advVal("decisionCategoryIcon"),
             previousId: loadedIdentity ? loadedIdentity.id : "",
             previousCategoryId: loadedIdentity ? loadedIdentity.categoryId : "",
+            // …and the file of the card that was opened, so a rename or a move takes that copy (#a-decision-in-two-files-is-saved-where-it-was-opened)
+            previousFileName: loadedIdentity ? (loadedIdentity.fileName || "") : "",
             name,
+            // The title the form loaded (#a-decision-title-fixed-outside-nova-is-not-written-back); absent for a new decision.
+            loadedName: loadedIdentity && typeof loadedIdentity.name === "string" ? loadedIdentity.name : undefined,
             cost,
             icon,
             days,
@@ -1854,7 +1902,7 @@ The JSON object must have this exact structure:
         // #owner-sync-result-discarded — sync() does not throw; it RETURNS what it could not write, and this
         // discarded it, so a refused owner write ended with "Successfully saved". Its own amber status line is
         // wiped ~50ms later by loadDecisionsList and the auto-select below, so the modal is where this belongs.
-        const ownerSync = decisionBridge ? await decisionBridge.sync(id) : null;
+        const ownerSync = decisionBridge ? await decisionBridge.sync(id, data.renamedFrom ? data.renamedFrom.id : null) : null;
         const ownerWarn = (ownerSync && ownerSync.failed.length)
           ? "\n\n⚠️ The decision was saved, but " + ownerSync.failed.length + " owner setting" +
             (ownerSync.failed.length === 1 ? "" : "s") + " could not be written:\n" +
@@ -1862,7 +1910,9 @@ The JSON object must have this exact structure:
           : "";
 
         activeDraft = null; // Save succeeded, clear draft
-        loadedIdentity = { id, categoryId }; // this is now what it's saved as — a further rename moves it again
+        // …in the file it was written to, whose card is the one selected again below (#a-decision-in-two-files-is-saved-where-it-was-opened)
+        const savedFile = String(data.decisionPath || "").split(/[\\/]/).pop() || "";
+        loadedIdentity = { id, categoryId, name, fileName: savedFile }; // this is now what it's saved as — a further rename moves it again
         markDecisionEditorClean(); // saved, so there is nothing unsaved to warn about
         const movedNote = data.renamedFrom && (data.renamedFrom.id !== id || data.renamedFrom.categoryId !== categoryId)
           ? `\n\nRenamed from "${data.renamedFrom.id}" in "${data.renamedFrom.categoryId}" — the old definition was removed, so it isn't defined twice.`
@@ -1870,6 +1920,7 @@ The JSON object must have this exact structure:
         nbAlert(`Successfully saved to ${data.decisionPath}!${movedNote}${ownerWarn}`);
         expandedCategories.add(categoryId);
         autoSelectId = id;
+        autoSelectFile = savedFile;
         loadDecisionsList();
       } catch (err) {
         nbAlert(`Save failed: ${err.message}`);

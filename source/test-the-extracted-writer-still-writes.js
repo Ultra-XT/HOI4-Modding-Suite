@@ -9,10 +9,11 @@
 // the whole extraction: if safe-write.js ever stops backing up, stops being atomic, mangles a Buffer or
 // ignores the guard server.js hands it, the source-scanning tests elsewhere would still pass.
 //
-// ⚠️ Binary matters here specifically. provinces.bmp is one of the writes being converted, and a comment in
-// server.js claims safeModWrite "is utf8-only, so it would mangle binary". Measured below: it does not.
-// matchExistingLineEndings returns non-strings untouched and fs.writeFileSync ignores an encoding argument
-// for a Buffer. That claim is why a second, unbacked write path for binaries looked necessary.
+// ⚠️ Binary matters here specifically. provinces.bmp is one of the writes being converted, and a comment
+// (in server.js, then in safe-write.js until 1.0.8) claimed safeModWrite "is utf8-only, so it would mangle
+// binary". Measured below: it does not. matchExistingLineEndings returns non-strings untouched and
+// fs.writeFileSync ignores an encoding argument for a Buffer. That claim is why a second, unbacked write
+// path for binaries looked necessary; the flag uploads took that path until 1.0.8 (#flag-upload-no-backup).
 "use strict";
 
 const fs = require("fs");

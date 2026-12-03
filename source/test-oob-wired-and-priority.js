@@ -42,12 +42,14 @@ fs.writeFileSync(HIST, "capital = 1\n", "utf8");
 const PORT = 43251;
 const app = createApp();
 const srv = app.listen(PORT, async () => {
-  const save = () => fetch(`http://127.0.0.1:${PORT}/api/army/save`, {
+  let saves = 0; const save = () => fetch(`http://127.0.0.1:${PORT}/api/army/save`, {
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({
       modPath: MOD, tag: "MZA", fileName: "MZA_nova.txt",
       templates: [{ name: "Nova Infantry", regiments: [{ unit: "infantry", x: 0, y: 0 }], priority: 10 }],
-      divisions: [{ name: "1st Nova Division", location: 1, template: "Nova Infantry" }],
+      // Each save moves the division one province on, so each one is an edit and goes through the wiring: a save that changes
+      // nothing writes nothing and wires nothing (#an-army-save-that-changes-nothing-writes-nothing).
+      divisions: [{ name: "1st Nova Division", location: ++saves, template: "Nova Infantry" }],
     }),
   }).then(async (r) => ({ s: r.status, b: await r.json().catch(() => ({})) }));
 

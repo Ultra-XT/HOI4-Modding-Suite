@@ -228,8 +228,15 @@ console.log("\n=== 5. ⭐⭐ RUN the page's own refusal builder — a source ass
   ok("…and that row exists to be hidden", /id="mapBlankTypeRow"/.test(HTML));
   const SERVER = stripJsComments(fs.readFileSync(path.join(__dirname, "server.js"), "utf8"));
   const ep = SERVER.indexOf('app.post("/api/map/blank-to-sea"');
+  // The window is the ROUTE, as test-generate-land-cannot-rebuild-an-inherited-world.js learned: it was `ep + 900`, and the refusal a
+  // mod whose base mod Nova cannot find gets first (#a-copy-needs-the-mod-it-is-copied-over) pushed this clause past it.
+  const epEnd = (() => {
+    if (ep === -1) return 0;
+    const next = SERVER.indexOf("\n  app.", ep + 10);
+    return next === -1 ? SERVER.length : next;
+  })();
   ok("…and the endpoint turns a refusal into a 400 the save reports, not a silent success",
-    ep !== -1 && /!result\.changed && result\.error[\s\S]{0,120}status\(400\)/.test(SERVER.slice(ep, ep + 900)));
+    ep !== -1 && /!result\.changed && result\.error[\s\S]{0,120}status\(400\)/.test(SERVER.slice(ep, epEnd)));
 }
 
 console.log("\n=== 6. 🈯 THE CORPUS: definition.csv and provinces.bmp are owned TOGETHER, or not at all ===");

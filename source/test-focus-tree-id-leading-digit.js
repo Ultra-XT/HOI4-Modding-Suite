@@ -229,9 +229,11 @@ const add = (api, mod, fileName) => api.post("/api/mod/add-focus-tree", { modPat
       // The tree id was ALREADY legalised before this fix — only the prefix given to the focuses inside was
       // not. So the control must undo exactly that half, and the tree id staying legal is the proof that
       // reverting it reproduces the real bug rather than a bigger invented one.
+      // #a-country-gets-its-own-tree (S8): the copy now goes through buildCountryTreeCopy, which also REFUSES a prefix the game's
+      // lexer would drop. The control lifts that second guard as well, so it still shows what the repair here prevents.
       const built = controlApp("rawprefix", [
         ["      ].map(legalId))];", "      ])];"],
-        ["      let prefix = legalId(strippedPrefix);", "      let prefix = strippedPrefix;"],
+        ["  if (!bareword.test(prefix + \"x\")) throw", "  if (false) throw"],
       ]);
       if (built.error) rec("the control patched cleanly", false, built.error);
       else {

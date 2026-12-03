@@ -52,15 +52,20 @@ const SRC = stripJsComments(fs.readFileSync(path.join(__dirname, "public", "app.
 function fnSource(header) {
   const at = SRC.indexOf(header);
   if (at === -1) return "";
-  let i = SRC.indexOf("{", at + header.length - 1), d = 0;
-  for (; i < SRC.length; i++) {
+  // the body's brace is the first `{` after the parameter list closes: a default `options = {}` sits inside that list (loadFile
+  // took none until the focus page's tree list gave it options, and the header this looked for stopped matching)
+  let i = SRC.indexOf("(", at), p = 0;
+  for (; i < SRC.length; i++) { if (SRC[i] === "(") p++; else if (SRC[i] === ")" && --p === 0) break; }
+  i = SRC.indexOf("{", i);
+  let d = 0;
+  for (; i !== -1 && i < SRC.length; i++) {
     if (SRC[i] === "{") d++;
     else if (SRC[i] === "}") { d--; if (d === 0) return SRC.slice(at, i + 1); }
   }
   return "";
 }
-const LOAD = fnSource("async function loadFile()");
-const SAVE = fnSource("async function saveFileWithOptions(options = {})");
+const LOAD = fnSource("async function loadFile(");
+const SAVE = fnSource("async function saveFileWithOptions(");
 
 console.log("\n[every staged container is cleared when another tree is opened]");
 {

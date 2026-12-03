@@ -11,7 +11,8 @@
 //   · names the mod (modPath) — no fallback to the active mod;
 //   · says confirm: true (the page sends it only from #mapWorldGo);
 //   · says replacesOwnWorld: true when the mod has a world of its own (the page sends it only once GENERATE is typed);
-// and the mod is not the game, a Workshop download, or a copy the game does not load. Every refusal names itself (`refused`), which
+// and the mod is not the game or a copy the game does not load (a Workshop download the modder picked is theirs to build on,
+// #a-workshop-download-is-the-users-to-edit). Every refusal names itself (`refused`), which
 // the stop note relies on to say "Nothing was written to your mod".
 // Checked: each refusal is a 400 with `refused`, no world-builder process is forked (child_process.fork counted), no run record is
 // written, and every file and folder of the sandbox hashes the same before and after. THE CONTROLS: the same mod with confirm: true
@@ -75,11 +76,7 @@ const diff = (a, b) => [...new Set([...a.keys(), ...b.keys()])].filter((k) => a.
     const B = (await send("/api/mod/create", { modName: "Gate Own" })).body.modRoot;
     fs.mkdirSync(path.join(B, "history", "states"), { recursive: true });
     fs.writeFileSync(path.join(B, "history", "states", "1-Mine.txt"), "state = {\n\tid = 1\n\tname = \"STATE_1\"\n\tprovinces = { 1 }\n}\n");
-    // a Workshop download (Steam puts its files back) — the refusal must come before anything is made in it
-    const WS = path.join(DIRS.ws, "2000000001");
-    fs.mkdirSync(WS, { recursive: true });
-    fs.writeFileSync(path.join(WS, "descriptor.mod"), 'version="1"\nname="Somebody else\'s mod"\nsupported_version="1.19.*"\n');
-    rec("THE FIXTURE: two mods made the way 🏠 New mod makes them, one with a state file of its own, and a Workshop folder", !!A && !!B && fs.existsSync(path.join(B, "history", "states", "1-Mine.txt")));
+    rec("THE FIXTURE: two mods made the way 🏠 New mod makes them, one with a state file of its own", !!A && !!B && fs.existsSync(path.join(B, "history", "states", "1-Mine.txt")));
     // a copy the game does not load (#two-documents-folders): mods\copied_mod\ beside a copied_mod.mod whose path= names the live
     // folder elsewhere — and a mod folder that is no longer there. Each refusal must say WHICH rule refused, not "game-root" for all
     // (the shared guard checkActiveRootNotGameRoot throws all three; the gate used to label every one of them "game-root")
@@ -106,7 +103,6 @@ const diff = (a, b) => [...new Set([...a.keys(), ...b.keys()])].filter((k) => a.
       ["world-run: a mod with a world of its own, confirm but no replacesOwnWorld", "/api/map/world-run", Object.assign({ modPath: B, confirm: true }, valid), "application/json", "own-world"],
       ["world-run: …replacesOwnWorld as a string, not true", "/api/map/world-run", Object.assign({ modPath: B, confirm: true, replacesOwnWorld: "yes" }, valid), "application/json", "own-world"],
       ["world-run: the base game", "/api/map/world-run", Object.assign({ modPath: DIRS.game, confirm: true }, valid), "application/json", "game-root"],
-      ["world-run: a Workshop download", "/api/map/world-run", Object.assign({ modPath: WS, confirm: true }, valid), "application/json", "workshop"],
       ["world-run: a copy the game does not load", "/api/map/world-run", Object.assign({ modPath: COPY, confirm: true }, valid), "application/json", "not-loaded"],
       ["prepare-world (the confirm's plan): a copy the game does not load", "/api/map/prepare-world", { modPath: COPY, dryRun: true }, "application/json", "not-loaded"],
       ["world-run: a mod folder that is no longer there", "/api/map/world-run", Object.assign({ modPath: GONE, confirm: true }, valid), "application/json", "missing-folder"],

@@ -730,7 +730,11 @@ function matchExistingLineEndings(absPath, content) {
  * can all share it. Returns the backup path ("" if the file was new or the backup failed —
  * the write still proceeds; a missing backup must never block the user's save).
  *
- * NOTE: pass plain UTF-8 `content`. Localization (.yml) writes keep their own BOM-aware path.
+ * `content` is a string or a Buffer. A string is written as UTF-8, in the file's own line ending
+ * (below); a Buffer is written byte for byte, never decoded or converted, and the backup is a byte
+ * copy either way, so a binary asset goes through here too: writePlaceholderCountryFlags and the
+ * flag uploads write their .tga flags so, and the map's writers their .bmp files. Localization
+ * (.yml) writes keep their own BOM-aware path.
  */
 
 // ONE LADDER FOR WAITING OUT A LOCK — shared by the write side (renameOverWithRetry) and the read side
@@ -1199,6 +1203,21 @@ function saveRunCreated(absPath) {
   const run = _saveRun, f = run ? run.first.get(_pathKey(absPath)) : null;
   return !!(f && f.created);
 }
+/** ⛔ #a-state-given-away-is-held-by-its-new-owner (review of the fix) — `absPath` AS THE SAVE RUN BEING HANDLED FOUND IT, for a writer that
+ *  must tell a change the Save is taking back from one it is making (map-data.js stateBlockThisSaveFound): null when no run is being handled
+ *  or the run has not written the file (it is as the Save found it); { created: true } when the run made it (it was not there when the Save
+ *  began); { bytes } the run's first copy of it, from the run's folder or else the pool, the places _firstCopyIsOfAChange reads; and
+ *  { bytes: null } when neither copy can be read. Read only. */
+function saveRunFirstCopy(absPath) {
+  const run = _saveRun, f = run ? run.first.get(_pathKey(absPath)) : null;
+  if (!f) return null;
+  if (f.created) return { created: true };
+  for (const p of [run.dir ? _saveRunTarget(run, f.abs) : "", f.pool]) {
+    if (!p) continue;
+    try { return { bytes: fs.readFileSync(p) }; } catch (_err) { /* not there: the next place */ }
+  }
+  return { bytes: null };
+}
 /** ⛔ #a-stopped-save-is-still-the-same-save — the Save stopped at this run's answer. Nothing to keep yet (it stopped at its first write,
  *  having written nothing), and no folder is made for it. ⛔ #a-copy-of-a-file-nobody-changed-is-no-change — …nor when every file it
  *  took a first copy of is still as that copy has it (below). */
@@ -1338,13 +1357,153 @@ function readBytesWithRetry(absPath, budget = null) {
   }
 }
 
-/** `opts.poolBackup === false`: no copy into the rotating backup pool. For ONE caller shape only — a restore putting back
- *  bytes a backup scope already holds, or resetting a file its own click created seconds earlier. Taken anyway, a failed
- *  map redraw's reset of ~300 created region files pushed every older backup out of the 200-file pool (round-two review of
- *  the redraw); nothing the pool would hold there is the modder's. Every other write keeps its backup. */
+/**
+ * ⛔ #a-copy-needs-the-mod-it-is-copied-over (LB-1, OC-1) — A WRITE THAT WOULD COPY THE BASE GAME'S FILE INTO AN ADD-ON WHOSE BASE MOD
+ * NOVA CANNOT SEE IS REFUSED, AND THE REQUEST IT WAS PART OF WRITES NOTHING.
+ *
+ * An add-on whose descriptor names a base mod no installed mod answers to (the owner's unity names Millennium Dawn by its old name,
+ * "Millennium Dawn: Modern Day Mod") is shown the base game beneath it, and every map write that needed a file it does not have yet
+ * copied the BASE GAME's file in: 64-Brandenburg.txt beside Millennium Dawn's 64-Bretagne.txt, the base game's definition.csv, colors.txt,
+ * adjacencies.csv, supply_nodes.txt. In game the add-on still loads over Millennium Dawn, so each copy replaces Millennium Dawn's file of
+ * that name, and the copied state is a second state 64; Nova's own map check called the result unloadable.
+ *
+ * server.js begins a guard for each map request of such a mod (copyInGuardFor). While it is on, a write that would CREATE a file the
+ * mod does not have at a path the base game has (`isCopyIn`, decided by server.js) is refused with the guard's words, and so is every
+ * write after it in the same request: a writer that catches the refusal to carry on must not write the rest. The files the request had
+ * already changed are put back as they were and the ones it made are taken away (rollBackCopyInGuard), so a Save step that is refused
+ * has written nothing, as the map page promises ("the server writes all of the run or none of it"). Off — and so free — for every mod
+ * whose base mods Nova can see.
+ */
+let _copyInGuard = null;
+/** `opts`: { root, isCopyIn(absPath) -> info|null, refusal(info) -> Error }. Returns the handle endCopyInGuard and the rest take. */
+function beginCopyInGuard(opts) {
+  const g = { root: path.resolve(String(opts.root)), isCopyIn: opts.isCopyIn, refusal: opts.refusal, refused: null, journal: new Map(),
+    dirs: new Set(), started: Date.now(), rollingBack: false, rolledBack: null, prev: _copyInGuard };
+  _copyInGuard = g;
+  return g;
+}
+function endCopyInGuard(g) { if (g && _copyInGuard === g) _copyInGuard = g.prev || null; }
+/** The refusal the guard made, or null. */
+function copyInGuardRefused(g) { return (g && g.refused) || null; }
+/** For a writer that copies a lower layer's content into a file the mod ALREADY has (an appended block), which the path test cannot
+ *  see: refuses as a copy would be, when a guard is on for the mod `absPath` is in. */
+function refuseCopyInIfGuarded(absPath, info) {
+  const g = _copyInGuard;
+  if (!g || g.rollingBack || !_insideOrSame(absPath, g.root)) return;
+  g.dirs.add(path.dirname(path.resolve(absPath)));
+  if (!g.refused) {
+    g.refused = g.refusal(Object.assign({ abs: path.resolve(absPath) }, info || {}));
+    try { g.refused.copyInAbs = path.resolve(absPath); } catch (_) { /* a frozen error still refuses */ }
+  }
+  throw g.refused;
+}
+/** What the guard on now would say to a write CREATING `absPath`: the refusal's info, or null (no guard, not in its mod, a file the mod
+ *  has already, or not a copy). Writes and refuses nothing — for a writer that keeps a record outside the mod BEFORE it writes into it
+ *  (Remove country's archive), which must ask first, since a rollback puts back only the mod. refuseCopyInIfGuarded(absPath, info) refuses. */
+function copyInGuardWouldRefuse(absPath) {
+  if (!copyInGuardIsOn(absPath)) return null;
+  const abs = path.resolve(absPath);
+  if (fs.existsSync(abs)) return null;
+  try { return _copyInGuard.isCopyIn(abs) || null; } catch (_) { return null; }
+}
+/** Whether a guard is on for the mod `absPath` is in — so a writer asks the costlier questions above only then. */
+function copyInGuardIsOn(absPath) {
+  const g = _copyInGuard;
+  return !!(g && !g.rollingBack && absPath && _insideOrSame(absPath, g.root));
+}
+/** Before a RAW unlink or rename of a file in the guarded mod — one that does not go through safeModWrite, so the journal never saw it:
+ *  once the request was refused, nothing more is taken away either (the refusal is thrown); otherwise the file is journaled as it is,
+ *  so rollBackCopyInGuard puts it back if a later write of the same request is refused. Delete map unlinked every state file of the mod
+ *  and then copied the base game's supply_nodes.txt in: the copy was refused and the answer said nothing was written, while the state
+ *  files stayed deleted. For a rename, ask for both names: the new one is journaled as absent, so a rollback takes it away. Off — and
+ *  so free — outside a guarded request. */
+function copyInGuardBeforeRemoving(absPath) {
+  const g = _copyInGuard;
+  if (!g || g.rollingBack || !absPath || !_insideOrSame(absPath, g.root)) return;
+  if (g.refused) throw g.refused;
+  const abs = path.resolve(absPath), k = _pathKey(abs);
+  if (g.journal.has(k)) return;
+  let bytes = null;
+  try { if (fs.statSync(abs).isFile()) bytes = fs.readFileSync(abs); } catch (_) { bytes = null; }
+  g.journal.set(k, { abs, existed: bytes !== null, bytes });
+}
+function _guardCopyIn(absPath) {
+  const g = _copyInGuard;
+  if (!g || g.rollingBack) return;
+  const inside = _insideOrSame(absPath, g.root);
+  // (the folder a writer made for this file, which an empty one left behind would be: rollBackCopyInGuard takes it away)
+  if (inside) g.dirs.add(path.dirname(path.resolve(absPath)));
+  if (g.refused) throw g.refused;   // nothing more is written once the request was refused
+  if (!inside) return;
+  const abs = path.resolve(absPath), k = _pathKey(abs);
+  const existed = fs.existsSync(abs);
+  if (!existed) {
+    let info = null;
+    try { info = g.isCopyIn(abs); } catch (_) { info = null; }
+    if (info) {
+      g.refused = g.refusal(Object.assign({ abs }, info));
+      try { g.refused.copyInAbs = abs; } catch (_) { /* a frozen error still refuses */ }
+      throw g.refused;
+    }
+  }
+  if (!g.journal.has(k)) g.journal.set(k, { abs, existed, bytes: existed ? fs.readFileSync(abs) : null });
+}
+/** Puts back every file the guarded request changed, as it was before the request, and takes away every file it made, with the empty
+ *  folders made after the guard began that held them. Once. → { restored, removed, failed: [{ file, why }] } */
+function rollBackCopyInGuard(g) {
+  if (!g) return { restored: [], removed: [], failed: [] };
+  if (g.rolledBack) return g.rolledBack;
+  const out = { restored: [], removed: [], failed: [] };
+  g.rollingBack = true;
+  const dirs = new Set(g.dirs);
+  try {
+    for (const e of [...g.journal.values()].reverse()) {
+      try {
+        if (e.existed) {
+          // (a file still as it was is left alone; one a raw unlink took away comes back, in its folder made again if that went too)
+          let same = false;
+          try { same = fs.readFileSync(e.abs).equals(e.bytes); } catch (_) { same = false; }
+          if (same) continue;
+          if (!fs.existsSync(path.dirname(e.abs))) fs.mkdirSync(path.dirname(e.abs), { recursive: true });
+          safeModWrite(e.abs, e.bytes, "copy-refused-put-back", { poolBackup: false });
+          out.restored.push(e.abs);
+        } else if (fs.existsSync(e.abs)) {
+          fs.unlinkSync(e.abs);   // a file this very request made, and nothing else has touched since
+          announceModWrite(e.abs);
+          const run = _saveRun, f = run ? run.first.get(_pathKey(e.abs)) : null;
+          if (f && f.created) run.first.delete(_pathKey(e.abs));   // the run did not make it after all
+          out.removed.push(e.abs);
+          dirs.add(path.dirname(e.abs));
+        }
+      } catch (err) { out.failed.push({ file: e.abs, why: (err && err.message) || String(err) }); }
+    }
+    if (g.refused && g.refused.copyInAbs) dirs.add(path.dirname(g.refused.copyInAbs));
+    // …and the folders the request made for them, empty now: rmdir takes nothing else away, and only a folder made after the guard began
+    for (let d of dirs) {
+      while (_strictlyInside(d, g.root)) {
+        let st = null;
+        try { st = fs.statSync(d); } catch (_) { st = null; }
+        if (!st || !st.isDirectory() || (st.birthtimeMs || st.ctimeMs) < g.started - 50) break;
+        try { if (fs.readdirSync(d).length) break; fs.rmdirSync(d); } catch (_) { break; }
+        d = path.dirname(d);
+      }
+    }
+  } finally { g.rollingBack = false; }
+  g.rolledBack = out;
+  return out;
+}
+
+/** `opts.poolBackup === false`: no copy into the rotating backup pool. For TWO caller shapes only — a restore putting back
+ *  bytes a backup scope already holds, or resetting a file its own click created seconds earlier; and a flag upload replacing
+ *  the flat placeholder flag Nova itself wrote for a new country, or a flag holding the same bytes as one the same upload has
+ *  just copied into the pool (server.js writeFlagTga, #flag-upload-no-backup, #a-flag-set-pools-a-picture-once). Taken
+ *  anyway, a failed map redraw's reset of ~300 created region files pushed every older backup out of the 200-file pool
+ *  (round-two review of the redraw), every new country's first flag would push out 15, and every later try at it 15 more;
+ *  what the pool would hold there is either not the modder's or held already. Every other write keeps its backup. */
 function safeModWrite(absPath, content, reason = "save", opts = null) {
   assertNotStrayWrite(absPath);
   cfg.assertWritable(absPath);
+  _guardCopyIn(absPath);   // ⛔ #a-copy-needs-the-mod-it-is-copied-over — off unless a guarded request is being handled
   const saveRunHasIt = saveRunHoldsIt(absPath);   // ⛔ #a-save-backs-a-file-up-once — asked before the line below counts this write
   cfg.afterWrite(absPath);   // a mod file changed -> Home's cached counts/health must be rebuilt
   announceModWrite(absPath); // …and so must any parsed copy of the mod a caller is still holding
@@ -1448,10 +1607,14 @@ function safeModWrite(absPath, content, reason = "save", opts = null) {
   return backupPath;
 }
 
-// Binary-safe "back up before overwrite" for ASSET files (DDS/PNG). safeModWrite is utf8-only, so it would
-// mangle binary; this copies the existing file verbatim into BACKUP_DIR (same naming + pruning as text
-// backups) so an upload that overwrites a real picture is always recoverable. Best-effort — a failed backup
-// never blocks the actual write. Returns the backup path (or "" if nothing was backed up).
+// "Back up before overwrite" for a writer that puts the bytes down itself (an upload's .dds written with
+// fs.writeFileSync, a style's background copied in, a file about to be deleted): this copies the existing
+// file verbatim into BACKUP_DIR (same naming + pruning as safeModWrite's backups) so an upload that
+// overwrites a real picture is always recoverable. Best-effort — a failed backup never blocks the actual
+// write. Returns the backup path (or "" if nothing was backed up). It is the backup alone: a new binary
+// write can go through safeModWrite instead, which takes a Buffer as it is and adds the temporary file
+// renamed over, the lock retry and the write gate (#flag-upload-no-backup). This said safeModWrite was
+// utf8-only and would mangle binary, which was true of its backup until 2f251493 made that a byte copy.
 function backupAssetBeforeOverwrite(absPath, reason = "upload") {
   let existed = false;
   try {
@@ -1499,8 +1662,17 @@ module.exports = {
   openSaveRun,                   // ⛔ #a-stopped-save-is-still-the-same-save
   saveRunCopies,
   saveRunCreated,                // ⛔ #a-change-taken-back-leaves-no-copy — a file the Save being handled made
+  saveRunFirstCopy,              // ⛔ #a-state-given-away-is-held-by-its-new-owner — a file as the Save being handled found it
   saveRunRecordOf,               // ⛔ #a-save-run-outlives-its-process — where a mod's record of its Save runs is, for tests
   SAVE_RUN_RECORD_DIR,
+  beginCopyInGuard,              // ⛔ #a-copy-needs-the-mod-it-is-copied-over — a map request of a mod whose base mod Nova cannot see
+  endCopyInGuard,
+  copyInGuardRefused,
+  copyInGuardWouldRefuse,
+  copyInGuardIsOn,
+  copyInGuardBeforeRemoving,     // …and a raw unlink or rename of a mod file inside such a request asks it first
+  refuseCopyInIfGuarded,
+  rollBackCopyInGuard,
   isEphemeralBackupName,
   // paths — server.js imports these rather than deriving its own (see the header note)
   resolveNovaAppDataDir,

@@ -125,9 +125,11 @@ function serve(app) {
 
     console.log("\n[back-out] ask for the roots without naming the directory");
     {
+      // findCountryHistoryFile asks countryHistoryFinder, which lists the layers' history/countries once for many countries — with
+      // the layers its caller already resolved (the catalogue's and the tree list's activeRootsLoader), or its own: both lose the subpath
       const built = controlApp("bareroots", [[
-        '    const roots = getActiveRoots(modRoot, "history/countries");',
-        "    const roots = getActiveRoots(modRoot);"]]);
+        '    const searchRoots = (typeof loader === "function" ? loader("history/countries") : getActiveRoots(modRoot, "history/countries")).slice().reverse();',
+        '    const searchRoots = (typeof loader === "function" ? loader() : getActiveRoots(modRoot)).slice().reverse();']]);
       if (built.error) rec("the control patched cleanly", false, built.error);
       else {
         const capi = await serve(built.createApp());

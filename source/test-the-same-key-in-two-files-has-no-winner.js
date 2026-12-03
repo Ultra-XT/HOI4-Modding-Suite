@@ -91,6 +91,32 @@ try {
     ok(cross(root).length === 0, "identical text across two files is not reported", cross(root).map((x) => x.keys));
   }
 
+  console.log("\n-- ⭐ copies whose TEXT is the same are harmless too, however the lines differ (#the-same-text-is-not-different-text) --");
+  {
+    // The rule hashed whole lines, so a comment, the number after the colon or the indent made two copies of the same string
+    // "defined with DIFFERENT text": 38 cards over Rise of Nations, The Road to 56 and Old World Blues named only such keys.
+    const root = mk({
+      "localisation/english/a_l_english.yml": 'l_english:\n VER_K:0 "Sp"\n COM_K:0 "Same"\n IND_K:0 "Ind"\n QUO_K:0 "Q"\n'
+        + ' REAL_K:0 "One"\n SPACE_K:0 "Pad"\n',
+      "localisation/english/b_l_english.yml": 'l_english:\n VER_K:1 "Sp"\n COM_K:0 "Same" # a note\n    IND_K:0 "Ind"\n QUO_K:0 "Q" # says "hi"\n'
+        + ' REAL_K:0 "Two"\n SPACE_K:0 "Pad "\n',
+    });
+    const p = cross(root);
+    ok(p.length === 1, "one card for the pair", p.map((x) => x.keys));
+    const keys = (p[0] && p[0].keys) || [];
+    ok(!["VER_K", "COM_K", "IND_K"].some((k) => keys.includes(k)),
+      "⭐ a different version number, a comment or the indent is not different text", keys);
+    // The game reads a value to the LAST quote on its line (#odd-quotes-is-not-unterminated, locLineRegExp), so a comment that
+    // holds a quote is read into the text: `"Q" # says "hi"` says `Q" # says "hi`, which is not `Q`.
+    ok(keys.includes("REAL_K") && keys.includes("SPACE_K") && keys.includes("QUO_K") && keys.length === 3,
+      "THE CONTROL: different words, a space inside the quotes, or a comment the last-quote rule reads in, still are — and nothing else is named", keys);
+    const only = mk({
+      "localisation/english/a_l_english.yml": 'l_english:\n VER_K:0 "Sp"\n COM_K:0 "Same"\n',
+      "localisation/english/b_l_english.yml": 'l_english:\n VER_K:1 "Sp"\n COM_K:0 "Same" # a note\n',
+    });
+    ok(cross(only).length === 0, "⭐ …so a pair whose every copy says the same has no card at all", cross(only).map((x) => x.keys));
+  }
+
   console.log("\n-- replace/ is the documented override, not a mistake --");
   {
     const root = mk({

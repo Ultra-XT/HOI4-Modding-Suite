@@ -433,7 +433,9 @@ try {
     const subfolderScans = sites.filter((i) => /isDirectory\(\)/.test(SRC.slice(i, i + 400)) && !/\.mod\b/.test(SRC.slice(i, i + 200)));
     const outside = subfolderScans.filter((i) => !(body && i > body[0] && i < body[1]));
     const own = body ? SRC.slice(body[0], body[1]) : "";
-    ok(!!body && sites.length >= 2 && /for \(const folder of \[MODS_ROOT, \.\.\.others\]\)/.test(own) && /readdirSync\(folder, \{ withFileTypes: true \}\)\) \{\s*if \(!f\.isDirectory\(\)\) continue;/.test(own),
+    // `sites` are the reads of the mods folder itself: one now, resolveModDependencyRoots' read of the launcher's .mod files. The
+    // dependency warning read them too, and asks resolveDependencyRootsByNames instead (#a-dependency-in-other-capitals-was-called-resolved).
+    ok(!!body && sites.length >= 1 && /for \(const folder of \[MODS_ROOT, \.\.\.others\]\)/.test(own) && /readdirSync\(folder, \{ withFileTypes: true \}\)\) \{\s*if \(!f\.isDirectory\(\)\) continue;/.test(own),
       "(precondition: modFolderCandidateGroups found, reading the subfolders of the mods folder and of the other Documents' ones)", { at, body, sites: sites.length });
     ok(outside.length === 0, "⭐⭐ every read of the mods folder's subfolders is the one inside modFolderCandidateGroups (the list, both dependency resolvers and the newspaper sources used their own)", outside.map((i) => SRC.slice(Math.max(0, SRC.lastIndexOf("\n", i) + 1), i + 80).trim()));
     // Every route that writes a new <slug>.mod into the mods folder (New mod, and New mod from the template) checks the name.

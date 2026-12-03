@@ -85,7 +85,12 @@ console.log("\n[⭐ the dependency layer] the warm must fingerprint what the rea
   // getLocalizationMap, several thousand lines earlier, and checking it reported the warm as unfixed while
   // reading the reader's own (correct) list.
   const callAt = CODE.indexOf("await warmLocalizationMapAsync(allFiles");
-  const near = callAt === -1 ? "" : CODE.slice(Math.max(0, callAt - 2400), callAt);
+  // From the warm's own localisation step to the call, not a fixed count of characters back: a 2,400-character window lost
+  // its anchor to one line added in between (the cache note, 2026-11-28), and only in a CRLF checkout, where every line is
+  // one character longer.
+  const stepAt = callAt === -1 ? -1 : CODE.lastIndexOf("report(4, \"Loading text & localization", callAt);
+  rec("the warm's localisation step is findable", stepAt !== -1, "report(4, \"Loading text & localization…\") not found before the call");
+  const near = stepAt === -1 ? "" : CODE.slice(stepAt, callAt);
   rec("the warm's call site is findable", callAt !== -1, "not found");
   rec("…and it now includes the dependency loc files", /depLocFiles/.test(near), near.slice(0, 240));
   rec("…in vanilla, dependencies, mod order",

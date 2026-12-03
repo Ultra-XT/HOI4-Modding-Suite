@@ -9,7 +9,9 @@
 // modder chose the copy outside Steam. Before the setting nothing could move WORKSHOP_ROOT off the game Steam's record names.
 //
 // Here detection finds a fixture Steam folder (NOVA_TEST_GAME_DETECTION=steam=<it>) whose library holds the game and a Workshop
-// download; the copy outside Steam is a second fixture. The world builder's own request is sent with each in use.
+// download; the copy outside Steam is a second fixture. Mod Health's scan of the download is asked with each in use: its isWorkshop is
+// isUnderAnyRoot(mod, workshopContentRoots()), the roots the Home badge and a first run's landing go by. (The world builder's refusal
+// of a Workshop download was this file's witness until #a-workshop-download-is-the-users-to-edit took that refusal out.)
 "use strict";
 // ⛔ #a-test-that-chooses-a-game-keeps-it-to-itself — FIRST, before any of Nova's modules: this file's own server is told about the
 // Game folder, and a choice saved in the run's one app-data folder stood in front of every other test's HOI4_ROOT. Its app data is
@@ -58,16 +60,17 @@ let server = null;
     const report = () => fetch(base + "/api/settings/game-folder").then((r) => r.json());
     const post = (body) => fetch(base + "/api/settings/game-folder", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
       .then(async (r) => ({ status: r.status, d: await r.json() }));
-    // the world builder's own first request on the Workshop download (map.js: { modPath: modPath(), dryRun: true })
-    const worldGate = () => fetch(base + "/api/map/prepare-world", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ modPath: ITEM, dryRun: true }) })
+    // Mod Health's scan of the Workshop download (modhealth.js: /api/mod/index?fresh=1&modPath=)
+    const worldGate = () => fetch(base + "/api/mod/index?fresh=1&modPath=" + encodeURIComponent(ITEM))
       .then(async (r) => ({ status: r.status, d: await r.json() }));
+    const flagOf = (g) => ({ status: g.status, isWorkshop: g.d && g.d.isWorkshop, error: g.d && g.d.error });
 
-    console.log("\n1. (the Steam copy in use: its library's Workshop, and the world builder refuses the download)");
+    console.log("\n1. (the Steam copy in use: its library's Workshop, and Nova takes the download for a Workshop one)");
     let rep = await report();
     ok(rep.found && same(rep.path, GAME_S) && rep.source === "steam", "detection finds the game in the fixture Steam library", { path: rep.path, source: rep.source });
     ok(same(S.constants.WORKSHOP_ROOT, WORKSHOP) && same(rep.workshop, WORKSHOP), "WORKSHOP_ROOT is that library's Workshop, and Home is told so", [S.constants.WORKSHOP_ROOT, rep.workshop]);
     const g1 = await worldGate();
-    ok(g1.status === 400 && g1.d.refused === "workshop", "CONTROL: the world builder refuses to build into the Workshop download", g1.d);
+    ok(g1.status === 200 && g1.d.isWorkshop === true, "CONTROL: Mod Health's scan says the download is a Workshop one", flagOf(g1));
 
     console.log("\n2. ⭐⭐⭐ the modder chooses a copy of the game outside Steam: the Workshop is still Steam's");
     const set = await post({ path: PINNED });   // home.js's body
@@ -76,7 +79,7 @@ let server = null;
     rep = await report();
     ok(same(rep.workshop, WORKSHOP), "⭐ …and Home is told the same", rep.workshop);
     const g2 = await worldGate();
-    ok(g2.status === 400 && g2.d.refused === "workshop", "⭐⭐⭐ …so the world builder still refuses the Workshop download", g2.d);
+    ok(g2.status === 200 && g2.d.isWorkshop === true, "⭐⭐⭐ …so Nova still takes the download for a Workshop one", flagOf(g2));
 
     console.log("\n3. ⭐ back to letting Nova find it: the same Workshop");
     const cleared = await post({ path: "" });

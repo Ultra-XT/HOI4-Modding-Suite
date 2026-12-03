@@ -277,7 +277,9 @@ try {
     const rm = move.indexOf("rmSync("), count = move.indexOf("got < want"), cp = move.indexOf("cpSync("), rn = move.indexOf("renameSync(live");
     ok(removers(move).length === 1 && rm > count && count > cp && cp > 0, "⭐⭐ _moveOutOfMod's one removal comes after its copy and its count", { removers: removers(move), rm, count, cp });
     ok(rn > 0 && rn < cp && /\.code\s*!==\s*"EXDEV"\s*\)\s*return\b/.test(move), "⭐ …which it makes only across drives: on the mod's drive the move is one rename, and any other refusal moves nothing", { rn, cp });
-    ok((restore.match(/_moveOutOfMod\(/g) || []).length === 3, "the restore moves through _moveOutOfMod at its three places: the leftovers, a folder the baseline lacks, the folder it replaced", (restore.match(/_moveOutOfMod\(/g) || []).length);
+    // (⛔ #a-restore-baseline-stopped-by-an-open-file, WTS-3 — MOVED with that fix: a fourth place, its own staged copy of the baseline's
+    // folder when it does not put it in place, which used to stay in the mod until the next restore)
+    ok((restore.match(/_moveOutOfMod\(/g) || []).length === 4, "the restore moves through _moveOutOfMod at its four places: the leftovers, a folder the baseline lacks, the folder it replaced, its own staged copy it did not put in place", (restore.match(/_moveOutOfMod\(/g) || []).length);
     ok(/replacedMovedTo/.test(restore.slice(restore.lastIndexOf("ok: true"))), "…and its answer names where they went (replacedMovedTo)");
   }
 } catch (e) { ok(false, "threw: " + e.message + "\n" + e.stack); }

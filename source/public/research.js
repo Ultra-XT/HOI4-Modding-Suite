@@ -43,9 +43,14 @@ document.addEventListener("DOMContentLoaded", () => {
   }, true);
 
   let allTechs = [];
+  // The mod whose tree allTechs holds, set when loadCatalog has drawn it; null while none is (from a mod switch until the next
+  // mod's tree lands). Save Changes refuses while it is not the mod selected. #a-mod-switch-carries-the-open-item-into-the-next-mod
+  let treeLoadedFor = null;
   let baseModTechs = []; // declared-dependency (e.g. Millennium Dawn) techs — valid prerequisite targets (#110)
   let allEquips = {};
   let selectedTechId = null;
+  // Set by initTechCountryBridge: re-checks "Start a country with this tech researched" when the sidebar shows another tech.
+  let refreshTechCountryBridge = null;
   let activeTab = "infantry_tab";
   // Per-folder themed background art (server room, industrial scene…) is parsed and ready, but OFF
   // for now — the user wants to opt into it later. Flip to true (or wire a toolbar toggle) to show it.
@@ -93,6 +98,11 @@ document.addEventListener("DOMContentLoaded", () => {
   // so it must not be offered a drag that will be thrown away.
   let novaOwnedFolders = new Set();
   let guiAllFolders = [];
+  // Where deleting a custom tab moves its technologies — infantry_folder when the game has it, "" when it does not (Old World
+  // Blues declares none), from /api/research/gui-layout. #delete-tab-rehomes-into-a-missing-folder
+  // null while that is not known (gui-layout did not answer): the delete then asks the server, which refuses on its own, rather
+  // than being refused here on a guess.
+  let guiRehomeFolder = null;
   // The tab names the GAME will show, keyed by folder key (from localisation). #tab-name-not-the-game-s
   let guiFolderNames = {};
   let gameFolderTabs = []; // [{ key:"ftab_<folder>", folder, name, layout, gameTab:true }]
@@ -316,6 +326,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const key = getModPath();
     try {
       const d = await (await fetch(`/api/mod/start-date?modPath=${encodeURIComponent(key)}`)).json();
+      if (getModPath() !== key) return; // answered for a mod that has since been left
       if (d && Number(d.year)) scenarioStartYear = Number(d.year);
       else scenarioStartYear = 1936;
     } catch (_e) { scenarioStartYear = 1936; }
@@ -757,6 +768,13 @@ document.addEventListener("DOMContentLoaded", () => {
   let countryTechsDirty = false;
   let tempVanillaTechs = [];
   let tempVanillaEquips = {};
+  // #research-save-rebuilds-unedited-equipment — every equipment id the WHOLE catalogue knows, the base game's and every
+  // dependency's included. allEquips holds the mod's own only (see loadCatalog), so "allEquips has no entry" cannot tell an
+  // equipment a lower layer defines from one nobody defines. Only the second may be given Nova's starter archetype.
+  let catalogueEquipIds = new Set();
+  // What updateSidebar last put in the equipment boxes, and the entry it was showing — so syncForm can tell a box the
+  // modder edited from one that only echoes what was loaded. See syncForm.
+  let equipShown = null;
   // #nova-does-not-find-the-game — false when the server found no game folder: an empty tree is then the game NOT FOUND, not a
   // tree nothing defines (the game still loads its own into the mod), and there is no base tree to copy.
   let catalogGameFound = true;
@@ -1374,6 +1392,12 @@ document.addEventListener("DOMContentLoaded", () => {
     return localStorage.getItem("activeModPath") || "";
   }
 
+  // ⛔ #a-label-never-says-read-only-while-save-writes — whether "Allow editing vanilla game files" is on, asked as the page opens
+  // (initModSelector), as the Spirit, Character, Event, Decision and Country Setup makers ask it. This page never asked, so its
+  // banner called the game read-only while the switch was on. Save Changes refuses the base game whatever the switch says, but
+  // what this page saves at once (a tab, a picture, a year label, a Fix button) goes through the guard the switch lifts.
+  let vanillaEditsAllowed = false;
+
   // Show the "viewing vanilla (read-only)" banner when the active mod is the base game,
   // matching the other maker tabs (Country Setup, Characters, Spirits…).
   function updateVanillaBanner() {
@@ -1385,6 +1409,9 @@ document.addEventListener("DOMContentLoaded", () => {
     // "You are viewing Vanilla Game Files" banner over the user's own "Vanilla Plus" mod.
     const isVanilla = !!(opt && opt.dataset.vanilla === "1");
     banner.style.display = isVanilla ? "" : "none";
+    if (typeof window.novaVanillaBanner === "function") {
+      window.novaVanillaBanner(banner, { editsAllowed: isVanilla && vanillaEditsAllowed, saveChangesRefuses: true });
+    }
   }
 
   // Mod selector initialization
@@ -1392,6 +1419,11 @@ document.addEventListener("DOMContentLoaded", () => {
     const selector = document.getElementById("headerModSelector");
     if (!selector) return;
     try {
+      // Before the banner first runs (#a-label-never-says-read-only-while-save-writes).
+      try {
+        const s = await fetch("/api/settings/allow-vanilla-edits").then((r) => r.json());
+        vanillaEditsAllowed = Boolean(s && s.allowed);
+      } catch (_) { vanillaEditsAllowed = false; }
       const response = await fetch("/api/mods/list");
       const data = await response.json();
       if (data.error) throw new Error(data.error);
@@ -1461,6 +1493,11 @@ document.addEventListener("DOMContentLoaded", () => {
       // while pointed at mod B, so this is lost work, not cross-mod corruption.)
       let lastModPath = active;
       const applyModSwitch = async (value) => {
+        // ⛔ #a-mod-switch-carries-the-open-item-into-the-next-mod — everything staged for Save belongs to the mod
+        // being left. The reload below re-reads the tree, but not the queue Save sends with it, so a deletion queued
+        // in one mod was carried into the next: measured, Save Changes there deleted that mod's own technology of the
+        // same name. Only when the mod really changes — re-picking the same one is not leaving it.
+        if (value !== lastModPath) forgetEditsOfTheModLeft();
         lastModPath = value;
         localStorage.setItem("activeModPath", value);
         updateVanillaBanner();
@@ -1469,6 +1506,13 @@ document.addEventListener("DOMContentLoaded", () => {
       };
       selector.addEventListener("change", async (e) => {
         const next = e.target.value;
+        // A Save still writing belongs to the mod it started in, and its last writes (the year labels, the section
+        // labels) read the mod as they go. Switching under it would send those into the new mod, so it waits.
+        if (researchSaveInFlight && next !== lastModPath) {
+          e.target.value = lastModPath;
+          nbAlert("Research is still saving into the mod you were editing. Switch mod once Save Changes has finished.");
+          return;
+        }
         if (!dirty || next === lastModPath) { await applyModSwitch(next); return; }
         // Put the selector back until the user actually agrees, so cancelling leaves everything as it was.
         e.target.value = lastModPath;
@@ -1490,11 +1534,14 @@ document.addEventListener("DOMContentLoaded", () => {
     
     // #country-switch-discards-the-tree — THIS THREW AWAY THE WHOLE TREE WITHOUT ASKING.
     //
-    // loadCountryTechs() ends in await loadCatalog() on both of its paths, and loadCatalog re-reads
-    // everything from the server: allTechs, dirtyTechIds, pendingDeletions, the staged label and year edits.
-    // So picking another country from the header discarded every unsaved change on the page — a dragged
-    // tech, a rename, a queued deletion — silently, while the mod dropdown ninety lines above asks first.
+    // loadCountryTechs() ends in await loadCatalog() on both of its paths, and loadCatalog re-reads the
+    // technologies from the server. So picking another country from the header discarded every unsaved change on
+    // the page — a dragged tech, a rename — silently, while the mod dropdown ninety lines above asks first.
     // The same guard, one caller short.
+    //
+    // ⚠ It does NOT re-read what Save sends with them (this said it did): the queued deletions, the edited-tech
+    // set, the new techs. Agreeing to discard left those queued, so the next Save still deleted the technology the
+    // canvas had just brought back. The discard below forgets them. #a-mod-switch-carries-the-open-item-into-the-next-mod
     //
     // Shaped exactly like that sibling: put the selector back BEFORE asking, so cancelling leaves the header
     // naming the country that is actually loaded.
@@ -1512,6 +1559,7 @@ document.addEventListener("DOMContentLoaded", () => {
         // The starting-tech ticks belonged to the country being left. Discarding them means this save must
         // not carry them over to the next country's history file.
         countryTechsDirty = false;
+        forgetTechEdits(); // …and the rest of what Save would send for the tree being reloaded: discarded means discarded
         selector.value = next;
         applyCountrySwitch(next);
       };
@@ -1546,12 +1594,16 @@ document.addEventListener("DOMContentLoaded", () => {
     const esc = (s) => String(s == null ? "" : s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
     const opt = (c) => {
       const name = c.displayName && c.displayName.toUpperCase() !== String(c.tag).toUpperCase() ? `${c.displayName} (${c.tag})` : c.tag;
-      return `<option value="${esc(c.tag)}">${esc(name)}${c.isMod ? " — Your Mod" : ""}</option>`;
+      // A base mod's country is listed with the mod's own (isMod), but it is not the mod's. #a-base-mods-country-is-not-yours
+      return `<option value="${esc(c.tag)}">${esc(name)}${c.isDependency ? " — Base mod" : c.isMod ? " — Your Mod" : ""}</option>`;
     };
     const mod = list.filter((c) => c.isMod).sort((a, b) => String(a.tag).localeCompare(b.tag));
     const van = list.filter((c) => !c.isMod).sort((a, b) => String(a.tag).localeCompare(b.tag));
     let html = `<option value="">Any country (everyone)</option>`;
-    if (mod.length) html += `<optgroup label="Your mod's countries">${mod.map(opt).join("")}</optgroup>`;
+    // Named for what it holds, by country-picker.js's modGroupLabel rule. #a-base-mods-countries-are-not-yours
+    const own = mod.filter((c) => !c.isDependency).length;
+    const modGroup = own === mod.length ? "Your mod's countries" : own === 0 ? "Base mod's countries" : "Your mod's and base mod's countries";
+    if (mod.length) html += `<optgroup label="${modGroup}">${mod.map(opt).join("")}</optgroup>`;
     if (van.length) html += `<optgroup label="Vanilla countries">${van.map(opt).join("")}</optgroup>`;
     sel.innerHTML = html;
     if (prev && Array.prototype.some.call(sel.options, (o) => o.value === prev)) sel.value = prev;
@@ -1568,6 +1620,9 @@ document.addEventListener("DOMContentLoaded", () => {
       const activeRoot = getModPath();
       const response = await fetch(`/api/countries/catalog?modPath=${encodeURIComponent(activeRoot)}`);
       const countries = await response.json();
+      // The countries of a mod that has since been left: the new mod's own refresh lists its countries.
+      // #a-mod-switch-carries-the-open-item-into-the-next-mod
+      if (getModPath() !== activeRoot) return;
       populateTechCountryLock(countries); // keep the per-tech "Limit to one country" picker in sync
 
       selector.innerHTML = "";
@@ -1657,6 +1712,9 @@ document.addEventListener("DOMContentLoaded", () => {
     try {
       const res = await fetch(`/api/technologies/country-techs?tag=${activeCountryTag}&modPath=${encodeURIComponent(activeRoot)}`);
       const data = await res.json();
+      // A country's starting techs read from a mod that has since been left. Save writes this set into the
+      // country's history, so it must never stand in another mod. #a-mod-switch-carries-the-open-item-into-the-next-mod
+      if (getModPath() !== activeRoot) return;
       countryResearchedTechs = new Set(data.techs || []);
       ideasResearchSpeedBonus = data.ideasResearchSpeedBonus || 0.0;
       const statsEl = document.getElementById("countryTechStats");
@@ -1668,6 +1726,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       await loadCatalog();
+      if (getModPath() !== activeRoot) return;
       updateSidebar();
     } catch (err) {
       console.error("Failed to load country starting technologies:", err);
@@ -2078,9 +2137,11 @@ document.addEventListener("DOMContentLoaded", () => {
   // Pull the active mod's real folder->tab-icon map from its tech-tree GUI. Cheap, best-effort.
   async function loadFolderTabs() {
     guiFolderIcon = {};
+    const key = getModPath();
     try {
-      const res = await fetch(`/api/research/folder-tabs?modPath=${encodeURIComponent(getModPath())}`);
+      const res = await fetch(`/api/research/folder-tabs?modPath=${encodeURIComponent(key)}`);
       const data = await res.json();
+      if (getModPath() !== key) return; // the mod switched to loads its own
       (data.tabs || []).forEach((t) => { if (t.folder && t.iconKey) guiFolderIcon[t.folder] = t.iconKey; });
     } catch (_) { /* fall back to hardcoded STANDARD_TABS icons */ }
   }
@@ -2122,14 +2183,21 @@ document.addEventListener("DOMContentLoaded", () => {
   async function loadCatalog() {
     const activeRoot = getModPath();
     if (!activeRoot) return;
+    // ⛔ #a-mod-switch-carries-the-open-item-into-the-next-mod — a catalogue still loading when the mod changes
+    // belongs to the mod that was left. Drawn over the new mod's, that mod's tree sat under the new mod's name and
+    // Save wrote whatever was edited in it there. The new mod's own load draws its tree, so this one stops at its
+    // next await. Only a CHANGED mod stops it: a reload of the same mod behaves exactly as before.
+    const leftMod = () => getModPath() !== activeRoot;
     // The campaign start year travels with the mod, so refresh it here rather than once at boot — switching
     // from vanilla to Old World Blues moves it from 1936 to 2275. Awaited before the sidebar can render, and
     // it falls back to 1936 on its own, so a failure costs the old behaviour and nothing more.
     // #ahead-of-time-assumes-1936
     await refreshScenarioStartYear();
+    if (leftMod()) return;
     try {
       const res = await fetch(`/api/technologies/catalog?modPath=${encodeURIComponent(activeRoot)}${activeCountryTag ? `&country=${activeCountryTag}` : ""}`);
       const data = await res.json();
+      if (leftMod()) return;
       catalogGameFound = data.gameFound !== false;
 
       // Store vanilla reference
@@ -2138,6 +2206,7 @@ document.addEventListener("DOMContentLoaded", () => {
       Object.entries(data.equipments || {}).forEach(([eqId, eq]) => {
         if (!eq.isMod) tempVanillaEquips[eqId] = eq;
       });
+      catalogueEquipIds = new Set(Object.keys(data.equipments || {})); // before the isMod filter below, on purpose
 
       const modSelector = document.getElementById("headerModSelector");
       const selectedOptionText = modSelector && modSelector.options[modSelector.selectedIndex] ? modSelector.options[modSelector.selectedIndex].text : "";
@@ -2193,10 +2262,13 @@ document.addEventListener("DOMContentLoaded", () => {
       // year stamps themselves, and the full technology_tags tab list). Best-effort: if this
       // fails, the legacy STANDARD_TABS heuristics below remain in charge.
       guiLayout = {}; guiAllFolders = []; guiFolderAvailability = {}; guiDlcs = []; foldersWithSmallItem = new Set(); novaOwnedFolders = new Set();
+      guiRehomeFolder = null;
       try {
         const gl = await fetch(`/api/research/gui-layout?modPath=${encodeURIComponent(activeRoot)}`).then((r) => r.json());
+        if (leftMod()) return;
         if (gl && gl.ok) {
           guiLayout = gl.folders || {}; guiAllFolders = gl.allFolders || []; guiFolderNames = gl.folderNames || {};
+          guiRehomeFolder = typeof gl.rehomeFolder === "string" ? gl.rehomeFolder : null;
           guiFolderAvailability = gl.folderAvailability || {}; guiDlcs = gl.dlcs || [];
           foldersWithSmallItem = new Set(gl.foldersWithSmallItem || []);
           novaOwnedFolders = new Set(gl.novaOwnedFolders || []);
@@ -2211,6 +2283,7 @@ document.addEventListener("DOMContentLoaded", () => {
           staleGuiBaseName = typeof gl.staleGuiBaseName === "string" ? gl.staleGuiBaseName : "";
         }
       } catch (_) { /* keep legacy fallbacks */ }
+      if (leftMod()) return;
       // Purge auto-DISCOVERED tabs for `doctrine = yes` folders that an older session persisted into
       // localStorage — the game never shows doctrine folders on the research tree (they render in the
       // Officer Corps screen), and their flow-layout techs pile onto the same cells. User-created scratch
@@ -2274,10 +2347,13 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       await loadFolderTabs(); // real per-mod tab icons before we draw the tab strip
+      if (leftMod()) return;
       // …and the order the PLAYER sees, which is the gui's tab x positions and not technology_tags order.
       // Without this the strip here could disagree with the game before anything was ever dragged.
       // #research-tab-reorder
       await loadTabStripOrder();
+      if (leftMod()) return;
+      treeLoadedFor = activeRoot; // the tree about to be drawn is this mod's: Save Changes may write it
       loadEquipmentArchetypes(); // fill the archetype picker from this mod (fire-and-forget)
       renderTabs();
       renderCanvas();
@@ -2394,13 +2470,21 @@ document.addEventListener("DOMContentLoaded", () => {
   let tabStripSlots = [];      // [{ x, key, folders[] }] straight from the mod's gui, left to right
   let tabReorderMode = false;
   let tabStripOwnsGui = false; // does the MOD have its own countrytechtreeview.gui, or are we reading a base's?
+  // ⛔ #an-icon-edit-copies-the-research-screen — what Edit Tab and + Custom Tab say when create-custom-folder gave a mod with no
+  // research screen of its own a copy of the one under it (its copiedGui), as the reorder below says when it does. An icon for a
+  // tab whose button draws another tab's picture copies it too, since the button has to be pointed at the new one.
+  const RESEARCH_SCREEN_COPIED_NOTE = "This mod now has its own research screen (countrytechtreeview.gui), copied from the one under it. " +
+    "The game uses your copy from now on, so later changes to the base game's or base mod's research screen will not reach this mod.";
 
   async function loadTabStripOrder() {
     tabStripSlots = [];
     tabStripOwnsGui = false;
+    const key = getModPath();
     try {
-      const r = await fetch(`/api/research/tab-order?modPath=${encodeURIComponent(getModPath())}`);
+      const r = await fetch(`/api/research/tab-order?modPath=${encodeURIComponent(key)}`);
       const d = await r.json();
+      // A tab drag writes this order back into the mod, so one read for the mod just left must not stand here.
+      if (getModPath() !== key) return;
       if (d && Array.isArray(d.slots)) tabStripSlots = d.slots;
       tabStripOwnsGui = !!(d && d.ownsGui);
     } catch (_) {}
@@ -2710,11 +2794,39 @@ document.addEventListener("DOMContentLoaded", () => {
       deleteBtn.title = "Delete this custom tab";
       deleteBtn.addEventListener("click", (e) => {
         e.stopPropagation();
-        showNovaConfirmModal(`Are you sure you want to delete custom tab "${name}"? Technologies in this tab will be moved to the Infantry tab.`, async () => {
+        // ⛔ #delete-tab-rehomes-into-a-missing-folder — the confirm names where the technologies really go: infantry_folder only
+        // when the game has it (guiRehomeFolder, from the server). It promised "the Infantry tab" on Old World Blues, which has
+        // none, and the techs went into a folder the game does not load. Where there is nowhere to move them, nothing is deleted
+        // while the tab holds any, saved or not.
+        const ctPre = customTabs.find(t => t.key === tabKey);
+        const heldFolder = ctPre ? ctPre.folder : "";
+        const held = heldFolder ? allTechs.filter((t) => t.folder === heldFolder) : [];
+        // Not known (gui-layout did not answer): the Infantry tab, as before this fix. The server checks for itself, and refuses
+        // the delete while technologies saved in the tab have nowhere to go. Never the tab being deleted, as on the server
+        // (researchRehomeFolder's `except`): a custom tab can be infantry_folder itself where no layer below declares it.
+        const REHOME_FOLDER = "infantry_folder";
+        const deletingRehome = heldFolder === REHOME_FOLDER;
+        const rehomeTo = deletingRehome ? "" : (guiRehomeFolder === null ? REHOME_FOLDER : guiRehomeFolder);
+        if (held.length && !rehomeTo) {
+          // #delete-tab-names-the-missing-folder — named by its folder: "no Infantry tab" contradicted the strip where a mod has a tab
+          // of its own called Infantry (Old World Blues' fallout_infantry_folder).
+          const listed = held.slice(0, 8).map((t) => t.id).join(", ") + (held.length > 8 ? `, and ${held.length - 8} more` : "");
+          const msg = `The tab "${name}" still holds ${held.length} ${held.length === 1 ? "technology" : "technologies"} (${listed}). Nova moves ` +
+            `the technologies of a deleted tab only into the base game's Infantry tab (infantry_folder), and ` +
+            `${deletingRehome ? "that is this tab" : "this mod's research screen does not have that tab"}. Move ${held.length === 1 ? "it" : "them"} ` +
+            `to another tab first, then delete this one.\n\nNothing was changed.`;
+          if (window.showNovaInfoModal) window.showNovaInfoModal("Can’t delete the tab yet", msg);
+          else nbAlert(msg);
+          return;
+        }
+        const moveNote = held.length ? ` Technologies in this tab will be moved to the “${gameFolderName(rehomeTo)}” tab.` : "";
+        showNovaConfirmModal(`Are you sure you want to delete custom tab "${name}"?${moveNote}`, async () => {
 
         const ct = customTabs.find(t => t.key === tabKey);
         const deletedFolder = ct ? ct.folder : "";
         const activeRoot = getModPath();
+        let rehomedTo = rehomeTo;
+        let gridboxSkipped = ""; // why the server gave the moved technologies no grid box, when it gave none
 
         // STRIP IT FROM THE MOD FIRST, AND ONLY THEN TOUCH THE EDITOR (#tab-delete-verify). This used to
         // remove the tab, rewrite localStorage and reassign every tech to infantry BEFORE calling the
@@ -2735,6 +2847,13 @@ document.addEventListener("DOMContentLoaded", () => {
             let data = null;
             try { data = await res.json(); } catch (_) { data = null; }
             if (!res.ok || !data || data.error) throw new Error((data && data.error) || `the server refused the delete (HTTP ${res.status})`);
+            if (data.rehomedTo) rehomedTo = data.rehomedTo;
+            // ⛔ #a-deleted-tab-stays-taken — + Custom Tab and this button refuse on what gui-layout said when the page loaded. A tab
+            // deleted here stayed on that list, so making it again under the same name was refused as "That tab already exists"
+            // until a reload. Take both facts as the server sees them after the delete.
+            if (data.stillDeclared === false && Array.isArray(guiAllFolders)) guiAllFolders = guiAllFolders.filter((f) => f !== deletedFolder);
+            if (typeof data.rehomeFolder === "string") guiRehomeFolder = data.rehomeFolder;
+            if (data.gridboxSkipped) gridboxSkipped = String(data.gridboxSkipped);
           } catch (err) {
             const msg = `Couldn't delete the tab "${name}": ${err.message || err}\n\nNothing was changed — the tab and its technologies are untouched.`;
             if (window.showNovaInfoModal) window.showNovaInfoModal("Couldn’t delete the tab", msg);
@@ -2746,10 +2865,10 @@ document.addEventListener("DOMContentLoaded", () => {
         customTabs = customTabs.filter(t => t.key !== tabKey);
         localStorage.setItem(`custom_research_tabs_${activeRoot}`, JSON.stringify(customTabs));
 
-        if (deletedFolder) {
+        if (deletedFolder && rehomedTo) {
           allTechs.forEach(t => {
             if (t.folder === deletedFolder) {
-              t.folder = "infantry_folder";
+              t.folder = rehomedTo;
               if (t.isMod) markTechDirty(t.id); // their folder changed → must be rewritten
             }
           });
@@ -2758,12 +2877,22 @@ document.addEventListener("DOMContentLoaded", () => {
         markDirty();
 
         if (activeTab === tabKey) {
-          activeTab = "infantry_tab";
+          activeTab = getTabForFolder(rehomedTo);
         }
         selectedTechId = null;
         renderTabs();
         renderCanvas();
         updateSidebar();
+        // ⛔ #a-delete-that-left-techs-without-a-grid-box-says-so — the technologies moved, but the research screen gave them no grid
+        // box in the tab they went to (addGridboxesForNewTechs declined, and the answer's gridboxSkipped says why), and the game draws a
+        // technology in a tab only where it has one. The page read nothing of it, so such a delete looked like a full success.
+        if (gridboxSkipped) {
+          const where = rehomedTo ? `the “${gameFolderName(rehomedTo)}” tab (${rehomedTo})` : "the tab they were moved to";
+          const msg = `The tab "${name}" was deleted, and its technologies were moved to ${where}. Nova could not give them a grid box ` +
+            `in that tab (${gridboxSkipped}), and the game draws a technology in a tab only where it has one, so it may not draw them there.`;
+          if (window.showNovaInfoModal) window.showNovaInfoModal("Tab deleted", msg);
+          else nbAlert(msg);
+        }
         }, { title: "Delete tab", yesLabel: "Delete", danger: true });
       });
       tab.appendChild(deleteBtn);
@@ -5400,6 +5529,23 @@ document.addEventListener("DOMContentLoaded", () => {
     return Number.isFinite(n) ? n : undefined;
   }
 
+  // #research-save-rebuilds-unedited-equipment — the equipment boxes and the field each one sets. The Equipment ID box is
+  // not in the list: it names WHICH equipment, and syncForm compares it on its own.
+  const EQUIP_BOXES = [
+    ["equipArchetype", "archetype"], ["equipCost", "buildCostIc"], ["equipSoftAttack", "softAttack"],
+    ["equipHardAttack", "hardAttack"], ["equipDefense", "defense"], ["equipBreakthrough", "breakthrough"],
+    ["equipApAttack", "apAttack"], ["equipReliability", "reliability"], ["equipFile", "fileName"], ["equipResources", "resources"],
+  ];
+  // The statsAll keys a box (or the entry's own year/archetype/resources fields) already owns. serializeEquipment lets a
+  // statsAll key outrank the boxes, so a copy carried over from the loaded entry would beat a value the modder typed.
+  const EQUIP_BOX_STAT_KEYS = new Set(["year", "archetype", "resources", "build_cost_ic", "defense", "breakthrough",
+    "reliability", "soft_attack", "hard_attack", "ap_attack", "air_attack"]);
+  function readEquipBoxes() {
+    const out = {};
+    for (const [id] of EQUIP_BOXES) { const el = document.getElementById(id); out[id] = el ? String(el.value) : ""; }
+    return out;
+  }
+
   function generateUniqueTechId() {
     let id = "";
     do {
@@ -5450,7 +5596,10 @@ document.addEventListener("DOMContentLoaded", () => {
         // hard_attack 0.5 and ap_attack 1, and writing zeros replaced all five. A tech created with
         // "unlocks equipment" produced a weapon that fights at nothing, silently.
         buildCostIc: 0.5, reliability: 0.9, resources: {}, name: newTech.name, fileName: NOVA_DEFAULT_EQUIPMENT_FILE,
-        isMod: true
+        isMod: true,
+        // Nova minted it, so it keeps following its tech's year and name until it is saved (syncForm).
+        // #research-save-rebuilds-unedited-equipment
+        _novaNew: true,
       };
       autoCreatedEquipIds.add(`${id}_equipment`);
     }
@@ -5582,6 +5731,7 @@ document.addEventListener("DOMContentLoaded", () => {
           allEquips[newEq].id = newEq;
           allEquips[newEq].isMod = true;
           allEquips[newEq].fileName = allEquips[oldEq].fileName || NOVA_DEFAULT_EQUIPMENT_FILE;
+          allEquips[newEq]._novaNew = true; // a new id, not on disk: it follows the copy's year and name (syncForm)
           clone.enableEquipments = [newEq];
         }
       }
@@ -5642,6 +5792,20 @@ document.addEventListener("DOMContentLoaded", () => {
     candidates.forEach((f) => { if (folderHasRealTab(f) && existsInMod(f)) folders.add(f); });
     if (selectedFolder) folders.add(selectedFolder); // current value always shows, even if odd
 
+    // #research-save-folderless-tech-into-first-folder — a tech in NO folder is a real shape: the base game keeps 97 out of
+    // every research tab (AST_war_carriers_tech, mountain_tanks — granted by a focus, `allow = { always = no }`). With no
+    // option for it the select fell back to its FIRST folder, and syncForm read that back, so a save that changed nothing
+    // wrote `folder = { name = air_doctrine_folder position = { x = 0 y = 0 } }` into it, and then warned that the tech
+    // "has no grid box" — about Nova's own change. Offer the truth and select it; "" makes serializeTechnology write no
+    // folder at all, which is what the file says.
+    if (!selectedFolder) {
+      const none = document.createElement("option");
+      none.value = "";
+      none.textContent = "(no folder)";
+      none.selected = true;
+      select.appendChild(none);
+    }
+
     Array.from(folders).sort().forEach((folder) => {
       const opt = document.createElement("option");
       opt.value = folder;
@@ -5650,6 +5814,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (folder === selectedFolder) opt.selected = true;
       select.appendChild(opt);
     });
+    if (!selectedFolder) select.value = "";
   }
 
   function updateAheadOfTimePenalty(startYear) {
@@ -5674,6 +5839,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!selectedTechId) {
       editorPanel.style.display = "none";
       noSelectionPanel.style.display = "block";
+      equipShown = null;
       return;
     }
     
@@ -5681,11 +5847,14 @@ document.addEventListener("DOMContentLoaded", () => {
     noSelectionPanel.style.display = "none";
     
     const tech = allTechs.find(t => t.id === selectedTechId);
-    if (!tech) return;
+    if (!tech) { equipShown = null; return; }
     
     // Fill technology fields
     const techIdEl = document.getElementById("techId");
     techIdEl.value = tech.id;
+    // Setting the value fires no input event, so the bridge below the form still spoke of the tech shown before: its line
+    // and its Remove button (now really hidden until the country has the tech, #a-hidden-button-is-hidden) were stale.
+    if (refreshTechCountryBridge) refreshTechCountryBridge(tech.id);
     if (tech.isMod) {
       techIdEl.removeAttribute("readonly");
       techIdEl.title = "Rename updates mod files and references on save.";
@@ -5859,6 +6028,12 @@ document.addEventListener("DOMContentLoaded", () => {
       document.getElementById("equipResources").value = resStr;
     } else {
       equipSection.style.display = "none";
+    }
+    // #research-save-rebuilds-unedited-equipment — remember what the boxes now show and which entry they show, so syncForm can
+    // leave an equipment alone that nobody edited. `loaded` is undefined when the boxes hold Nova's display default above.
+    {
+      const shownEqId = hasEquipment ? tech.enableEquipments[0] : null;
+      equipShown = { techId: tech.id, eqId: shownEqId, loaded: shownEqId ? allEquips[shownEqId] : undefined, boxes: readEquipBoxes() };
     }
 
     // Toggle editable state for vanilla techs
@@ -6241,6 +6416,8 @@ document.addEventListener("DOMContentLoaded", () => {
     const tech = allTechs.find(t => t.id === selectedTechId);
     if (!tech || !tech.isMod) return;
     markTechDirty(tech.id);
+    // Asked before a rename below can change tech.id. #research-save-rebuilds-unedited-equipment
+    const shownHere = equipShown && equipShown.techId === tech.id ? equipShown : null;
 
     const techIdEl = document.getElementById("techId");
     const newId = techIdEl ? techIdEl.value.trim() : "";
@@ -6255,7 +6432,9 @@ document.addEventListener("DOMContentLoaded", () => {
         techIdEl.value = tech.id;
         return;
       }
-      renameTechIdInClient(tech.id, newId);
+      // The boxes still show the same equipment under the new id, so what updateSidebar showed still holds — or the next
+      // keystroke, and Save, would read every box as edited and rebuild the equipment. #research-save-rebuilds-unedited-equipment
+      if (renameTechIdInClient(tech.id, newId) && shownHere) shownHere.techId = newId;
       renderCanvas();
     }
 
@@ -6267,6 +6446,11 @@ document.addEventListener("DOMContentLoaded", () => {
     techAfterRename.researchCost = parseFloat(document.getElementById("techCost").value) || 1.0;
     
     const activeElId = document.activeElement ? document.activeElement.id : "";
+    // #research-save-truncates-positions — a position is a NUMBER, not a whole one. Millennium Dawn places techs on half
+    // columns (`x = @row2`, with `@row2 = -6.5`); parseInt read the box's -6.5 as -6, so a save that changed nothing moved
+    // the tech half a column and wrote `x = -6` in place of the variable — the serializer puts a token back only while the
+    // number still equals it. The year stays a whole number.
+    const coordOf = (id) => parseFloat(document.getElementById(id).value) || 0;
     if (activeElId === "techYear") {
       techAfterRename.startYear = parseInt(document.getElementById("techYear").value) || 1936;
       const newY = getCoordFromYear(techAfterRename.startYear);
@@ -6274,20 +6458,20 @@ document.addEventListener("DOMContentLoaded", () => {
       const yInput = document.getElementById("techY");
       if (yInput) yInput.value = newY;
       updateAheadOfTimePenalty(techAfterRename.startYear);
-      techAfterRename.x = parseInt(document.getElementById("techX").value) || 0;
+      techAfterRename.x = coordOf("techX");
     } else if (activeElId === "techY") {
-      techAfterRename.y = parseInt(document.getElementById("techY").value) || 0;
+      techAfterRename.y = coordOf("techY");
       const newYear = getYearFromCoord(techAfterRename.y);
       techAfterRename.startYear = newYear;
       const yearInput = document.getElementById("techYear");
       if (yearInput) yearInput.value = newYear;
       updateAheadOfTimePenalty(newYear);
-      techAfterRename.x = parseInt(document.getElementById("techX").value) || 0;
+      techAfterRename.x = coordOf("techX");
     } else {
       techAfterRename.startYear = parseInt(document.getElementById("techYear").value) || 1936;
       updateAheadOfTimePenalty(techAfterRename.startYear);
-      techAfterRename.x = parseInt(document.getElementById("techX").value) || 0;
-      techAfterRename.y = parseInt(document.getElementById("techY").value) || 0;
+      techAfterRename.x = coordOf("techX");
+      techAfterRename.y = coordOf("techY");
     }
     // A typed-in X is the authored baseline for the DLC packer too (see the drag commit) — else toggling
     // a DLC would reset it.
@@ -6347,7 +6531,13 @@ document.addEventListener("DOMContentLoaded", () => {
         nbAlert("Equipment ID must start with a letter or underscore, then use only letters, numbers, and underscores. HOI4 rejects an ID that starts with a number, which would break the equipment file.");
         return;
       }
-      techAfterRename.enableEquipments = [eqId];
+      // #research-save-truncates-enable-equipments — the box shows ONE equipment, the first, and this used to replace the
+      // whole list with it. 34 of the base game's techs unlock more than one (each small-airframe tech unlocks eight: the
+      // CAS, naval-bomber and suicide airframes and their carrier forms), and in 29 of them no other tech unlocks the rest,
+      // so any save of one, even with nothing edited, left those unlocked by no technology at all — 106 equipment in all.
+      // Replace only the entry the box shows; index 0 IS that entry, so a keystroke-by-keystroke rename stays right.
+      // Unticking still clears the list (below).
+      techAfterRename.enableEquipments = [eqId, ...(techAfterRename.enableEquipments || []).filter((id, i) => i > 0 && id !== eqId)];
       
       const resourcesObj = {};
       document.getElementById("equipResources").value.split("\n").forEach(line => {
@@ -6359,29 +6549,69 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       });
 
-      allEquips[eqId] = {
-        id: eqId,
-        year: techAfterRename.startYear,
-        archetype: document.getElementById("equipArchetype").value.trim() || "infantry_equipment",
-        // Blank = inherit from the archetype (key omitted); a typed 0 is a deliberate zero and is kept.
-        // #tech-edit-stamps-equipment-stats — buildCostIc and reliability used to be
-        // `parseFloat(box) || 0.5` / `|| 0.9`, so a blank box became a real override written into the file.
-        // They go through statOrInherit now like every other stat: blank yields undefined, and
-        // serializeEquipment skips an undefined stat outright (server.js, `if (val === undefined) return`).
-        // authoredStats is deliberately NOT forwarded — if the user typed a number it must be written even
-        // when it happens to equal the parser default, and forwarding a stale "not authored" flag would
-        // suppress exactly that.
-        buildCostIc: statOrInherit("equipCost"),
-        softAttack: statOrInherit("equipSoftAttack"),
-        hardAttack: statOrInherit("equipHardAttack"),
-        defense: statOrInherit("equipDefense"),
-        breakthrough: statOrInherit("equipBreakthrough"),
-        apAttack: statOrInherit("equipApAttack"),
-        reliability: statOrInherit("equipReliability"),
-        resources: resourcesObj,
-        name: techAfterRename.name,
-        fileName: document.getElementById("equipFile").value.trim() || NOVA_DEFAULT_EQUIPMENT_FILE
-      };
+      // #research-save-rebuilds-unedited-equipment — THE EQUIPMENT IS THE MODDER'S, NOT THE FORM'S.
+      //
+      // Every field of the tech funnels into this function, and Save calls it too, so it runs on every save. It used to
+      // REPLACE the unlocked equipment's entry with a new object holding only the boxes below. What the boxes cannot hold
+      // went with it: air_attack (the main stat of every fighter, CAS and AA — the page has no box for it), the stats the
+      // writer keys on, and the @variables. And it stamped three things the modder never typed: the tech's start_year as
+      // the equipment's year, the TECH's name as the equipment's name, and `infantry_equipment` as the archetype of an
+      // equipment that has none because it IS one (Millennium Dawn's first SAM tech unlocks sam_missile_equipment, an
+      // archetype). For an equipment the mod does not own, the boxes hold Nova's display default from updateSidebar — and
+      // that default was registered and written into zz_nova_equipment.txt: a second definition of, say, the base game's
+      // artillery, with rifle stats (what the game makes of the two was not tried).
+      //
+      // So: compare the boxes with what updateSidebar showed. Nothing edited → the entry stays exactly as it was loaded,
+      // or absent when only the display default was showing. Something edited → start from the loaded entry and change
+      // only the boxes that changed. An equipment Nova minted for this tech (no entry yet, or one marked _novaNew) is
+      // built from every box and follows the tech's year and name, as it always did; it is given `infantry_equipment`
+      // only when no layer of the game defines its id.
+      const shown = shownHere;
+      const sameEq = !!(shown && shown.eqId === eqId);
+      const prev = sameEq ? shown.loaded : allEquips[eqId];
+      const isNew = !prev || !!prev._novaNew;
+      const boxes = readEquipBoxes();
+      const changed = new Set(EQUIP_BOXES.map(([id]) => id).filter((id) => !sameEq || boxes[id] !== shown.boxes[id]));
+      if (sameEq && changed.size === 0 && !(prev && prev._novaNew)) {
+        if (shown.loaded) allEquips[eqId] = shown.loaded; else delete allEquips[eqId];
+      } else {
+        const fromBoxes = {
+          archetype: document.getElementById("equipArchetype").value.trim(),
+          // Blank = inherit from the archetype (key omitted); a typed 0 is a deliberate zero and is kept.
+          // #tech-edit-stamps-equipment-stats — buildCostIc and reliability used to be
+          // `parseFloat(box) || 0.5` / `|| 0.9`, so a blank box became a real override written into the file.
+          // They go through statOrInherit now like every other stat: blank yields undefined, and
+          // serializeEquipment skips an undefined stat outright (server.js, `if (val === undefined) return`).
+          // authoredStats is deliberately NOT forwarded — if the user typed a number it must be written even
+          // when it happens to equal the parser default, and forwarding a stale "not authored" flag would
+          // suppress exactly that. (The server rebuilds it from the file: persistTechnologySave.)
+          buildCostIc: statOrInherit("equipCost"),
+          softAttack: statOrInherit("equipSoftAttack"),
+          hardAttack: statOrInherit("equipHardAttack"),
+          defense: statOrInherit("equipDefense"),
+          breakthrough: statOrInherit("equipBreakthrough"),
+          apAttack: statOrInherit("equipApAttack"),
+          reliability: statOrInherit("equipReliability"),
+          resources: resourcesObj,
+          fileName: document.getElementById("equipFile").value.trim() || NOVA_DEFAULT_EQUIPMENT_FILE,
+        };
+        const next = prev ? { ...prev } : {};
+        next.id = eqId;
+        delete next.authoredStats;
+        if (next.statsAll && typeof next.statsAll === "object") {
+          next.statsAll = Object.fromEntries(Object.entries(next.statsAll).filter(([k]) => !EQUIP_BOX_STAT_KEYS.has(k)));
+        }
+        for (const [boxId, field] of EQUIP_BOXES) {
+          if (isNew || changed.has(boxId)) next[field] = fromBoxes[field];
+        }
+        if (isNew) {
+          next.year = techAfterRename.startYear;
+          next.name = techAfterRename.name;
+          next.archetype = fromBoxes.archetype || (catalogueEquipIds.has(eqId) ? "" : "infantry_equipment");
+          next._novaNew = true;
+        }
+        allEquips[eqId] = next;
+      }
     } else {
       techAfterRename.enableEquipments = [];
     }
@@ -6552,6 +6782,47 @@ document.addEventListener("DOMContentLoaded", () => {
   let pendingDeletions = [];   // [{techId, techFile, equipId, equipFile}] — applied on next save
   let deletedUndoStack = [];   // [{tech, index, refEdits, wasResearched, pending}]
 
+  // ⛔ #a-mod-switch-carries-the-open-item-into-the-next-mod — WHAT SAVE SENDS IS NOT RELOADED WITH THE TREE.
+  //
+  // loadCatalog re-reads the technologies from disk and resets `dirty` and the undo history, and nothing else. The
+  // queue below survived it: the techs Save rewrites, the deletions it applies, the new techs it gives a gridbox, and
+  // whether it rewrites the country's starting techs. So a reload the user had agreed to as "discard" still wrote
+  // what was discarded — measured: a deletion queued in one mod, then a switch to another and Save Changes there,
+  // deleted the second mod's own technology of the same name.
+  //
+  // The techs the tree reloads: on any discard, a country switch included. The undo history goes too — every step
+  // in it carries the queue, so Ctrl+Z pressed before the reload lands would have put it all back.
+  function forgetTechEdits() {
+    pendingDeletions = [];
+    deletedUndoStack = [];
+    dirtyTechIds = new Set();
+    newlyCreatedTechIds = new Set();
+    countryTechsDirty = false;
+    histReset();
+  }
+  // …and, leaving the mod, everything else staged for it: the year design to push into its research screen, the
+  // section-label fonts and texts, and which equipment Nova minted (only those may be renamed with their tech).
+  // The selection goes as well: Save rewrites the selected technology, and a tech of the same id in the next mod is
+  // not the one that was picked.
+  function forgetEditsOfTheModLeft() {
+    yearsDirty = false;
+    guiLabelFontPending = {};
+    guiLabelTextPending = {};
+    autoCreatedEquipIds.clear();
+    selectedTechId = null;
+    clearTreeOfTheModLeft();
+    forgetTechEdits(); // last: its history reset snapshots the emptied queue
+  }
+  // …and the tree itself. The next mod's takes seconds to arrive on a big mod, and until it did the canvas and the tech search
+  // still held this one's: a technology opened there and edited went out with the next mod's Save Changes, into the next mod's
+  // file of the same name. The form went on showing the last tech picked with nothing selected, so what was typed into it went
+  // nowhere. Nothing of it stays to open, and Save Changes waits for the next tree (treeLoadedFor).
+  function clearTreeOfTheModLeft() {
+    allTechs = [];
+    treeLoadedFor = null;
+    try { renderCanvas(); updateSidebar(); } catch (_) { /* the next tree's load draws the page again */ }
+  }
+
   function undoLastDelete() {
     const entry = deletedUndoStack.pop();
     if (!entry) return;
@@ -6679,6 +6950,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Save changes
   const saveAllBtn = document.getElementById("saveAllBtn");
+  // True while Save Changes is writing; the mod switch waits for it (see initModSelector).
+  let researchSaveInFlight = false;
   async function saveAllChanges() {
     syncForm();
     const activeRoot = getModPath();
@@ -6686,7 +6959,7 @@ document.addEventListener("DOMContentLoaded", () => {
       nbAlert("Select an active mod folder first.");
       return false;
     }
-    
+
     const modSelector = document.getElementById("headerModSelector");
     const selectedOptionText = modSelector && modSelector.options[modSelector.selectedIndex] ? modSelector.options[modSelector.selectedIndex].text : "";
     // ⛔ THE LOAD-BEARING ONE. Keyed on the mod's NAME, this refused every research edit in any mod called
@@ -6700,12 +6973,20 @@ document.addEventListener("DOMContentLoaded", () => {
       nbAlert("Cannot save changes while 'Vanilla Game Files' is selected. Please select or create a custom mod first.");
       return false;
     }
-    
+    // ⛔ #a-mod-switch-carries-the-open-item-into-the-next-mod — everything sent below (the technologies, the equipment, the
+    // tabs) is read from the tree on screen, so that tree has to be the selected mod's. From a mod switch until the next mod's
+    // tree is drawn it is not: a technology edited in the tree being left went into the next mod's file of the same name.
+    if (treeLoadedFor !== activeRoot) {
+      nbAlert(`Research is still loading the research tree of ${selectedOptionText || "the mod you picked"}. Save Changes once it is shown. Nothing was saved.`);
+      return false;
+    }
+
     if (saveAllBtn) {
       saveAllBtn.disabled = true;
       saveAllBtn.textContent = "Saving...";
     }
-    
+    researchSaveInFlight = true;
+
     try {
       // Save ONLY the techs the user created/edited, plus the prerequisite-parents of those techs
       // (so their path/leads_to_tech lines get rewritten correctly). Every other mod tech is left
@@ -6852,6 +7133,7 @@ document.addEventListener("DOMContentLoaded", () => {
       nbAlert("Failed to save research tree: " + err.message);
       return false;
     } finally {
+      researchSaveInFlight = false;
       if (saveAllBtn) {
         saveAllBtn.disabled = false;
         saveAllBtn.textContent = "Save Changes";
@@ -7131,6 +7413,34 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  // What Fix Tech Icons says about its answer. #a-lowercased-tech-icon-is-never-registered — every tech it left out is
+  // counted under its reason, so a click that registered nothing no longer answers "Pick a picture on a tech first" to
+  // a modder who just uploaded one.
+  //
+  // #a-tech-without-a-picture-is-not-its-own-picture — and a tech that was never given a picture (skippedNoPicture: the
+  // form stored its own GFX_<id>_medium and no file declares that sprite) is said to have none. On its own it gets the
+  // "Pick a picture on a tech first" guidance, as before; beside a registered or a skipped picture, a line of its own.
+  function fixTechIconsMessage(data) {
+    const d = data || {};
+    const n = (k) => Math.max(0, Number(d[k]) || 0);
+    const techs = (k) => `${k} tech${k === 1 ? "" : "s"}`;
+    const done = n("registered"), lost = n("skippedUnresolved"), own = n("skippedOwn"), bare = n("skippedNoPicture");
+    if (d.foreignFile) {
+      return "Nothing was registered.\n\nYour mod already has an interface/nova_tech_icons.gfx that Nova didn't write, so Nova left it as it is.";
+    }
+    const notes = [];
+    if (lost) notes.push(`Skipped ${techs(lost)} whose picture Nova couldn't find a texture for.`);
+    if (own) notes.push(`Skipped ${techs(own)} that already ${own === 1 ? "has its" : "have their"} own picture under GFX_<id>_medium, the name the game looks up, so there was nothing to add.`);
+    if (!done && !notes.length) {
+      return "No tech icons to register yet.\n\nPick a picture on a tech first (then it appears in-game). Techs without a chosen picture keep the default placeholder.";
+    }
+    if (bare) notes.push(`${techs(bare)} ${bare === 1 ? "has" : "have"} no picture yet, so ${bare === 1 ? "it keeps" : "they keep"} the default placeholder.`);
+    if (done > 0) {
+      return [`Registered icons for ${techs(done)}.\n\nLaunch the mod — those techs now show their picture instead of the placeholder.`, ...notes].join("\n\n");
+    }
+    return ["No tech icons were registered.", ...notes].join("\n\n");
+  }
+
   // "Fix Tech Icons": register GFX_<tech>_medium sprites for techs you've given a picture, so they
   // show their icon in-game instead of the green-circle placeholder. (Saving techs also does this.)
   const fixIconsBtn = document.getElementById("fixIconsBtn");
@@ -7148,11 +7458,7 @@ document.addEventListener("DOMContentLoaded", () => {
         });
         const data = await resp.json();
         if (!resp.ok || data.error) throw new Error(data.error || "Request failed");
-        if (data.registered > 0) {
-          nbAlert(`Registered icons for ${data.registered} tech${data.registered === 1 ? "" : "s"}.\n\nLaunch the mod — those techs now show their picture instead of the placeholder.`);
-        } else {
-          nbAlert("No tech icons to register yet.\n\nPick a picture on a tech first (then it appears in-game). Techs without a chosen picture keep the default placeholder.");
-        }
+        nbAlert(fixTechIconsMessage(data));
       } catch (err) {
         nbAlert("Couldn't register tech icons: " + err.message);
       } finally {
@@ -7274,6 +7580,9 @@ The JSON object must have this exact structure:
     techIconUpload.addEventListener("change", async (e) => {
       if (!e.target.files || e.target.files.length === 0) return;
       const file = e.target.files[0];
+      // #event-picture-repick-does-nothing — clear the input's value so picking the SAME file again still fires a change
+      // event, as the Decisions page does (public/decisions.js); without it a retry with the same picture sent nothing.
+      const resetPicker = () => { try { e.target.value = ""; } catch (_) {} };
       const formData = new FormData();
       formData.append("image", file);
       
@@ -7308,8 +7617,10 @@ The JSON object must have this exact structure:
         const upT = allTechs.find((x) => x.id === selectedTechId);
         if (upT) upT.iconUrl = `/api/icon-image?key=${encodeURIComponent(data.spriteName)}&modPath=${encodeURIComponent(getModPath())}&_t=${Date.now()}`;
         renderCanvas();
+        resetPicker();
       } catch (err) {
         preview.innerHTML = `<span style="font-size: 10px; color: #da3633;">Error</span>`;
+        resetPicker(); // …especially after a failure, so the same file can simply be tried again
         nbAlert("Upload failed: " + err.message);
       }
     });
@@ -7532,6 +7843,7 @@ The JSON object must have this exact structure:
         if (!iconFile && !ct && !newName) { nbAlert("Type a name, or pick a new icon, to change this tab."); return; }
         const origLabel = confirmCustomTabBtn.textContent;
         confirmCustomTabBtn.disabled = true; confirmCustomTabBtn.textContent = "Saving…";
+        let copiedGui = false; // #an-icon-edit-copies-the-research-screen
         try {
           let tabDdsPath = "";
           if (iconFile) {
@@ -7597,6 +7909,7 @@ The JSON object must have this exact structure:
             });
             const data = await res.json();
             if (!res.ok || data.error) throw new Error(data.error || "Failed to update the tab.");
+            copiedGui = !!data.copiedGui;
             // Only the icon map needs re-reading, and only when an icon actually changed.
             if (tabDdsPath) await loadFolderTabs();
           }
@@ -7611,7 +7924,8 @@ The JSON object must have this exact structure:
           renderTabs(); renderCanvas();
           // Say what actually reached the mod, so a rename does not look like an editor-only change.
           const wrote = [nameChanged && "name", ledgerChanged && "research ledger", tabDdsPath && "icon"].filter(Boolean);
-          nbAlert(`Tab saved.${wrote.length ? ` The ${wrote.join(", ")} ${wrote.length === 1 ? "was" : "were"} written to your mod — reload it in-game to see the change there too.` : ""}`);
+          nbAlert(`Tab saved.${wrote.length ? ` The ${wrote.join(", ")} ${wrote.length === 1 ? "was" : "were"} written to your mod — reload it in-game to see the change there too.` : ""}` +
+            (copiedGui ? ` ${RESEARCH_SCREEN_COPIED_NOTE}` : ""));
         } catch (err) {
           nbAlert(err.message || String(err));
         } finally {
@@ -7642,6 +7956,43 @@ The JSON object must have this exact structure:
       const key = `custom_tab_${slug}_${Date.now()}`;
       const folder = `${slug}_folder`;
       const modPath = getModPath();
+      // ⛔ #create-tab-takes-over-a-base-tab — + Custom Tab makes a NEW tab. A name whose folder the game's layers already declare
+      // ("Naval" is vanilla's naval_folder) rewrote that folder's definition with this dialog's ledger and redrew its techs with
+      // another tab's template. Changing an existing tab is Edit Tab's job, so say so before anything is uploaded or written.
+      if ((Array.isArray(guiAllFolders) && guiAllFolders.includes(folder)) || customTabs.some((t) => t.folder === folder && !t.discovered)) {
+        // ⛔ #a-taken-tab-name-the-page-does-not-draw — Edit Tab changes only a tab on the strip, and the strip (renderTabs) draws none
+        // for a declared folder the DLC filter hides, a doctrine folder, or one with no technologies in this mod. "Armour" (vanilla's
+        // armour_folder, hidden while No Step Back is on, whose Armour tab is nsb_armour_folder) was told to "select it and use
+        // ✎ Edit Tab". Such a folder is refused with the reason the page shows no tab for it, and what the modder can do instead.
+        const drawn = gameFolderTabs.length
+          ? gameFolderTabs.some((t) => t.folder === folder)
+            || customTabs.some((t) => t.folder === folder && !(guiAllFolders.includes(folder) && !folderPassesDlc(folder)))
+          : customTabs.some((t) => t.folder === folder);
+        // The reasons that hold whichever DLCs are ticked come first, so the DLC advice is given only where ticking them would bring
+        // the tab back: vanilla's special_forces_doctrine_folder is DLC-gated AND a doctrine folder, which no DLC set draws. A doctrine
+        // folder is named as one even with no technologies (vanilla's land_doctrine_folder has none since doctrines left the tree),
+        // since adding a technology would not draw it either.
+        const hasTechs = allTechs.some((t) => !t.isSubTech && t.folder === folder);
+        const doctrine = !!(guiFolderAvailability[folder] || {}).doctrine;
+        const dlcHidden = hasTechs && !doctrine && !folderPassesDlc(folder);
+        const why = doctrine ? "it holds doctrines, which this page does not show as a research tab"
+          : !hasTechs ? "it has no technologies in this mod"
+          : dlcHidden ? "the DLCs ticked under 🎮 DLCs hide it" : "";
+        let title = "That tab already exists", msg;
+        if (drawn || !why) {
+          msg = `This mod already has a research tab with the folder “${folder}” (“${gameFolderName(folder)}”), so a new one was not made. ` +
+            `To change that tab's icon, name or ledger, select it and use ✎ Edit Tab — or give the new tab another name.`;
+        } else {
+          title = "That name is taken";
+          msg = `The game already declares a research folder “${folder}” (“${gameFolderName(folder)}”), so a new tab of that name was not made. ` +
+            `This page draws no tab for it: ${why}. ` +
+            (dlcHidden ? "Change the DLCs ticked under 🎮 DLCs to see that tab and change it with ✎ Edit Tab, or give the new tab another name."
+              : "Please give the new tab another name.");
+        }
+        if (window.showNovaInfoModal) window.showNovaInfoModal(title, msg, "customTabNameInput");
+        else nbAlert(msg);
+        return;
+      }
 
       const origLabel = confirmCustomTabBtn.textContent;
       confirmCustomTabBtn.disabled = true;
@@ -7667,10 +8018,12 @@ The JSON object must have this exact structure:
         const res = await fetch("/api/research/create-custom-folder", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ folderKey: folder, ledger, tabDdsPath, modPath, name }),
+          body: JSON.stringify({ folderKey: folder, ledger, tabDdsPath, modPath, name, create: true }),
         });
         const data = await res.json();
         if (!res.ok || data.error) throw new Error(data.error || "Failed to create the research tab.");
+        // #a-deleted-tab-stays-taken — a new infantry_folder (a mod whose layers have none) is where Delete Tab moves technologies now.
+        if (typeof data.rehomeFolder === "string") guiRehomeFolder = data.rehomeFolder;
 
         // 3. Only now reflect it in the editor (so a failed scaffold never shows a phantom tab).
         customTabs.push({ name, key, folder, layout, ledger });
@@ -7683,8 +8036,10 @@ The JSON object must have this exact structure:
         renderTabs();
         renderCanvas();
         updateSidebar();
-        if (window.showNovaInfoModal) window.showNovaInfoModal("Tab created", `Research tab “${name}” created. Load your mod and open the research tree in-game to see it — add techs to this tab here in the editor.`);
-        else nbAlert(`Research tab "${name}" created.`);
+        // ⛔ #an-icon-edit-copies-the-research-screen — say so when the mod was given its own research screen, as the tab reorder does.
+        const copiedNote = data.copiedGui ? ` ${RESEARCH_SCREEN_COPIED_NOTE}` : "";
+        if (window.showNovaInfoModal) window.showNovaInfoModal("Tab created", `Research tab “${name}” created. Load your mod and open the research tree in-game to see it — add techs to this tab here in the editor.${copiedNote}`);
+        else nbAlert(`Research tab "${name}" created.${copiedNote}`);
       } catch (err) {
         if (window.showNovaInfoModal) window.showNovaInfoModal("Couldn’t create the tab", err.message || String(err));
         else nbAlert(err.message || String(err));
@@ -8187,25 +8542,38 @@ The JSON object must have this exact structure:
     function techId() { return (techIdEl.value || "").trim(); }
     function setStatus(msg, color) { status.textContent = msg; status.style.color = color || "#8b949e"; }
 
+    // #a-hidden-button-is-hidden — Remove used to be on screen whatever this said, because styles.css's !important rule
+    // beat its display:none. Now that it really hides, it shows only after a check says the country has the tech, so the
+    // check must run whenever the country or the tech changes: when the picker fills (the browser picks its first country
+    // without a change event) and when the sidebar shows another tech (refreshTechCountryBridge), not only on input here.
+    // The newest check wins, and a click's own answer is not overwritten by a check that was already on its way.
+    let statusGen = 0;
+    let statusFor = null; // the tech the line and the button speak of
     if (window.NovaCountryPicker) {
-      window.NovaCountryPicker.populate(sel, { modPath: getModPath(), all: true }).catch(() => {});
+      window.NovaCountryPicker.populate(sel, { modPath: getModPath(), all: true }).then(() => refreshStatus()).catch(() => {});
     }
 
     async function refreshStatus() {
       const tag = sel.value, t = techId();
+      const gen = ++statusGen;
+      statusFor = t;
       if (!tag || !t) { setStatus(""); revokeBtn.style.display = "none"; return; }
       try {
         const r = await fetch(`/api/technologies/country-tech-status?tag=${encodeURIComponent(tag)}&techId=${encodeURIComponent(t)}&modPath=${encodeURIComponent(getModPath())}`);
         const d = await r.json();
+        if (gen !== statusGen) return;
         if (d.active) { setStatus(`✓ ${tag} starts with this tech.`, "#2ea043"); revokeBtn.style.display = ""; }
         else { setStatus(""); revokeBtn.style.display = "none"; }
-      } catch (_e) { setStatus(""); revokeBtn.style.display = "none"; }
+      } catch (_e) { if (gen === statusGen) { setStatus(""); revokeBtn.style.display = "none"; } }
     }
+    refreshTechCountryBridge = (id) => { if (id !== statusFor) refreshStatus(); };
 
     async function setGranted(active) {
       const tag = sel.value, t = techId();
       if (!t) { setStatus("⛔ Set a Tech ID above first.", "#f85149"); return; }
       if (!tag) { setStatus("⛔ Pick a country.", "#f85149"); return; }
+      ++statusGen; // a check still on its way must not overwrite this click's answer
+      statusFor = t;
       setStatus(active ? `Adding ${t} to ${tag}…` : `Removing ${t} from ${tag}…`);
       try {
         const r = await fetch("/api/technologies/set-country-tech", {
@@ -8222,6 +8590,14 @@ The JSON object must have this exact structure:
         if (d.note) {
           setStatus(d.note, "#d29922");
           try { nbAlert(d.note, "Nothing was changed"); } catch (_) {}
+          return;
+        }
+        // #remove-tech-copies-the-base-file — the server wrote nothing, because there was nothing to do: the country does not
+        // start with the tech (a remove), or already does (an add). Say that, not "✓ Removed", and leave the page's own idea
+        // of the country's techs alone.
+        if (d.noop) {
+          setStatus(active ? `${tag} already starts with "${t}" researched — nothing to add.` : `${tag} does not start with "${t}" — nothing to remove.`, "#d29922");
+          revokeBtn.style.display = active ? "" : "none";
           return;
         }
         setStatus(active ? `✓ ${tag} now starts with "${t}" researched.` : `✓ Removed "${t}" from ${tag}.`, "#2ea043");

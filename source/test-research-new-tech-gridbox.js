@@ -63,8 +63,11 @@ ok(!/folder\.position|position\s*=\s*\{\s*x\s*=\s*\$\{t\.x\}/.test(fn), "it neve
 // verified on a throwaway copy with no interface/ directory: the tech still vanished on reload.
 ok(/if \(fs\.existsSync\(modGuiPath\)\) \{[\s\S]{0,200}?\} else \{/.test(fn),
   "a missing mod gui is handled rather than bailed on");
-ok(/resolveDependencyRootsForAssets\(modRoot\), gameRoot/.test(fn),
-  "the base gui is taken from the dependency mod first, then the game");
+// #an-addon-of-an-addon-reads-the-mod-under-it — this matched the folder pick's `[...resolveDependencyRootsForAssets(modRoot),
+// gameRootForPick]`, which read only the names the descriptor lists. The pick and the copy both read baseGuiSourceRoots now: the
+// mods under this one that the game loads, highest priority first, then the game.
+ok((fn.match(/baseGuiSourceRoots\(modRoot, gameRoot\w*\)/g) || []).length >= 2 && !/resolveDependencyRootsForAssets\(modRoot\)/.test(fn),
+  "the base gui is taken from the mods under this one first, then the game, for the folder pick and the copy alike");
 // The gui filename is chosen at runtime now — a doctrine folder lives in countrydoctrinetreeview.gui, not
 // countrytechtreeview.gui (#doctrine-folder-no-gridbox) — so the reason names whichever file was needed.
 // The behaviour this pins is unchanged: decline, do not throw.

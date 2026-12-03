@@ -142,6 +142,10 @@
     var openFolders = null; // Set of expanded file names in the sidebar list
     var d = null;
     var _pvIcon = "\u0000"; // last icon resolved into the preview (sentinel so first sync always resolves)
+    // ⛔ #a-mod-switch-carries-the-open-item-into-the-next-mod — which company load, which list and which mod's
+    // catalogues are the current ones. A fetch answered after a newer one started (or after the mod changed) is
+    // dropped rather than drawn over what the editor holds now.
+    var loadSeq = 0, listSeq = 0, modGen = 0;
 
     // render() returning is not the form being finished: wire() leaves a catalog fetch in flight that
     // still has to write the "Available to" tag. Re-baseline when THAT lands too, or the write lands
@@ -161,19 +165,27 @@
     }
 
     function loadCatalog() {
+      var g = modGen;
       fetch("/api/mio/categories?modPath=" + encodeURIComponent(getModPath())).then(function (r) { return r.json(); }).then(function (j) {
+        if (g !== modGen) return; // answered for the mod that was left
         cats = { equipment: (j && j.equipment) || [], research: (j && j.research) || [] };
       }).catch(function () {});
     }
     function loadTraits(cb) {
       if (traitsCache) { cb(traitsCache); return; }
+      var g = modGen;
       fetch("/api/mio/traits?modPath=" + encodeURIComponent(getModPath())).then(function (r) { return r.json(); }).then(function (j) {
-        traitsCache = (j && j.traits) || []; cb(traitsCache);
+        var list = (j && j.traits) || [];
+        if (g === modGen) traitsCache = list;
+        cb(list);
       }).catch(function () { cb([]); });
     }
     function loadFiles(cb) {
+      var g = modGen;
       fetch("/api/mio/files?modPath=" + encodeURIComponent(getModPath())).then(function (r) { return r.json(); }).then(function (j) {
-        filesCache = (j && j.files) || ["nova_mio.txt"]; cb(filesCache);
+        var list = (j && j.files) || ["nova_mio.txt"];
+        if (g === modGen) filesCache = list;
+        cb(list);
       }).catch(function () { cb(["nova_mio.txt"]); });
     }
     function iconUrl(key) { return "/api/icon-image?key=" + encodeURIComponent(key) + "&modPath=" + encodeURIComponent(getModPath()); }
@@ -189,7 +201,9 @@
       if (directTexture) { applyIcon("/api/buildings/icon-file?path=" + encodeURIComponent(directTexture)); return; }
       var tok = pictureToken();
       if (!tok) { var a = el("mioPicPreview"); if (a) a.textContent = "Icon"; _pvIcon = d.icon; return; }
+      var g = modGen, forDraft = d;
       fetch("/api/ideas/sprite-url?key=GFX_idea_" + encodeURIComponent(tok) + "&modPath=" + encodeURIComponent(getModPath())).then(function (r) { return r.json(); }).then(function (j) {
+        if (g !== modGen || d !== forDraft) return; // resolved for a company (or a mod) the editor no longer holds
         applyIcon((j && j.url) || "/api/vanilla-ui?rel=gfx/interface/ideas/idea_unknown.dds");
       }).catch(function () {});
     }
@@ -395,7 +409,9 @@
       confirmReplace("Switch company", function () { loadCompanyNow(id); });
     }
     function loadCompanyNow(id) {
+      var my = ++loadSeq;
       fetch("/api/mio/detail?id=" + encodeURIComponent(id) + "&modPath=" + encodeURIComponent(getModPath())).then(function (r) { return r.json(); }).then(function (j) {
+        if (my !== loadSeq) return; // a newer load, or a mod switch, owns the form now
         if (!j || !j.ok) { nb((j && j.error) || "Couldn't load that company."); return; }
         d = { companyType: inferType(j.equipmentType, j.id + " " + (j.name || "")), id: j.id, loadedId: j.id, name: j.name || j.id, desc: j.desc || "", allowedTag: j.allowedTag || "", icon: j.icon || "", file: j.file || "nova_mio.txt",
           eq: (j.equipmentType || []).slice(), tech: (j.researchCategories || []).slice(), eqPending: "", techPending: "", include: (j.include || []).slice(),
@@ -414,7 +430,7 @@
         settleForm();
         settleForm();
         var s = el("mioStatus"); if (s) { s.style.color = "#58a6ff"; s.textContent = "✎ Editing “" + j.id + "” (from " + j.file + ") — change anything and Save."; }
-      }).catch(function (e) { nb("Load failed: " + (e.message || e)); });
+      }).catch(function (e) { if (my === loadSeq) nb("Load failed: " + (e.message || e)); });
     }
 
     // ── render ──────────────────────────────────────────────────────────────────────────────────────────────────
@@ -454,7 +470,9 @@
         + '</div>';
     }
     function secAi(kind) { return '<button type="button" class="ai-field-assist-btn mio-sec-ai" data-kind="' + kind + '" style="' + AI_BTN_STYLE + '">✨ AI</button>'; }
-    function render() {
+    // noPreview: draw the form only. The live preview is a card the host page shares with its own maker, so it is
+    // left alone while this editor is not the one on screen.
+    function render(noPreview) {
       if (!d) d = freshDraft();
       var chip = function (val, kind, i) { return '<span class="mio-chip">' + esc(val) + '<button type="button" class="mio-chip-x" data-kind="' + kind + '" data-i="' + i + '" title="Remove">×</button></span>'; };
       var bonusRow = function (row, path2, i) {
@@ -526,7 +544,7 @@
         '</div>';
       wire();
       attachAi();
-      syncPreview();
+      if (!noPreview) syncPreview();
     }
 
     // Description gets the shared ✨ AI, mounted INLINE-RIGHT of the "Description" caption (item 9). Name excluded by
@@ -559,7 +577,9 @@
       if (allowedSel) allowedSel.addEventListener("change", function () { d.allowedTag = allowedSel.value; });
       // picture
       if (el("mioPicUploadBtn")) el("mioPicUploadBtn").addEventListener("click", function () { el("mioPicUpload").click(); });
-      if (el("mioPicUpload")) el("mioPicUpload").addEventListener("change", function (e) { if (e.target.files && e.target.files[0]) doUpload(e.target.files[0]); });
+      // #event-picture-repick-does-nothing — the value cleared once the file is taken, so the SAME picture picked again (a retry,
+      // or the next company's icon) still fires a change; the editor is not redrawn after an upload, so this input stays.
+      if (el("mioPicUpload")) el("mioPicUpload").addEventListener("change", function (e) { var f = e.target.files && e.target.files[0]; try { e.target.value = ""; } catch (_) {} if (f) doUpload(f); });
       if (el("mioPicBrowseBtn")) el("mioPicBrowseBtn").addEventListener("click", openIconGridPicker);
       // file dropdown
       if (el("mioFileDrop")) el("mioFileDrop").addEventListener("click", openFilePicker);
@@ -667,13 +687,15 @@
       fetch("/api/mio", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).then(function (r) { return r.json(); }).then(function (r) {
         if (r && r.ok) {
           var fb = r.ideaFallback && r.ideaFallback.ok ? " + no-AAT idea fallback" : "";
+          // #mio-save-rebuilds-designer-twin — say why the twin was not written, rather than nothing.
+          var fbSkip = r.ideaFallback && r.ideaFallback.skipped && r.ideaFallback.reason ? " " + r.ideaFallback.reason : "";
           // #mio-rename-clones — re-anchor to what was just written. Without this a SECOND rename in the same
           // session would still name the ORIGINAL id as its previous, so the first rename's block would be
           // removed again (a no-op) and the intermediate one left behind — the same defect the Characters
           // maker has, found separately by this hunt.
           d.loadedId = r.id;
           var rn = r.renamedFrom ? " (renamed from “" + r.renamedFrom + "”)" : "";
-          if (st) { st.style.color = "#3fb950"; st.textContent = "✓ Saved “" + r.id + "” → " + r.file + fb + rn + "."; }
+          if (st) { st.style.color = "#3fb950"; st.textContent = "✓ Saved “" + r.id + "” → " + r.file + fb + rn + "." + fbSkip; }
           filesCache = null; renderList(); onSaved(r.id);
         } else if (st) { st.style.color = "#f85149"; st.textContent = (r && r.error) || "Save failed."; }
         if (btn) btn.disabled = false;
@@ -685,7 +707,9 @@
     var CHEV_SVG = '<svg class="folder-chevron-svg" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:middle;"><polyline points="9 18 15 12 9 6"></polyline></svg>';
     function renderList() {
       if (!listHost) return;
+      var my = ++listSeq;
       fetch("/api/mio?modPath=" + encodeURIComponent(getModPath())).then(function (r) { return r.json(); }).then(function (j) {
+        if (my !== listSeq) return; // a newer list (the mod switched to, most often) is the one to show
         if (!j || !j.ok) { listHost.innerHTML = '<div class="mio-hint" style="padding:8px;">Couldn\'t load companies. <button type="button" id="mioListRetry" class="mio-add">↻ Retry</button></div>'; var rb = el("mioListRetry"); if (rb) rb.addEventListener("click", renderList); return; }
         var mios = j.mios || [];
         if (!mios.length) { listHost.innerHTML = '<div class="mio-hint" style="padding:8px;">No companies yet — fill the form and 💾 Save.</div>'; return; }
@@ -709,7 +733,7 @@
           listHost.querySelectorAll(".decision-item.active").forEach(function (x) { x.classList.remove("active"); });
           row.classList.add("active"); loadCompany(row.dataset.id);
         }); });
-      }).catch(function () { if (listHost) listHost.innerHTML = '<div class="mio-hint" style="padding:8px;">Couldn\'t load companies.</div>'; });
+      }).catch(function () { if (my === listSeq && listHost) listHost.innerHTML = '<div class="mio-hint" style="padding:8px;">Couldn\'t load companies.</div>'; });
     }
 
     this.mount = function () { d = freshDraft(); _pvIcon = "\u0000"; loadCatalog(); loadTraits(function () {}); render(); renderList(); };
@@ -719,10 +743,28 @@
     // and costs nothing when the watcher is already clean.)
     this.newCompany = function () {
       confirmReplace("Start a new one", function () {
+        loadSeq++; // a company still loading must not land over the blank
         d = freshDraft(); _pvIcon = "\u0000"; render(); renderList();
         onFormReplaced();
         if (el("mioId")) el("mioId").focus();
       });
+    };
+    // ⛔ #a-mod-switch-carries-the-open-item-into-the-next-mod — the host calls this when the working mod changes.
+    // The company that was open belongs to the mod being left: kept, its Save wrote it into the new mod as a rename
+    // of a company that mod never had (`previousId`), into the file it had come from. So the form goes back to a
+    // blank company, which Save refuses until it is given an id, and everything read for the old mod goes with it:
+    // its equipment and research categories, its traits, its files, which of its folders were open. The list is
+    // the host's to reload (it shares the sidebar), so it is not redrawn here; a list still loading is dropped.
+    this.resetForModSwitch = function (o) {
+      loadSeq++; listSeq++; modGen++;
+      cats = { equipment: [], research: [] };
+      traitsCache = null; filesCache = null; openFolders = null;
+      d = freshDraft(); _pvIcon = "\u0000";
+      loadCatalog();
+      render(!!(o && o.preview === false));
+      var s = el("mioStatus"); if (s) { s.style.color = "#8b949e"; s.textContent = "Pick a company from the list, or create a new one."; }
+      onFormReplaced();
+      settleForm();
     };
     this.refreshList = renderList;
   }

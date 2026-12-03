@@ -187,16 +187,17 @@
 //     which getModReplacePaths does not read, so both lists are empty there (2026-11-19);
 //   • the rest of RULE 2's replace_path variant: that it offers no auto-fix, and a base game's characters, which
 //     no layer fixture defines (test-mod-health-does-not-resolve-against-unloaded-content.js holds both); and
-//     its wording, which tells a sibling whose own descriptor declares no replace_path that "this mod's
-//     descriptor declares a replace_path" (seen 2026-11-13 in the fourth fixture; Mod Health's text, not
-//     changed here).
+//     its wording, which told a sibling whose own descriptor declares no replace_path that "this mod's
+//     descriptor declares a replace_path" (seen 2026-11-13 in the fourth fixture). It now says whose line it
+//     is (#a-replace-path-is-named-by-the-descriptor-that-declares-it, LB-3, 2026-12-02), and
+//     test-mod-health-does-not-resolve-against-unloaded-content.js holds that.
 "use strict";
 
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const {
-  buildModIndex, extractRefs, isHoi4GameFolder, BROKEN_REFERENCE_SKIPPED_CONTEXTS, BROKEN_REFERENCE_ALSO_RESOLVES,
+  buildModIndex, extractRefs, isHoi4GameFolder, BROKEN_REFERENCE_SKIPPED_CONTEXTS, BROKEN_REFERENCE_ALSO_RESOLVES, entityKind,
 } = require("./mod-index.js");
 
 let checks = 0, skips = 0;
@@ -241,6 +242,8 @@ const PINNED_ALSO_RESOLVES = new Map([
 // It reads RULE 2's two constants from mod-index.js rather than restating them, so it cannot disagree with the
 // rule about them — and so it cannot see them change: a context added to the skip list leaves the rule and this
 // classifier agreeing on less. The pins above catch that. This catches the rule misjudging what it does judge.
+// It names a reference's host the way a row does, by mod-index.js's entityKind: a character is indexed as an idea,
+// and its row calls it a character (#a-character-is-not-an-idea). The MISSING pin below holds that one by value.
 function classifyRefs(entities) {
   const exact = new Map(), lower = new Map();
   for (const e of entities) {
@@ -255,7 +258,7 @@ function classifyRefs(entities) {
       if (BROKEN_REFERENCE_SKIPPED_CONTEXTS.has(r.context)) continue;
       if (has(exact, r.type, r.id)) continue;
       const lo = String(r.id).toLowerCase();
-      const ref = { entityType: e.type, entityId: e.id, file: e.file, context: r.context, type: r.type, id: r.id };
+      const ref = { entityType: entityKind(e), entityId: e.id, file: e.file, context: r.context, type: r.type, id: r.id };
       if (has(lower, r.type, lo)) { out.caseOnly.push(ref); continue; }
       if ((BROKEN_REFERENCE_ALSO_RESOLVES.get(r.type) || []).some((t) => has(lower, t, lo))) continue;
       const definedAs = [...lower.keys()].filter((t) => lower.get(t).has(lo));
@@ -677,7 +680,7 @@ try {
   const key = (entityType, entityId, context, id) => entityType + " " + entityId + " | " + context + " = " + id;
   const firedC = new Map(pC.map((p) => [key(p.entityType, p.entityId, p.refContext, p.refId), p]));
   const readC = new Set();
-  for (const e of idxC.entities) for (const r of e.refs || []) readC.add(key(e.type, e.id, r.context, r.id));
+  for (const e of idxC.entities) for (const r of e.refs || []) readC.add(key(entityKind(e), e.id, r.context, r.id));
   const why = (k) => k + (readC.has(k) ? "  (read, not reported as expected)" : "  (never read by the extractor)");
   const firesMissing = (x) => { const p = firedC.get(key(...x)); return !!p && !p.message.includes("there IS a "); };
 
@@ -775,7 +778,7 @@ try {
   // here quiet.
   const MISSING = [
     ["idea", "MOD_own_idea", "country_event", "mod_news.405"],
-    ["idea", "MOD_own_character", "country_event", "mod_news.410"],
+    ["character", "MOD_own_character", "country_event", "mod_news.410"], // indexed as an idea, named as what it is
     ["focus", "MOD_second_focus", "focus_link", "MOD_missing_prerequisite_focus"],
     ["focus", "MOD_second_focus", "focus_link", "MOD_missing_other_prerequisite_focus"],
     ["focus", "MOD_second_focus", "focus_link", "MOD_missing_exclusive_focus"],
@@ -993,7 +996,7 @@ try {
     const used = { context: new Set(), host: new Set(), "reference type": new Set() };
     for (const e of v.entities) for (const r of e.refs || []) {
       if (PINNED_SKIPPED_CONTEXTS.has(r.context)) continue;
-      used.context.add(r.context); used.host.add(e.type); used["reference type"].add(r.type);
+      used.context.add(r.context); used.host.add(entityKind(e)); used["reference type"].add(r.type);
     }
     const gaps = [];
     for (const k of Object.keys(used)) for (const x of used[k]) if (!held[k].has(x)) gaps.push(k + " " + x);

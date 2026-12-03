@@ -81,6 +81,12 @@ window.novaLocHasDynamicCodes = window.novaLocHasDynamicCodes || function (value
   var EXCLUDE = [/\/api\/ai\//i, /\/api\/upload/i, /\/api\/.*generate/i]; // own progress UI / long-running
 
   var tracked = [];            // [{ start }] of in-flight non-excluded requests
+  // #the-veil-says-what-is-read — what the page says it is doing (window.NovaLoading.activity), newest last. The veil covers the
+  // page, and with it the page's own words for a wait ("Reading the countries of …" beside the focus page's tree list): while one is
+  // set, the veil's second line is that instead of the general "Working through your mod data".
+  var DEFAULT_SUB = "Working through your mod data";
+  var activities = [];
+  function currentSub() { return activities.length ? activities[activities.length - 1].text : DEFAULT_SUB; }
   var manualHolds = 0;         // window.NovaLoading.show() holders
   var visibleSince = 0;        // when the overlay became visible (for HARD_MAX safety)
   var isVisible = false;
@@ -188,7 +194,13 @@ window.novaLocHasDynamicCodes = window.novaLocHasDynamicCodes || function (value
     var wantVisible = manualHolds > 0 || hasRelevantSlowRequest();
     if (wantVisible) {
       wantFalseSince = 0;
-      if (!isVisible) showOverlay(manualHolds > 0 ? undefined : "Loading…", manualHolds > 0 ? undefined : "Working through your mod data");
+      if (!isVisible) showOverlay(manualHolds > 0 ? undefined : "Loading…", manualHolds > 0 ? undefined : currentSub());
+      else if (!manualHolds) {
+        // an activity that starts or ends while the veil is up changes its second line
+        var ovEl = document.getElementById("nova-loading-overlay");
+        var subEl = ovEl && ovEl.querySelector ? ovEl.querySelector(".nlo-sub") : null;
+        if (subEl && subEl.textContent !== currentSub()) subEl.textContent = currentSub();
+      }
     } else if (isVisible) {
       // Hide only after a short quiet period so a sequence of slow fetches doesn't flicker.
       if (!wantFalseSince) wantFalseSince = Date.now();
@@ -205,6 +217,12 @@ window.novaLocHasDynamicCodes = window.novaLocHasDynamicCodes || function (value
 
   // ---- Optional manual API (the auto watcher already covers most cases) ----
   window.NovaLoading = {
+    // activity(text): the veil, if it shows meanwhile, says this; returns the function that ends it (#the-veil-says-what-is-read)
+    activity: function (text) {
+      var a = { text: String(text || "") || DEFAULT_SUB };
+      activities.push(a);
+      return function () { var i = activities.indexOf(a); if (i !== -1) activities.splice(i, 1); };
+    },
     show: function (title, sub) { manualHolds++; showOverlay(title || "Loading…", sub || ""); },
     hide: function () { manualHolds = Math.max(0, manualHolds - 1); },
     during: function (title, sub, fn) {
@@ -290,6 +308,10 @@ window.novaLocHasDynamicCodes = window.novaLocHasDynamicCodes || function (value
 
   function notesIn(body) {
     if (!body || typeof body !== "object" || Array.isArray(body)) return [];
+    // #a-dry-run-saved-nothing — a reply to a dry run (`dryRun: true`) describes a write that was NOT made, so a page can ask the
+    // modder first (the focus page's 🔗 Link asks with the warnings of /api/focus/shared-connection's dry run). "Saved — with a
+    // note" over that question was untrue, and covered the question it was asked for.
+    if (body.dryRun === true) return [];
     var out = [];
     if (Array.isArray(body.warnings)) {
       for (var i = 0; i < body.warnings.length; i++) {
@@ -317,12 +339,18 @@ window.novaLocHasDynamicCodes = window.novaLocHasDynamicCodes || function (value
   window.fetch = function () {
     var args = arguments;
     var method = "GET";
+    var shownByPage = false;
     try {
       var init = args.length > 1 ? args[1] : null;
       method = String((init && init.method) || (args[0] && args[0].method) || "GET").toUpperCase();
+      // #notes-shown-once — a page that asked the modder WITH these notes before the write marks the request X-Nova-Notes-Shown (the
+      // focus page's 🔗 Link, after its dry run): they were read, and the answer was yes. The same words again, as "Saved — with a
+      // note", only repeated the question just answered.
+      var h = init && init.headers;
+      if (h) shownByPage = typeof h.get === "function" ? !!h.get("X-Nova-Notes-Shown") : !!(h["X-Nova-Notes-Shown"] || h["x-nova-notes-shown"]);
     } catch (_e) { method = "GET"; }
     var p = realFetch.apply(null, args);
-    if (method === "GET" || method === "HEAD") return p;
+    if (method === "GET" || method === "HEAD" || shownByPage) return p;
     return p.then(function (r) {
       try {
         var ct = "";
@@ -564,5 +592,42 @@ window.novaLocHasDynamicCodes = window.novaLocHasDynamicCodes || function (value
       } : undefined);
     }
     return api;
+  };
+})();
+
+/*
+ * ⛔ #a-label-never-says-read-only-while-save-writes — WHAT THE VANILLA BANNER SAYS, FOR EVERY MAKER THAT SHOWS ONE.
+ *
+ * Seven makers show a banner while the base game's own files are selected: "You are viewing Vanilla Game Files (read-only). To
+ * save changes, select or create a mod first." They said so whether or not ⚙ Settings → Advanced → "Allow editing vanilla game
+ * files" was on, and with it on the same pages' Save buttons were enabled and wrote into the game's own files, which every mod
+ * loads (the triage's National Spirits Save went into the game's GER.txt). The Map's Save turns the switch on from its own
+ * prompt, so a modder who said yes there was told "read-only" on every other page.
+ *
+ * A page calls this from its banner update with the switch's state. On, the banner says what Save does; off, the page's own
+ * text comes back as the page wrote it. `saveChangesRefuses`: Research, whose Save Changes refuses the base game whatever the
+ * switch says, while what it saves at once does not.
+ */
+(function () {
+  window.novaVanillaBanner = window.novaVanillaBanner || function (banner, opts) {
+    if (!banner) return;
+    if (banner.__novaReadOnlyHtml === undefined) banner.__novaReadOnlyHtml = banner.innerHTML;
+    if (!(opts && opts.editsAllowed)) {
+      if (banner.getAttribute("data-nova-vanilla-on") === "1") {
+        banner.innerHTML = banner.__novaReadOnlyHtml;
+        banner.removeAttribute("data-nova-vanilla-on");
+      }
+      return;
+    }
+    var what = opts.saveChangesRefuses
+      ? "Save Changes still refuses the game's own files, but what this page saves at once is written into them"
+      : "What you save on this page is written into the game's own files";
+    // Verify integrity restores the files the game ships with and leaves the rest: a file Nova ADDS to the game folder (where
+    // a new spirit, character or event goes on the base game: custom_ideas.txt, custom_characters.txt, custom_events.txt and
+    // their localisation) keeps loading in every playthrough. So it is not offered as the undo for everything saved here.
+    banner.textContent = "⚠️ Vanilla editing is ON (⚙ Settings → Advanced). " + what
+      + ", which every mod and every playthrough loads. Steam's “Verify integrity of game files” restores the files the game"
+      + " ships with; a file Nova adds there stays until you delete it. Vanilla editing resets to OFF the next time Nova starts.";
+    banner.setAttribute("data-nova-vanilla-on", "1");
   };
 })();

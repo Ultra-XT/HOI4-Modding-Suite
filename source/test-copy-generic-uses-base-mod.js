@@ -131,9 +131,11 @@ function serve(app) {
 
     console.log("\n[back-out] look in the active mod, then jump straight to vanilla");
     {
+      // #a-country-gets-its-own-tree (S8): the copier now finds the tree by the focus page's list (buildFocusTreeList's generic
+      // entry, over every layer), so the control takes the mod's own generic tree, else the base game's, and nothing between.
       const built = controlApp("skipbase", [[
-        "        let roots = [];\n        try { roots = getActiveRoots(modPath, \"common/national_focus\") || []; } catch (_) { roots = []; }",
-        "        let roots = [];\n        try { roots = [modPath, gameRoot].filter(Boolean); } catch (_) { roots = []; }"]]);
+        "      try { pick = buildFocusTreeList(modPath).generic[0] || null; } catch (_) { pick = null; }",
+        "      try { pick = buildFocusTreeList(modPath).generic.filter((x) => x.layer === \"mod\")[0] || buildFocusTreeList(resolveHoi4GameRoot()).generic[0] || null; } catch (_) { pick = null; }"]]);
       if (built.error) rec("the control patched cleanly", false, built.error);
       else {
         const capi = await serve(built.createApp());

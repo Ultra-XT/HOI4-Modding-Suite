@@ -16,7 +16,7 @@ const path = require("path");
 // refusal, and the lock retry. These were 46 raw fs.writeFileSync calls, 12 of them with no backup at all.
 // The reason string is prefixed "map-" on purpose: it lands in the backup filename and gives map backups
 // their own prune pool, so one bulk fix over 1,000+ state files cannot evict the user's maker backups.
-const { safeModWrite, beginBackupScope, endBackupScope, readTextWithRetry, readBytesWithRetry, backupAssetBeforeOverwrite, onModWrite, assertNotStrayWrite, noteBareRunRealWrite } = require("./safe-write.js");
+const { safeModWrite, beginBackupScope, endBackupScope, readTextWithRetry, readBytesWithRetry, backupAssetBeforeOverwrite, onModWrite, assertNotStrayWrite, noteBareRunRealWrite, refuseCopyInIfGuarded, copyInGuardWouldRefuse, copyInGuardIsOn, copyInGuardBeforeRemoving } = require("./safe-write.js");
 // #a-same-tick-write-keeps-its-stamp — every in-memory stamp below adds Nova's own writes to its file, which stat can miss
 const { novaWritesTo } = require("./safe-write.js");
 // #the-air-map-still-shows-the-old-world — the five map/terrain textures, read and patched in place
@@ -1954,11 +1954,87 @@ function stateBlockLocator({ modRoot, gameRoot, dependencyRoots = [] }) {
   };
 }
 
+/** ⛔ #a-state-given-away-is-held-by-its-new-owner — WHO HOLDS A STATE AS ITS HISTORY SAYS IT UNDATED: the first depth-0 `owner` of
+ *  the block's `history = { }` and the LAST depth-0 `controller` (the one the game keeps), each { value, start, at, end } addressing
+ *  `block` itself — `start` the key, `at` the value, `end` past it. Nothing inside a dated block, an `if` or any other { }, nor a
+ *  comment. null without a history block. Pure. */
+function historyHoldersAt(block) {
+  const b = String(block || "");
+  const h = findBraceBlock(b, "history");
+  if (!h) return null;
+  let owner = null, controller = null;
+  for (const s of historyStatementsAtDepth0(b.slice(h.open + 1, h.close))) {
+    if (s.value == null) continue;
+    const k = String(s.key).toLowerCase();
+    if (k !== "owner" && k !== "controller") continue;
+    const v = String(s.value), at = h.open + 1 + s.end - v.length;
+    const x = { value: v, start: h.open + 1 + s.start, at, end: at + v.length };
+    if (k === "owner") { if (!owner) owner = x; } else controller = x;
+  }
+  return { owner, controller };
+}
+
+/** ⛔ #a-state-given-away-is-held-by-its-new-owner — the depth-0 `controller = <old owner>` a write of the owner leaves behind, when it
+ *  changes the depth-0 owner this block's history writes undated (the one `ownerRe` finds first, outside comments): the holders, and
+ *  the old owner. null when there is nothing for the controller to follow. */
+const STATE_OWNER_RE = /(^|[^A-Za-z0-9_])owner\s*=\s*([A-Za-z0-9_]+)/;
+function controllerOfTheOwnerWritten(block, start = false) {
+  const held = historyHoldersAt(block);
+  if (!held || !held.owner || !held.controller) return null;
+  if (held.controller.value.toUpperCase() !== held.owner.value.toUpperCase()) return null;   // occupied: someone else holds it
+  if (start) return held;   // (⛔ #a-dated-owner-is-not-the-start-owner — a writer of the START owner replaces that undated one, wherever it stands)
+  const m = STATE_OWNER_RE.exec(maskComments(String(block)));
+  if (!m || m.index + m[0].length !== held.owner.end) return null;   // the owner a write replaces is not that one
+  return held;
+}
+
 /** Return a copy of a `state = { ... }` block with its owner set to newOwner (replace existing owner,
- *  else insert into history, else create a history block). Preserves everything else verbatim. */
-function setOwnerInStateBlock(block, newOwner) {
+ *  else insert into history, else create a history block). Preserves everything else verbatim.
+ *  ⛔ #a-state-given-away-is-held-by-its-new-owner — …AND THE STATE'S UNDATED `controller = <old owner>` NAMES THE NEW ONE. In state
+ *  history `owner` hands a state over, owner and control, and `controller` then says who holds it (stateControllerAtDate). Giving vanilla's
+ *  West Banat (764: `owner = YUG`, `controller = YUG`) to Hungary rewrote the owner alone, so on day one Yugoslavia held Hungary's state,
+ *  an occupation the modder never asked for; the map showed it Hungary's, and nothing said otherwise. Now that depth-0 controller follows:
+ *  the token alone, its line, indent and comments as they were. A controller naming anyone else is an occupation the author wrote and
+ *  stays (Millennium Dawn starts 225 SSU's held by SUD and 308 DRC's held by RWA, each with its war), and no dated block is touched.
+ *  `opts.found()` → the block as the Save being handled FOUND it (stateBlockThisSaveFound), or null: a state handed BACK to the owner that
+ *  block names gets back the controller that block names — that is the Save taking its own change back, so a state given to its occupier
+ *  and back, or passed on and back, in one Save ends on the text the Save found, occupation and all. It was the block BENEATH the mod
+ *  (review of this fix): a mod that owns its states, or an add-on's own copy, had its own controller line rewritten by a give-and-back
+ *  that release-1.0.8 left byte for byte, and a chain through a third country left a frozen copy with the occupation ended. In a later
+ *  Save the found block is what the earlier one wrote, and the controller follows the owner as above. `opts.said` hears
+ *  { controller: { from, to } } when the line changed.
+ *  ⛔ #a-dated-owner-is-not-the-start-owner — `opts.start`: THE OWNER THE STATE STARTS WITH, which is what a paint, the state panel and
+ *  ↩ Restore country mean. Without it the owner written is the first `owner =` outside comments anywhere in the block, and in a history
+ *  with no undated owner that is one inside a date: ✖ Remove country with the land given to nobody (the dialog's default) takes the
+ *  undated owner away and leaves the dates, so vanilla's 152-Upper Austria is left with `1938.3.12 = { owner = GER … }` alone, and a
+ *  paint giving it to ITA then wrote `1938.3.12 = { owner = ITA …` — the Anschluss rewritten, the state still nobody's on day one, the
+ *  Save ok (to GER it wrote nothing at all: changed:false). With it, the undated owner is the one written, wherever it stands, and a
+ *  history with none gets one, first in it; a date's or a condition's owner is never touched. No shipping state has either shape (an
+ *  owner in a date or a condition with no undated one, or one written before the undated one: 0 of 7,529 across vanilla, Millennium
+ *  Dawn, Road to 56, Old World Blues, Novum Vexillum and Rise of Nations), so on any file a modder did not first un-own this way the
+ *  write is byte for byte what it was. Remove country's own transform asks without it: there the first owner is the one it replaces. */
+function setOwnerInStateBlock(block, newOwner, opts = null) {
   const tag = String(newOwner || "").trim();
   if (!tag) return block;
+  const start = !!(opts && opts.start);
+  const held = controllerOfTheOwnerWritten(block, start);
+  if (held && held.owner.value.toUpperCase() !== tag.toUpperCase()) {
+    const was = opts && typeof opts.found === "function" ? historyHoldersAt(opts.found() || "") : null;
+    const back = was && was.owner && was.controller && was.owner.value.toUpperCase() === tag.toUpperCase() ? was.controller.value : "";
+    const to = back || tag;
+    if (to.toUpperCase() !== held.controller.value.toUpperCase()) {
+      if (opts && opts.said) opts.said.controller = { from: held.controller.value, to };
+      block = block.slice(0, held.controller.at) + to + block.slice(held.controller.end);
+    }
+  }
+  if (start) {
+    const u = historyHoldersAt(block);
+    if (u && u.owner && /^[A-Za-z0-9_]+$/.test(u.owner.value)) return block.slice(0, u.owner.at) + tag + block.slice(u.owner.end);
+    if (u && !u.owner && testOutsideComments(block, /(^|[^A-Za-z0-9_])owner\s*=\s*[A-Za-z0-9_]+/)) {
+      const eol = block.indexOf("\r\n") !== -1 ? "\r\n" : "\n";
+      return replaceOutsideComments(block, /(history\s*=\s*\{)/, (m, open) => `${open}${eol}\t\towner = ${tag}`);
+    }
+  }
   if (testOutsideComments(block, /(^|[^A-Za-z0-9_])owner\s*=\s*[A-Za-z0-9_]+/)) {
     return replaceOutsideComments(block, /((?:^|[^A-Za-z0-9_])owner\s*=\s*)[A-Za-z0-9_]+/, `$1${tag}`);
   }
@@ -1984,9 +2060,209 @@ function setOwnerInStateBlock(block, newOwner) {
  *
  * Consumes the whole LINE (its indent and trailing newline) rather than `[^\n]*` — a compact one-line state
  * block would otherwise lose its closing braces along with the owner.
+ *
+ * ⛔ #a-state-given-away-is-held-by-its-new-owner — …and the undated `controller = <that owner>` goes with it, as Remove country takes
+ * it with no country given the land: an unowned state is held by nobody, not by the country that lost it. Removed as the statement alone
+ * (widenToOwnLine: its line when nothing else shares it), its comments left. `said` hears { controller: { from, to: "" } }.
+ *
+ * ⛔ #a-dated-owner-is-not-the-start-owner — …AND THE OWNER TAKEN IS THE UNDATED ONE (setOwnerInStateBlock's `start`). This took the first
+ * `owner =` outside comments anywhere, so on a state Remove country had already left with no undated owner (152-Upper Austria, its
+ * 1938.3.12 block alone) "— none —" deleted the 1938 owner line instead. Now a history with no undated owner has nothing to take; an
+ * undated owner written after a date's is the one taken. Same line, same span, on every other block.
  */
-function removeOwnerFromStateBlock(block) {
+function removeOwnerFromStateBlock(block, said = null) {
+  const held = controllerOfTheOwnerWritten(block, true);
+  if (held) {
+    const [s, e] = widenToOwnLine(block, held.controller.start, held.controller.end);
+    block = block.slice(0, s) + block.slice(e);
+    if (said) said.controller = { from: held.controller.value, to: "" };
+  }
+  const u = historyHoldersAt(block);
+  if (u && !u.owner) return block;
+  if (u && u.owner) {
+    let s = u.owner.start;
+    while (s > 0 && (block[s - 1] === " " || block[s - 1] === "\t")) s--;
+    const own = /[ \t]*owner\s*=\s*[A-Za-z0-9_]+[ \t]*\r?\n?/y;
+    own.lastIndex = s;
+    const m = own.exec(maskComments(block));
+    if (m) return block.slice(0, s) + block.slice(s + m[0].length);
+  }
   return replaceOutsideComments(block, /[ \t]*owner\s*=\s*[A-Za-z0-9_]+[ \t]*\r?\n?/, "");
+}
+
+/** ⛔ #a-state-given-away-is-held-by-its-new-owner — WHAT ✖ REMOVE COUNTRY DOES TO A STATE THE REMOVED COUNTRY `T` HOLDS: the block's
+ *  undated depth-0 `controller = T` names `RT`, the country given the land, or goes, the statement alone (widenToOwnLine), when the land
+ *  goes to nobody — for a state T owned and for one it held without owning it. The block itself when its history names no such line;
+ *  dated blocks and every other line as written. restoreCountry asks it again to know whether a held state is still as the removal left
+ *  it. `T` and `RT` upper case. Pure. */
+function handOverHeldState(block, T, RT) {
+  const now = historyHoldersAt(block);
+  if (!now || !now.controller || now.controller.value.toUpperCase() !== T) return block;
+  if (RT) return block.slice(0, now.controller.at) + RT + block.slice(now.controller.end);
+  const [cs, ce] = widenToOwnLine(block, now.controller.start, now.controller.end);
+  return block.slice(0, cs) + block.slice(ce);
+}
+
+/** ⛔ #a-restore-keeps-what-was-written-since (WTS-1) — WHAT ✖ REMOVE COUNTRY DOES TO A STATE THE REMOVED COUNTRY `T` OWNS, the one transform
+ *  deleteCountry writes and restoreCountry asks again of the block a removal archived, to know whether the state is still as that removal
+ *  left it: the owner names `RT`, the country given the land, or goes when nobody is given it; every `add_core_of = T` goes; and the
+ *  undated `controller = T` follows (handOverHeldState). `legacy` is the same without the controller, as Nova 1.0.6 and 1.0.7 removed a
+ *  country (their setOwnerInStateBlock set the owner's token alone), so a removal one of them archived is still known as untouched.
+ *  `T` and `RT` upper case. Pure.
+ *  ⚠ The two regexes match ONLY the token (+ trailing spaces / one newline) — NOT [^\n]* (the rest of the line): state blocks are often
+ *  written compact on a single line ("history = { owner = X add_core_of = X } }"), so eating to end-of-line would swallow the following
+ *  tokens and the closing braces and corrupt the file.
+ *  ⛔ #a-removal-leaves-the-comments-alone — …AND NEVER ONE INSIDE A COMMENT. They ran on the raw block, so a commented-out
+ *  `#add_core_of = USA` lost its text AND its line break, and the next line joined the comment: removing USA turned vanilla's 463-Alaska
+ *  into `#\t\tvictory_points = {` — a block opened in a comment and closed in code, the braces unbalanced, Map Errors FATAL at once
+ *  (land_not_in_state, empty_capital_state). Measured over six shipping maps: Alaska in vanilla and in Road to 56, and 9 states of Rise of
+ *  Nations (Libya's among them). A match that touches a comment is now left as it is; every other is removed exactly as before. `legacy`
+ *  keeps the raw form, which is what Nova 1.0.6 and 1.0.7 wrote. */
+function removeCountryFromStateBlock(block, T, RT, legacy = false) {
+  const reOwner = new RegExp("[ \\t]*owner\\s*=\\s*" + T + "\\b[ \\t]*\\r?\\n?", "ig");
+  const reCore = new RegExp("[ \\t]*add_core_of\\s*=\\s*" + T + "\\b[ \\t]*\\r?\\n?", "ig");
+  const drop = (text, re) => {
+    if (legacy) return text.replace(re, "");
+    const mask = maskComments(text);
+    return text.replace(re, (m, at) => (mask.slice(at, at + m.length) === m ? "" : m));
+  };
+  let b;
+  if (!RT) b = drop(block, reOwner);
+  else if (legacy && testOutsideComments(block, /(^|[^A-Za-z0-9_])owner\s*=\s*[A-Za-z0-9_]+/)) b = replaceOutsideComments(block, /((?:^|[^A-Za-z0-9_])owner\s*=\s*)[A-Za-z0-9_]+/, `$1${RT}`);
+  else b = setOwnerInStateBlock(block, RT);
+  b = drop(b, reCore);
+  return legacy ? b : handOverHeldState(b, T, RT);
+}
+
+/** Two texts that differ in nothing but their line endings (CRLF or LF): editStateBlock writes a block in its file's own ending. */
+function sameTextAcrossEol(a, b) { return String(a).replace(/\r\n/g, "\n") === String(b).replace(/\r\n/g, "\n"); }
+
+/** The live `owner = T` and `add_core_of = T` statements of a state's history: `cores`, the add_core_of ones at its top level (undated,
+ *  in no condition), and `nested`, every one of either inside a date, an `if` or any other block. A comment is not read. Pure. */
+function tagLinesInStateHistory(block, T) {
+  const text = String(block || "");
+  const h = findBraceBlock(text, "history");
+  if (!h) return { cores: 0, nested: 0 };
+  const body = text.slice(h.open + 1, h.close);
+  const all = (maskComments(body).match(new RegExp("(?<![A-Za-z0-9_])(?:owner|add_core_of)\\s*=\\s*" + T + "(?![A-Za-z0-9_])", "gi")) || []).length;
+  const top = historyStatementsAtDepth0(body).filter((s) => s.value != null && /^(?:owner|add_core_of)$/i.test(s.key) && String(s.value).toUpperCase() === T);
+  return { cores: top.filter((s) => /^add_core_of$/i.test(s.key)).length, nested: Math.max(0, all - top.length) };
+}
+
+/** `text` on a line of its own right after the line the statement `stmt` ({ start, end } addressing `b`) stands on, with its indentation
+ *  and the block's line ending; on that same line, after it, when the statement shares its line with more code. Pure. */
+function lineAfterStatement(b, stmt, text) {
+  const eol = b.indexOf("\r\n") !== -1 ? "\r\n" : "\n";
+  const ls = stmt.start > 0 ? b.lastIndexOf("\n", stmt.start - 1) + 1 : 0, indent = b.slice(ls, stmt.start);
+  let le = trailingCommentEnd(b, stmt.end);
+  while (le < b.length && (b[le] === " " || b[le] === "\t")) le++;
+  le = b[le] === "\n" ? le + 1 : b[le] === "\r" && b[le + 1] === "\n" ? le + 2 : -1;
+  if (le !== -1 && /^[ \t]*$/.test(indent)) return b.slice(0, le) + indent + text + eol + b.slice(le);
+  return b.slice(0, stmt.end) + " " + text + b.slice(stmt.end);
+}
+
+/** ⛔ #a-restore-keeps-what-was-written-since (review of WTS-1) — T'S OWN LINES BACK WHERE THE ARCHIVED BLOCK HAD THEM. Each line of `orig`'s
+ *  history that `want` asks for — its undated `owner = T`, each undated `add_core_of = T`, its undated `controller = T` — and that stands
+ *  on a line of its own (nothing else on it, no comment) is marked, and the removal (removeCountryFromStateBlock) is asked again of the
+ *  marked block: when it leaves each mark where its line stood and writes everything else as it wrote `left`, the history the removal
+ *  left is known on both sides of each line. A line then goes back into `cur` at that place while the history before it still reads as
+ *  the removal left it (or, failing that, the history after it), so a restore after an edit elsewhere gives the state back byte for byte
+ *  as the modder would have it: Poland's core after its buildings, Sudetenland's owner after its victory points. A line it cannot place
+ *  so is left to the caller. Pure. → { block, placed: Set("owner" | "core" | "controller") } */
+function putTagLinesBackInPlace(cur, orig, left, T, RT, want) {
+  const none = { block: cur, placed: new Set() };
+  const h = findBraceBlock(orig, "history");
+  const was = historyHoldersAt(orig);
+  if (!h || !was) return none;
+  const base = h.open + 1;
+  const lines = [];
+  for (const s of historyStatementsAtDepth0(orig.slice(base, h.close))) {
+    if (s.value == null || String(s.value).toUpperCase() !== T) continue;
+    const k = String(s.key).toLowerCase(), at = base + s.start;
+    const kind = k === "owner" && want.owner && was.owner && was.owner.start === at ? "owner"
+      : k === "add_core_of" && want.core ? "core"
+      : k === "controller" && want.controller && was.controller && was.controller.start === at ? "controller" : "";
+    if (!kind) continue;
+    const ls = orig.lastIndexOf("\n", at - 1) + 1;
+    if (!/^[ \t]*$/.test(orig.slice(ls, at))) continue;
+    let le = base + s.end;
+    while (le < h.close && (orig[le] === " " || orig[le] === "\t")) le++;
+    const eol = orig[le] === "\r" && orig[le + 1] === "\n" ? "\r\n" : orig[le] === "\n" ? "\n" : "";
+    if (!eol) continue;
+    lines.push({ kind, ls, le: le + eol.length, eol });
+  }
+  if (!lines.length) return none;
+  const mark = (i) => `\u0001${i}\u0001${lines[i].eol}`;
+  let marked = "", pos = 0;
+  lines.forEach((l, i) => { marked += orig.slice(pos, l.ls) + mark(i); pos = l.le; });
+  marked += orig.slice(pos);
+  const markedLeft = removeCountryFromStateBlock(marked, T, RT);
+  if (lines.reduce((t, l, i) => t.split(mark(i)).join(""), markedLeft) !== left) return none;
+  const hl = findBraceBlock(markedLeft, "history");
+  if (!hl) return none;
+  const lbody = markedLeft.slice(hl.open + 1, hl.close);
+  const segs = [];
+  let from = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const at = lbody.indexOf(mark(i), from);
+    if (at < 0) return none;
+    segs.push(lbody.slice(from, at));
+    from = at + mark(i).length;
+  }
+  segs.push(lbody.slice(from));
+  const hc = findBraceBlock(cur, "history");
+  if (!hc) return none;
+  const body = cur.slice(hc.open + 1, hc.close);
+  const text = (i) => orig.slice(lines[i].ls, lines[i].le);
+  // the lines whose history BEFORE them is as the removal left it, from the first…
+  let p = 0, jp = 0, head = "";
+  while (p < lines.length && body.startsWith(segs[p], jp)) { head += segs[p] + text(p); jp += segs[p].length; p++; }
+  // …and the lines whose history AFTER them is, from the last
+  let q = lines.length, js = body.length, tail = "";
+  while (q > p && js - segs[q].length >= jp && body.slice(js - segs[q].length, js) === segs[q]) { tail = text(q - 1) + segs[q] + tail; js -= segs[q].length; q--; }
+  if (!p && q === lines.length) return none;
+  const placed = new Set(lines.filter((l, i) => i < p || i >= q).map((l) => l.kind));
+  return { block: cur.slice(0, hc.open + 1) + head + body.slice(jp, js) + tail + cur.slice(hc.close), placed };
+}
+
+/** ⛔ #a-restore-keeps-what-was-written-since (WTS-1) — ↩ RESTORE ON A STATE WRITTEN SINCE THE REMOVAL: `cur` is the state's block now,
+ *  `orig` the block the removal archived and `left` the block as the removal wrote it (removeCountryFromStateBlock of `orig`, `RT` the
+ *  country it gave the land to, "" for nobody). T's own lines go back and every other line stays as it is now: the undated owner, where it
+ *  is still the one the removal left, with the undated controller where that followed the owner (setOwnerInStateBlock asked with the
+ *  archived block, as a Save taking its own change back; where nobody was given the land the removal took the `controller = T` line with
+ *  the owner, and it goes back with it), and T's undated core where the archived block had one (addCoreInHistory, which keeps every core
+ *  written). An owner given to another country since stays that country's (`ownerLeft`). A line naming T inside a date or a condition is
+ *  not put back — the block it stood in may be gone or rewritten — and is counted (`leftOut`). `T` upper case. Pure.
+ *  ⛔ (review of WTS-1) — …THE UNDATED OWNER, NEVER A DATE'S. Where the removal had given the land to nobody there is no undated owner left,
+ *  and setOwnerInStateBlock wrote the first `owner =` it found: the one in a date. Remove AUS with the land to nobody, a Save in
+ *  152-Upper Austria, Restore AUS: `1938.3.12 = { owner = AUS controller = GER … }`, no undated owner — the state still nobody's on day one
+ *  and Germany's Anschluss rewritten, while the answer and the page said AUS's owner line was back (42 vanilla states have a date's owner
+ *  of another country, Road to 56 29, Novum Vexillum 41, Rise of Nations 861). The owner is now the start owner (`start`), and the lines go back where they stood
+ *  (putTagLinesBackInPlace), or, where the history around them changed, the owner first in the history, the controller after it, the
+ *  core after the cores. → { block, owner: the undated owner it ends with ("" for none), ownerLeft, leftOut } */
+function putRemovedCountryBack(cur, orig, left, T, RT = "") {
+  const up = (h, k = "owner") => (h && h[k] ? String(h[k].value).toUpperCase() : "");
+  const was = historyHoldersAt(orig), gone = historyHoldersAt(left), now = historyHoldersAt(cur);
+  let ownerBack = false, ownerLeft = false;
+  if (up(was) === T && up(now) !== T) { if (up(now) === up(gone)) ownerBack = true; else ownerLeft = true; }
+  const ownerLine = ownerBack && !(now && now.owner);   // the removal took the line itself: nobody was given the land
+  const controllerLine = ownerLine && up(was, "controller") === T && !up(gone, "controller") && !(now && now.controller);
+  const coreBack = tagLinesInStateHistory(orig, T).cores > 0 && !tagLinesInStateHistory(cur, T).cores;
+  const inPlace = putTagLinesBackInPlace(cur, orig, left, T, RT, { owner: ownerLine, core: coreBack, controller: controllerLine });
+  let b = inPlace.block;
+  if (ownerBack && !inPlace.placed.has("owner")) b = setOwnerInStateBlock(b, was.owner.value, { found: () => orig, start: true });
+  if (controllerLine && !inPlace.placed.has("controller")) {
+    const h = historyHoldersAt(b);
+    if (h && h.owner && !h.controller) b = lineAfterStatement(b, h.owner, `controller = ${was.controller.value}`);
+  }
+  if (coreBack && !tagLinesInStateHistory(b, T).cores) b = addCoreInHistory(b, T);
+  const fin = historyHoldersAt(b);
+  // (bug pass 5, a follow-up — `put`: which of T's undated lines this gave back, read off the block before and after, so the Restore line
+  // says what was done: it said "owner and core lines" for every such state, also where only the core went back or a controller came too)
+  const put = { owner: up(fin) === T && up(now) !== T, controller: up(fin, "controller") === T && up(now, "controller") !== T,
+    core: tagLinesInStateHistory(b, T).cores > tagLinesInStateHistory(cur, T).cores };
+  return { block: b, owner: fin && fin.owner ? fin.owner.value : "", ownerLeft, put,
+    leftOut: Math.max(0, tagLinesInStateHistory(orig, T).nested - tagLinesInStateHistory(b, T).nested) };
 }
 
 /** Indices {open,close} of `key = { ... }` in text (brace-matched), or null. */
@@ -3926,16 +4202,21 @@ function setStateFieldsInBlock(block, fields, notes) {
     b = upsertStateScalar(b, "manpower", String(Math.max(1, parseInt(fields.manpower, 10) || 0)));
   if (fields.category !== undefined && fields.category !== null && String(fields.category).trim() !== "")
     b = upsertStateScalar(b, "state_category", String(fields.category).trim());
+  // (⛔ #a-state-given-away-is-held-by-its-new-owner — the undated controller naming the old owner follows the owner, or goes with it;
+  // `notes.found` is the writer's way to the block as the Save found it, and `notes.controller` hears what the line did)
+  const held = {};
   if (fields.owner !== undefined && fields.owner !== null && String(fields.owner).trim() !== "") {
     b = ensureHistoryBlock(b);
-    b = setOwnerInStateBlock(b, String(fields.owner).trim());
+    // (⛔ #a-dated-owner-is-not-the-start-owner — the owner the panel shows and sets is the one the state starts with)
+    b = setOwnerInStateBlock(b, String(fields.owner).trim(), { found: notes && typeof notes.found === "function" ? notes.found : null, said: held, start: true });
   } else if (fields.clearOwner === true) {
     // CLEARING IS AN EXPLICIT INTENT, not an empty string (#owner-none-never-cleared). Every caller of this
     // function sends only the fields it means to change, so a blank value has always meant "leave it alone" —
     // re-reading "" as "remove it" would let any future caller that happens to omit a value strip a state's
     // owner. So the panel says so out loud with clearOwner, and "" keeps meaning nothing.
-    b = removeOwnerFromStateBlock(b);
+    b = removeOwnerFromStateBlock(b, held);
   }
+  if (notes && held.controller) notes.controller = held.controller;
   if (Array.isArray(fields.cores)) {
     // #a-core-edit-keeps-the-dated-and-conditional-cores — a core the list drops that a date or a condition still writes stays; `notes` hears which.
     const kept = [];
@@ -4050,9 +4331,11 @@ function editStateBlock({ modRoot, gameRoot, dependencyRoots = [], stateId }, tr
   // its own name and edited, as for any base state, and the mod's other file is left exactly as it was (Map Errors names that pair:
   // duplicate_state_id_across_layers before the edit, duplicate_state_id after it). The mod's own block, when it is the one kept,
   // is edited in place below.
+  // (⛔ #a-state-given-away-is-held-by-its-new-owner — the transform is told which of the mod's history/states files the block goes to:
+  // `where.file`, a name in that folder, so an owner writer can ask what this Save found there, stateBlockThisSaveFound)
   const keep = stateFileTheGameKeeps({ modRoot, gameRoot, dependencyRoots }, id);
   if (keep && !keep.inMod) {
-    const nb = transform(keep.found.block);
+    const nb = transform(keep.found.block, { file: keep.file });
     if (nb === keep.found.block) return { changed: false, file: keep.file, created: false, location: "base-unchanged" };
     const cleaned = stripModDuplicateSiblings(keep.text.slice(0, keep.found.start) + nb + keep.text.slice(keep.found.end), "state", id, modDir);
     fs.mkdirSync(modDir, { recursive: true });
@@ -4076,7 +4359,7 @@ function editStateBlock({ modRoot, gameRoot, dependencyRoots = [], stateId }, tr
   // those folder walks from editStateBlock alone, two per fixProvinceInTwoStates repair, each walking twice.
   if (keep && keep.inMod) {
     const p = path.join(keep.dir, keep.file), txt = keep.text, found = keep.found;
-    const nb = transform(found.block);
+    const nb = transform(found.block, { file: keep.file });
     if (nb !== found.block) safeModWrite(p, matchMapFileEol(txt, txt.slice(0, found.start) + nb + txt.slice(found.end)), "map-editStateBlock");
     return { changed: nb !== found.block, file: keep.file, created: false, location: "mod" };
   }
@@ -4104,12 +4387,12 @@ function editStateBlock({ modRoot, gameRoot, dependencyRoots = [], stateId }, tr
           let mtxt = ""; try { mtxt = fs.readFileSync(path.join(modDir, mf), "utf8"); } catch (_) { continue; }
           const mFound = findStateBlockById(mtxt, id);
           if (mFound) {
-            const nb2 = transform(mFound.block);
+            const nb2 = transform(mFound.block, { file: mf });
             if (nb2 !== mFound.block) safeModWrite(path.join(modDir, mf), matchMapFileEol(mtxt, mtxt.slice(0, mFound.start) + nb2 + mtxt.slice(mFound.end)), "map-editStateBlock");
             return { changed: nb2 !== mFound.block, file: mf, created: false, location: "mod" };
           }
         }
-        const nb = transform(found.block);
+        const nb = transform(found.block, { file: f });
         // #no-op-edit-materialises-vanilla — A TRANSFORM THAT CHANGED NOTHING MUST NOT COPY THE BASE FILE
         // INTO THE MOD. Branch 1 above (the state is already the mod's) writes only `if (nb !== found.block)`;
         // this branch wrote unconditionally and returned changed:true. So a fixer that merely INSPECTED a
@@ -4245,6 +4528,9 @@ function editBlockInDir({ modRoot, gameRoot, dependencyRoots = [], subdir, keywo
         // game loads: the edited block goes INTO it, appended. The loop above proved the mod has no block with this id.
         const modSameName = path.join(modDir, f);
         if (fs.existsSync(modSameName)) {
+          // ⛔ #a-copy-needs-the-mod-it-is-copied-over — a block copied from the base game into a file the mod has is a copy from below
+          // too, which a mod whose base mod Nova cannot see must not take (safe-write.js; off for every other mod)
+          if (samePath(baseRoot, gameRoot)) refuseCopyInIfGuarded(modSameName, { rel: [...subdir, f].join("/") });
           let mtxt = "";
           try { mtxt = fs.readFileSync(modSameName, "utf8"); } catch (e) { return { changed: false, error: e.message }; }
           const eol = mtxt.indexOf("\r\n") !== -1 ? "\r\n" : "\n";
@@ -8175,10 +8461,44 @@ function writeStateOwner({ modRoot, gameRoot, dependencyRoots = [], stateId, new
   // Creating a country from drawn territory is the case where the land IS the homeland.
   // #map-created-country-cores-nothing
   // (⛔ #a-change-taken-back-leaves-no-copy — painted away and back in one Save, the copy the first paint made goes back out)
-  return takeBackACopyThisSaveMade({ modRoot, gameRoot, dependencyRoots }, editStateBlock({ modRoot, gameRoot, dependencyRoots, stateId }, (b) => {
-    const owned = setOwnerInStateBlock(b, tag);
+  // (⛔ #a-state-given-away-is-held-by-its-new-owner — …and the undated controller naming the old owner names the new one; the answer
+  // says so, `controllerFollowed`, for the Save line)
+  let said = {};
+  const edited = editStateBlock({ modRoot, gameRoot, dependencyRoots, stateId }, (b, where) => {
+    said = {};
+    const found = () => stateBlockThisSaveFound({ modRoot, gameRoot, dependencyRoots }, stateId, where && where.file, b);
+    // (⛔ #a-dated-owner-is-not-the-start-owner — a paint gives the state its start owner, never a date's)
+    const owned = setOwnerInStateBlock(b, tag, { found, said, start: true });
     return alsoCore ? addCoreInHistory(owned, tag) : owned;
-  }));
+  });
+  if (edited && edited.changed && said.controller) edited.controllerFollowed = { stateId: parseInt(stateId, 10), ...said.controller };
+  return takeBackACopyThisSaveMade({ modRoot, gameRoot, dependencyRoots }, edited);
+}
+
+/** ⛔ #a-state-given-away-is-held-by-its-new-owner (review of the fix) — THE BLOCK OF `stateId` AS THE SAVE BEING HANDLED FOUND IT, for an
+ *  owner writer about to change `current`, the block editStateBlock hands it from the mod's history/states `file` (its `where.file`): the
+ *  block in the Save's first copy of that file, when the Save has written it already (safe-write.js saveRunFirstCopy); the block in the file
+ *  of that name beneath the mod, when the Save made the mod's copy (it was not in the mod when the Save began, and the copy was taken from
+ *  there: the file takeBackAStateCopyNobodyChanged compares it with); and `current` itself when the Save has not written the file, or no
+ *  Save is being handled (each request is then its own). null when what the Save found cannot be read or declares no such state. Read only. */
+function stateBlockThisSaveFound({ modRoot, gameRoot, dependencyRoots = [] }, stateId, file, current) {
+  if (!modRoot || !file) return current;
+  let seen = null;
+  try { seen = require("./safe-write.js").saveRunFirstCopy(path.join(modRoot, "history", "states", file)); } catch (_) { seen = null; }
+  if (!seen) return current;
+  let text = null;
+  if (seen.created) {
+    let below = [];
+    try { below = layersBelow(modRoot, gameRoot, dependencyRoots, "history/states"); } catch (_) { below = []; }
+    for (const root of below) {   // highest priority first
+      if (!root || samePath(root, modRoot)) continue;
+      const dir = path.join(root, "history", "states");
+      const hit = listTxt(dir).find((x) => x.toLowerCase() === String(file).toLowerCase());
+      if (hit) { try { text = fs.readFileSync(path.join(dir, hit), "utf8"); } catch (_) { text = null; } break; }
+    }
+  } else if (seen.bytes) text = seen.bytes.toString("utf8");
+  const found = text == null ? null : findStateBlockById(text, parseInt(stateId, 10));
+  return found ? found.block : null;
 }
 
 /** Edit a state's owner / cores / manpower / state_category in one pass (the editable state panel). */
@@ -8188,7 +8508,7 @@ function writeStateFields({ modRoot, gameRoot, dependencyRoots = [], stateId, fi
   // names; the page's victory-point row has no name field, so Nova never has a name to write.
   let had = null;
   let notes = null;
-  const result = editStateBlock({ modRoot, gameRoot, dependencyRoots, stateId }, (b) => {
+  const result = editStateBlock({ modRoot, gameRoot, dependencyRoots, stateId }, (b, where) => {
     had = new Set();
     const h = findBraceBlock(b, "history");
     const hist = h ? maskComments(b.slice(h.open + 1, h.close)) : "";
@@ -8196,12 +8516,14 @@ function writeStateFields({ modRoot, gameRoot, dependencyRoots = [], stateId, fi
       const nums = m[1].match(/-?\d+(?:\.\d+)?/g) || [];
       for (let i = 0; i + 1 < nums.length; i += 2) had.add(Number(nums[i]));
     }
-    notes = {};
+    notes = { found: () => stateBlockThisSaveFound({ modRoot, gameRoot, dependencyRoots }, stateId, where && where.file, b) };
     return setStateFieldsInBlock(b, fields || {}, notes);
   });
   // #a-core-edit-keeps-the-dated-and-conditional-cores — the cores the panel dropped that the history still writes in a date or a
   // condition, left where they are; the endpoint says which block holds each.
   if (result && notes && notes.coresKept) result.coresKept = notes.coresKept;
+  // ⛔ #a-state-given-away-is-held-by-its-new-owner — the undated controller line the Owner box moved with the owner (or took out with it)
+  if (result && result.changed && notes && notes.controller) result.controllerFollowed = { stateId: parseInt(stateId, 10), ...notes.controller };
   const vps = fields && Array.isArray(fields.victoryPoints) ? fields.victoryPoints : null;
   if (result && result.changed && had && vps) {
     const added = [];
@@ -8907,7 +9229,10 @@ function buildingsTxtPlacementScan({ modRoot, gameRoot, dependencyRoots = [], mo
 function paintDrownedBuildingRows({ modRoot, gameRoot, dependencyRoots = [], img, overPainted }) {
   if (!img || !overPainted || !overPainted.size) return null;
   let defRows = modRoot ? readDefinitionFromRoot(modRoot) : [];
-  if (!defRows.length) for (const r of baseRootsFor(dependencyRoots, gameRoot, "map")) { const rows = readDefinitionFromRoot(r); if (rows.length) { defRows = rows; break; } }
+  // ⛔ #a-replaced-map-folder-is-painted-by-its-own-files — the definition.csv and buildings.txt that LOAD beneath the mod (layersBelow:
+  // its own replace_path="map" too), as buildingsTxtPlacementScan reads them. Through baseRootsFor a stroke on a mod with that line
+  // warned about rows of the base game's hidden buildings.txt, keyed to a state the mod does not have, as left standing on water.
+  if (!defRows.length) for (const r of layersBelow(modRoot, gameRoot, dependencyRoots, "map")) { const rows = readDefinitionFromRoot(r); if (rows.length) { defRows = rows; break; } }
   if (!defRows.length) return null;
   const isLand = new Map(), idOfColour = new Map();
   for (const d of defRows) { const c = ((d.r << 16) | (d.g << 8) | d.b) >>> 0; isLand.set(c, d.type === "land"); idOfColour.set(c, d.id); }
@@ -8932,7 +9257,7 @@ function paintDrownedBuildingRows({ modRoot, gameRoot, dependencyRoots = [], img
   let srcPath = "";
   const modB = modRoot ? path.join(modRoot, "map", "buildings.txt") : "";
   if (modB && fs.existsSync(modB)) srcPath = modB;
-  else for (const r of baseRootsFor(dependencyRoots, gameRoot, "map")) { const p = path.join(r, "map", "buildings.txt"); if (fs.existsSync(p)) { srcPath = p; break; } }
+  else for (const r of layersBelow(modRoot, gameRoot, dependencyRoots, "map")) { const p = path.join(r, "map", "buildings.txt"); if (fs.existsSync(p)) { srcPath = p; break; } }
   if (!srcPath) return null;
   let txt = "";
   try { txt = fs.readFileSync(srcPath, "utf8"); } catch (_) { return null; }
@@ -9492,7 +9817,10 @@ function applyProvinceDiff({ modRoot, gameRoot, dependencyRoots = [], diff, requ
   // has is refused, whole, before a byte is written.
   if (requireDefinedColours) {
     let defFile = "";
-    for (const r of [modRoot, ...baseRootsFor(dependencyRoots, gameRoot, "map")]) { const p = r && path.join(r, "map", "definition.csv"); if (p && fs.existsSync(p)) { defFile = p; break; } }
+    // ⛔ #a-replaced-map-folder-is-painted-by-its-own-files — this lookup, the bitmap the stroke is painted on and the borders before it
+    // ask layersBelow, which hears the mod's own replace_path="map" as well as a dependency's: under that line no file below the mod
+    // loads, so none is read, and the stroke is refused rather than painted onto a copy of a provinces.bmp the game does not load.
+    for (const r of [modRoot, ...layersBelow(modRoot, gameRoot, dependencyRoots, "map")]) { const p = r && path.join(r, "map", "definition.csv"); if (p && fs.existsSync(p)) { defFile = p; break; } }
     if (defFile) {
       const known = new Set();
       for (const p of parseDefinitionCsv(fs.readFileSync(defFile, "utf8"))) known.add(((p.r << 16) | (p.g << 8) | p.b) >>> 0);
@@ -9511,7 +9839,7 @@ function applyProvinceDiff({ modRoot, gameRoot, dependencyRoots = [], diff, requ
   let srcPath = "";
   try {
     if (fs.existsSync(modBmp)) srcPath = modBmp;
-    else for (const baseRoot of baseRootsFor(dependencyRoots, gameRoot, "map")) {
+    else for (const baseRoot of layersBelow(modRoot, gameRoot, dependencyRoots, "map")) {
       const p = path.join(baseRoot, "map", "provinces.bmp");
       if (fs.existsSync(p)) { srcPath = p; break; }
     }
@@ -9597,7 +9925,7 @@ function applyProvinceDiff({ modRoot, gameRoot, dependencyRoots = [], diff, requ
   let waysBefore = null;
   try {
     let rowsP = readDefinitionFromRoot(modRoot);
-    if (!rowsP.length) for (const r of baseRootsFor(dependencyRoots, gameRoot, "map")) { rowsP = readDefinitionFromRoot(r); if (rowsP.length) break; }
+    if (!rowsP.length) for (const r of layersBelow(modRoot, gameRoot, dependencyRoots, "map")) { rowsP = readDefinitionFromRoot(r); if (rowsP.length) break; }
     const seaColour = new Set(rowsP.filter((d) => d.type === "sea").map((d) => ((d.r << 16) | (d.g << 8) | d.b) >>> 0));
     if ([...overPainted.keys()].some((c) => seaColour.has(c >>> 0))) {
       const m = buildMapModel({ modRoot, gameRoot, dependencyRoots, cacheStableLayers: true });
@@ -9802,7 +10130,8 @@ function applyProvinceDiff({ modRoot, gameRoot, dependencyRoots = [], diff, requ
 function paintedCoastPixels({ modRoot, gameRoot, dependencyRoots = [], img, overPainted }) {
   if (!img || !overPainted || !overPainted.size) return new Map();
   let defRows = modRoot ? readDefinitionFromRoot(modRoot) : [];
-  if (!defRows.length) for (const r of baseRootsFor(dependencyRoots, gameRoot, "map")) { const rows = readDefinitionFromRoot(r); if (rows.length) { defRows = rows; break; } }
+  // the definition.csv that loads (layersBelow, #a-replaced-map-folder-is-painted-by-its-own-files)
+  if (!defRows.length) for (const r of layersBelow(modRoot, gameRoot, dependencyRoots, "map")) { const rows = readDefinitionFromRoot(r); if (rows.length) { defRows = rows; break; } }
   if (!defRows.length) return null;
   const sea = new Map(), idOf = new Map();
   for (const d of defRows) { const c = ((d.r << 16) | (d.g << 8) | d.b) >>> 0; sea.set(c, d.type === "sea"); idOf.set(c, d.id); }
@@ -9928,7 +10257,9 @@ function levelPaintedPixels({ modRoot, gameRoot, dependencyRoots = [], img, diff
 
   const modHm = path.join(modRoot, "map", "heightmap.bmp");
   let srcHm = fs.existsSync(modHm) ? modHm : "";
-  if (!srcHm) for (const r of baseRootsFor(dependencyRoots, gameRoot, "map")) { const q = path.join(r, "map", "heightmap.bmp"); if (fs.existsSync(q)) { srcHm = q; break; } }
+  // ⛔ #a-replaced-map-folder-is-painted-by-its-own-files — the heightmap that LOADS beneath the mod, as writeProvinceHeightmap (the erase
+  // path) finds it: under the mod's own replace_path="map" there is none below. Through baseRootsFor a stroke copied the base game's in.
+  if (!srcHm) for (const r of layersBelow(modRoot, gameRoot, dependencyRoots, "map")) { const q = path.join(r, "map", "heightmap.bmp"); if (fs.existsSync(q)) { srcHm = q; break; } }
   if (!srcHm) return { changed: false, pixels: 0, reason: "no heightmap.bmp" };
 
   let hbuf; try { hbuf = Buffer.from(fs.readFileSync(srcHm)); } catch (e) { return { changed: false, pixels: 0, error: e.message }; }
@@ -10169,7 +10500,7 @@ function dragCountryShape({ modRoot, gameRoot, dependencyRoots = [], tag, dx, dy
   // Effective provinces.bmp (mod → deps → vanilla).
   const modBmp = path.join(modRoot, "map", "provinces.bmp");
   let srcPath = fs.existsSync(modBmp) ? modBmp : "";
-  if (!srcPath) for (const baseRoot of baseRootsFor(dependencyRoots, gameRoot, "map")) { const p = path.join(baseRoot, "map", "provinces.bmp"); if (fs.existsSync(p)) { srcPath = p; break; } }
+  if (!srcPath) for (const baseRoot of layersBelow(modRoot, gameRoot, dependencyRoots, "map")) { const p = path.join(baseRoot, "map", "provinces.bmp"); if (fs.existsSync(p)) { srcPath = p; break; } }
   if (!srcPath) return { ok: false, error: "provinces.bmp not found." };
   const img = readBmp24(fs.readFileSync(srcPath)), W = img.width, H = img.height, rgb = img.rgb;
 
@@ -10521,7 +10852,7 @@ function setProvinceTerrains({ modRoot, gameRoot, dependencyRoots = [], changes 
   let srcPath = "";
   try {
     if (fs.existsSync(modCsv)) srcPath = modCsv;
-    else for (const baseRoot of baseRootsFor(dependencyRoots, gameRoot, "map")) {
+    else for (const baseRoot of layersBelow(modRoot, gameRoot, dependencyRoots, "map")) {   // what LOADS beneath the mod, as setProvinceDefinition reads it
       const p = path.join(baseRoot, "map", "definition.csv");
       if (fs.existsSync(p)) { srcPath = p; break; }
     }
@@ -11590,7 +11921,7 @@ function provinceTouchesWater({ modRoot, gameRoot, dependencyRoots = [], provinc
   let bmpPath = modRoot ? path.join(modRoot, "map", "provinces.bmp") : "";
   if (!bmpPath || !fs.existsSync(bmpPath)) {
     bmpPath = "";
-    let roots = []; try { roots = baseRootsFor(dependencyRoots, gameRoot, "map"); } catch (_) {}
+    let roots = []; try { roots = layersBelow(modRoot, gameRoot, dependencyRoots, "map"); } catch (_) {}
     for (const baseRoot of roots) { const p = path.join(baseRoot, "map", "provinces.bmp"); if (fs.existsSync(p)) { bmpPath = p; break; } }
   }
   if (!bmpPath) return false;
@@ -18174,6 +18505,10 @@ function flipProvinceToSea({ modRoot, gameRoot, dependencyRoots = [], provinceId
   let model = null;
   try { model = buildMapModel({ modRoot, gameRoot, dependencyRoots, cacheStableLayers: true }); } catch (_) { /* minimal mod — no model */ }
   let type = (waterType === "sea" || waterType === "lake") ? waterType : null;
+  // ⛔ #a-tool-made-coast-has-the-rows-generate-land-gives-it — the coast before the erase, from the map as it was (`model`), for the rows
+  // the new coast needs (step 6). ⛔ #a-coast-is-asked-of-the-map — …and for the guard just below, which it answers for every land province.
+  let coastBefore = null;
+  try { if (model) coastBefore = landProvincesTouchingSea({ modRoot, gameRoot, dependencyRoots, model }); } catch (_) { coastBefore = null; }
   if (!type) {
     const prov = model && (model.provinces || []).find((p) => p.id === pid);
     if (prov && (prov.type === "sea" || prov.type === "lake")) type = prov.type; // already water → keep its kind (idempotent)
@@ -18185,17 +18520,19 @@ function flipProvinceToSea({ modRoot, gameRoot, dependencyRoots = [], provinceId
     // province — the workaround was to run Auto-fix between every ring. The wiki: "If bitmap and province
     // definition disagree on whether or not a province is coastal … bitmap's results will be preferred".
     //
-    // The column is still the fast path, because it is right the overwhelming majority of the time and the
-    // bitmap scan is a full pass over provinces.bmp. Only a `false` is second-guessed.
-    else if (prov && (prov.coastal || provinceTouchesWater({ modRoot, gameRoot, dependencyRoots, provinceId: pid, model }))) type = "sea";
+    // ⛔ #a-coast-is-asked-of-the-map — …AND A `true` IS NOT TAKEN AT ITS WORD EITHER. The column was the fast path, and only a `false` was
+    // second-guessed: a ✏ Paint shape stroke over the three sea pixels that were the base game's 3205's only coast, saved, left the column
+    // `true` (the paint save sets no coastal flag), and this flipped 3205 into a sea no ship can reach. HOI4 refuses that map
+    // (fractioned_naval_region), and the drowned land took a railway and 13 buildings with it; Map Errors already knew
+    // (coastal_province_has_no_sea), and the game plays the bitmap's answer. So a land province is asked of the map, whatever its column says:
+    // coastBefore, the walk every flip already made for step 6 (sea only, the seam joined, cached on the bitmap and the province types).
+    // Measured on the base game and the seven installed Workshop maps: every land province whose column says coastal is in it, so nothing
+    // those maps erase today is refused. With no provinces.bmp to ask, or a province of no known type, the column (and the scan) as before.
+    else if (prov && (coastBefore && prov.type === "land" ? coastBefore.has(pid) : (prov.coastal || provinceTouchesWater({ modRoot, gameRoot, dependencyRoots, provinceId: pid, model })))) type = "sea";
     else return { changed: false, isolatedWater: true,
       error: `Province ${pid} isn't coastal — turning an inland province into water makes an isolated sea/lake with no naval connection, which crashes HOI4 (it loads, then divides by zero). Only land that borders the ocean can be erased to water.` };
   }
   const terrain = type === "lake" ? "lakes" : "ocean";
-  // ⛔ #a-tool-made-coast-has-the-rows-generate-land-gives-it — the coast before the erase, from the map as it was (`model`), for the rows
-  // the new coast needs (step 6)
-  let coastBefore = null;
-  try { if (model) coastBefore = landProvincesTouchingSea({ modRoot, gameRoot, dependencyRoots, model }); } catch (_) { coastBefore = null; }
   // (1) retype in definition.csv (sea→ocean / lake→lakes; both continent 0, not coastal).
   const def = setProvinceDefinition({ modRoot, gameRoot, dependencyRoots, provinceId: pid, type, terrain, coastal: false, continent: 0 });
   // (2) find every state that owns it, capturing each state's province list BEFORE removal (to detect empties).
@@ -18469,7 +18806,8 @@ function fixDuplicateProvinceColors({ modRoot, gameRoot, dependencyRoots = [] })
  *  province whichever layer's rows a reader resolves it by, and a layer's rows given back (Delete map folds a cut back, #delete-map-gives-back-the-cut) meet none. */
 function definitionColoursOfEveryLayer({ modRoot, gameRoot, dependencyRoots = [] }) {
   const used = new Set([0]);
-  for (const r of [modRoot, ...baseRootsFor(dependencyRoots, gameRoot, "map")]) {
+  // …past the mod's own replace_path="map" too (worldBeneathRoots): a new colour is unique across every layer, a hidden one included
+  for (const r of [modRoot, ...worldBeneathRoots(dependencyRoots, gameRoot)]) {
     if (!r) continue;
     let text = "";
     try { text = fs.readFileSync(path.join(r, "map", "definition.csv"), "utf8"); } catch (_) { continue; }
@@ -18706,7 +19044,7 @@ function writeAdjacency({ modRoot, gameRoot, dependencyRoots = [], action, from,
       let defs = readDefinitionFromRoot(modRoot);
       // readDefinitionFromRoot reads map/definition.csv, so this is a map lookup even though the line does
       // not say so — #always-pass-the-subpath.
-      if (!defs.length) for (const baseRoot of baseRootsFor(dependencyRoots, gameRoot, "map")) { defs = readDefinitionFromRoot(baseRoot); if (defs.length) break; }
+      if (!defs.length) for (const baseRoot of layersBelow(modRoot, gameRoot, dependencyRoots, "map")) { defs = readDefinitionFromRoot(baseRoot); if (defs.length) break; }
       if (defs.length) { defById = new Map(); for (const d of defs) defById.set(d.id, d); }
     }
     if (defById) {
@@ -18742,7 +19080,7 @@ function writeAdjacency({ modRoot, gameRoot, dependencyRoots = [], action, from,
   const modCsv = path.join(modRoot, "map", "adjacencies.csv");
   let srcPath = "";
   if (fs.existsSync(modCsv)) srcPath = modCsv;
-  else if (!readReplacePaths(modRoot).has("map")) for (const baseRoot of baseRootsFor(dependencyRoots, gameRoot, "map")) { const p = path.join(baseRoot, "map", "adjacencies.csv"); if (fs.existsSync(p)) { srcPath = p; break; } } // mod's own replace_path="map" hides the base file — don't inject it
+  else for (const baseRoot of layersBelow(modRoot, gameRoot, dependencyRoots, "map")) { const p = path.join(baseRoot, "map", "adjacencies.csv"); if (fs.existsSync(p)) { srcPath = p; break; } } // layersBelow: the mod's own replace_path="map" hides the base file — don't inject it
   // #an-adjacency-name-is-encoded-twice — in the file's own encoding, never a bare utf8 read
   const onDisk = srcPath ? decodeAdjacencyCsv(fs.readFileSync(srcPath)) : { text: ADJ_HEADER + "\r\n-1;-1;-1;-1;-1;-1;-1;-1;-1;\r\n", encoding: "utf8" };
   let text = onDisk.text;
@@ -22473,7 +22811,8 @@ function renameStateFileForNameKey({ modRoot, stateId, from, to }) {
     if (nf === f || fs.existsSync(path.join(dir, nf))) return null;
     // A rename that failed is not a no-op to be swallowed (#a-write-that-failed-reported-nothing): say so, and
     // let the caller report it — the key has already moved, so the file name is the half left disagreeing.
-    try { fs.renameSync(path.join(dir, f), path.join(dir, nf)); }
+    // (#a-copy-needs-the-mod-it-is-copied-over — a raw rename: a guarded request journals both names first)
+    try { copyInGuardBeforeRemoving(path.join(dir, f)); copyInGuardBeforeRemoving(path.join(dir, nf)); fs.renameSync(path.join(dir, f), path.join(dir, nf)); }
     catch (e) { return { file: f, to: nf, error: `it could not be renamed (${(e && e.message) || e})` }; }
     return { file: f, to: nf };
   }
@@ -25065,7 +25404,7 @@ function railwayCurvesOverWater({ modRoot, gameRoot, dependencyRoots = [], rows 
   try { model = buildMapModel({ modRoot, gameRoot, dependencyRoots, cacheStableLayers: true }); } catch (e) { return { ok: false, error: e.message }; }
   if (!model || !Array.isArray(model.provinces) || !model.provinces.length) return { ok: false, error: "no definition.csv is readable" };
   let bmp = modRoot ? path.join(modRoot, "map", "provinces.bmp") : "";
-  if (!bmp || !fs.existsSync(bmp)) { bmp = ""; for (const r of baseRootsFor(dependencyRoots, gameRoot, "map")) { const q = path.join(r, "map", "provinces.bmp"); if (fs.existsSync(q)) { bmp = q; break; } } }
+  if (!bmp || !fs.existsSync(bmp)) { bmp = ""; for (const r of layersBelow(modRoot, gameRoot, dependencyRoots, "map")) { const q = path.join(r, "map", "provinces.bmp"); if (fs.existsSync(q)) { bmp = q; break; } } }
   const ex = bmp ? provinceExtents(bmp, model.provinces) : null;
   if (!ex) return { ok: false, error: "no provinces.bmp is readable" };
   let stand = null;
@@ -27111,11 +27450,15 @@ function writeGeneratedProvinceSplit({ modRoot, gameRoot, dependencyRoots = [], 
     // and the types it wrote them for; the raised provinces as the land they are about to be
     const adjacencies = { added: 0, rehomed: 0, leftToAutoFix: 0 };
     let belowAdj = "", belowDef = "";
-    for (const r of baseRootsFor(dependencyRoots, gameRoot, "map")) {
+    for (const r of worldBeneathRoots(dependencyRoots, gameRoot)) {
       if (!belowAdj && fs.existsSync(path.join(r, "map", "adjacencies.csv"))) belowAdj = path.join(r, "map", "adjacencies.csv");
       if (!belowDef && fs.existsSync(path.join(r, "map", "definition.csv"))) belowDef = path.join(r, "map", "definition.csv");
     }
-    const modAdj = path.join(modRoot, "map", "adjacencies.csv"), ownAdj = fs.existsSync(modAdj), src = ownAdj ? modAdj : belowAdj;
+    // …but the rows it carries are the ones that LOAD, as fixAdjacenciesForProvinceTypes takes them: the mod's own file, else the layer
+    // below's only where it loads beneath the mod, never a copy of one the mod's own replace_path="map" hides
+    // (#a-replaced-map-folder-is-judged-by-its-own-files). Without that line the two lists are one, and this is the file it always was.
+    const loadsBelow = layersBelow(modRoot, gameRoot, dependencyRoots, "map").some((r) => samePath(path.join(r, "map", "adjacencies.csv"), belowAdj));
+    const modAdj = path.join(modRoot, "map", "adjacencies.csv"), ownAdj = fs.existsSync(modAdj), src = ownAdj ? modAdj : loadsBelow ? belowAdj : "";
     if (src && belowAdj && belowDef && graph) {
       const srcBytes = fs.readFileSync(src), csv = decodeAdjacencyCsv(srcBytes);
       const raised = new Set(picked.map(Number).concat(write.newIds));
@@ -27568,7 +27911,7 @@ function generatedLandClaim({ modRoot, gameRoot, dependencyRoots = [], adding })
   try {
     const ownCsv = path.join(modRoot, "map", "definition.csv");
     let baseCsv = "";
-    for (const r of baseRootsFor(dependencyRoots, gameRoot, "map")) {
+    for (const r of layersBelow(modRoot, gameRoot, dependencyRoots, "map")) {
       const p = path.join(r, "map", "definition.csv");
       if (fs.existsSync(p)) { baseCsv = p; break; }
     }
@@ -27626,7 +27969,7 @@ function generatedLandClaim({ modRoot, gameRoot, dependencyRoots = [], adding })
     // The continent's NAME, from the map/continent.txt that loads — a definition.csv index is the nth name in
     // it. #always-pass-the-subpath, and the mod's own file wins as it does everywhere else in map/.
     let names = null;
-    for (const r of [modRoot, ...baseRootsFor(dependencyRoots, gameRoot, "map")]) { const l = readContinentList(r); if (l && l.length) { names = l; break; } }
+    for (const r of [modRoot, ...layersBelow(modRoot, gameRoot, dependencyRoots, "map")]) { const l = readContinentList(r); if (l && l.length) { names = l; break; } }
     out.smallestContinent = (names && names[smallest - 1]) || ("continent " + smallest);
 
     let n = parseInt(adding, 10);
@@ -30653,7 +30996,8 @@ function generateLand({ modRoot, gameRoot, dependencyRoots = [], count, province
   // Effective definition.csv → sea province ids + their row index (for a single-pass rewrite).
   const modCsv = path.join(modRoot, "map", "definition.csv");
   let srcCsv = fs.existsSync(modCsv) ? modCsv : "";
-  if (!srcCsv) for (const r of baseRootsFor(dependencyRoots, gameRoot, "map")) { const p = path.join(r, "map", "definition.csv"); if (fs.existsSync(p)) { srcCsv = p; break; } }
+  // …the one that LOADS beneath the mod (layersBelow): under its own replace_path="map" only its own, as setProvinceDefinition reads it
+  if (!srcCsv) for (const r of layersBelow(modRoot, gameRoot, dependencyRoots, "map")) { const p = path.join(r, "map", "definition.csv"); if (fs.existsSync(p)) { srcCsv = p; break; } }
   if (!srcCsv) return { changed: false, error: "definition.csv not found." };
   const lines = fs.readFileSync(srcCsv, "utf8").split("\n");
   const rowIndexById = new Map(), seaIds = [];
@@ -31026,7 +31370,7 @@ function generateLand({ modRoot, gameRoot, dependencyRoots = [], count, province
   if (generatable.length && baseModel) {
     try {
       let bmp = path.join(modRoot, "map", "provinces.bmp");
-      if (!fs.existsSync(bmp)) for (const r of baseRootsFor(dependencyRoots, gameRoot, "map")) { const q = path.join(r, "map", "provinces.bmp"); if (fs.existsSync(q)) { bmp = q; break; } }
+      if (!fs.existsSync(bmp)) for (const r of layersBelow(modRoot, gameRoot, dependencyRoots, "map")) { const q = path.join(r, "map", "provinces.bmp"); if (fs.existsSync(q)) { bmp = q; break; } }
       extents = fs.existsSync(bmp) ? provinceExtents(bmp, baseModel.provinces || []) : null;
       if (extents && extents.H) elevationOf = provinceReliefMeans({ W: extents.W, H: extents.H, ids: extents.pidAt, provinceIds: picked });
       else relief.skipped = "no map/provinces.bmp could be read";
@@ -31402,7 +31746,7 @@ function generateLand({ modRoot, gameRoot, dependencyRoots = [], count, province
   let vpArea = null;
   try {
     let bmp = path.join(modRoot, "map", "provinces.bmp");
-    if (!fs.existsSync(bmp)) for (const r of baseRootsFor(dependencyRoots, gameRoot, "map")) { const q = path.join(r, "map", "provinces.bmp"); if (fs.existsSync(q)) { bmp = q; break; } }
+    if (!fs.existsSync(bmp)) for (const r of layersBelow(modRoot, gameRoot, dependencyRoots, "map")) { const q = path.join(r, "map", "provinces.bmp"); if (fs.existsSync(q)) { bmp = q; break; } }
     if (fs.existsSync(bmp) && keyModel) { const ex = provinceExtents(bmp, keyModel.provinces || []); vpArea = (ex && ex.cnt) || null; }
   } catch (_) { vpArea = null; }
   const coreArea = townCoreArea({ modRoot, gameRoot, dependencyRoots });
@@ -32872,7 +33216,7 @@ function ensureWeatherPositionsForRegion({ modRoot, gameRoot, dependencyRoots = 
   //
   // With the base file hidden the mod correctly starts from empty: tokenCount is then empty and the token falls
   // back to "big", which is the last-resort path the comment below already describes.
-  else if (!readReplacePaths(modRoot).has("map")) for (const baseRoot of baseRootsFor(dependencyRoots, gameRoot, "map")) {
+  else for (const baseRoot of layersBelow(modRoot, gameRoot, dependencyRoots, "map")) {
     const p = path.join(baseRoot, "map", "weatherpositions.txt");
     if (fs.existsSync(p)) { text = fs.readFileSync(p, "utf8"); break; }
   }
@@ -34623,6 +34967,7 @@ function deleteState({ modRoot, gameRoot, dependencyRoots = [], stateId }) {
       // 1 empty state" — and, since B2-2, "state N was the capital only of BBB" — with FATAL empty_capital_state still on the map, and the
       // Delete state button reported success. A file already gone (ENOENT) is the state gone, as before.
       else {
+        copyInGuardBeforeRemoving(p);   // #a-copy-needs-the-mod-it-is-copied-over — a refused request takes nothing more away, and puts this back
         backupAssetBeforeOverwrite(p, "map-deleteState");
         try { fs.unlinkSync(p); }
         catch (e) {
@@ -36059,8 +36404,8 @@ function blankAdjacencySurvivors({ modRoot, gameRoot, dependencyRoots = [], drow
     const modCsv = path.join(modRoot, "map", "adjacencies.csv");
     let src = "";
     if (fs.existsSync(modCsv)) { src = modCsv; out.own = true; }
-    else if (!readReplacePaths(modRoot).has("map")) {
-      for (const r of baseRootsFor(dependencyRoots, gameRoot, "map")) { const p = path.join(r, "map", "adjacencies.csv"); if (fs.existsSync(p)) { src = p; break; } }
+    else {
+      for (const r of layersBelow(modRoot, gameRoot, dependencyRoots, "map")) { const p = path.join(r, "map", "adjacencies.csv"); if (fs.existsSync(p)) { src = p; break; } }
     }
     if (!src) return out;
     for (const a of parseAdjacencies(decodeAdjacencyCsv(fs.readFileSync(src)).text)) {   // the examples quote its names: #an-adjacency-name-is-encoded-twice
@@ -36105,7 +36450,7 @@ function landProvincesInEffectiveDefinition({ modRoot, gameRoot, dependencyRoots
   try {
     const own = modRoot ? path.join(modRoot, "map", "definition.csv") : "";
     let src = own && fs.existsSync(own) ? own : "";
-    if (!src) for (const r of baseRootsFor(dependencyRoots, gameRoot, "map")) { const p = path.join(r, "map", "definition.csv"); if (fs.existsSync(p)) { src = p; break; } }
+    if (!src) for (const r of layersBelow(modRoot, gameRoot, dependencyRoots, "map")) { const p = path.join(r, "map", "definition.csv"); if (fs.existsSync(p)) { src = p; break; } }
     if (!src) return 0;
     for (const line of fs.readFileSync(src, "utf8").split("\n")) {
       const c = line.split(";");
@@ -36123,7 +36468,9 @@ function blankCapitalLineRe() { return /^(\uFEFF?)[ \t]*capital[ \t]*=[ \t]*\d+[
 function blankDefinitionSource({ modRoot, gameRoot, dependencyRoots = [] }) {
   const own = path.join(modRoot, "map", "definition.csv");
   if (fs.existsSync(own)) return own;
-  for (const r of baseRootsFor(dependencyRoots, gameRoot, "map")) { const p = path.join(r, "map", "definition.csv"); if (fs.existsSync(p)) return p; }
+  // …beneath it as the game loads it (layersBelow): none under the mod's own replace_path="map". Through baseRootsFor a copy of the base
+  // game's hidden file was retyped into the mod (#a-replaced-map-folder-is-edited-by-its-own-files).
+  for (const r of layersBelow(modRoot, gameRoot, dependencyRoots, "map")) { const p = path.join(r, "map", "definition.csv"); if (fs.existsSync(p)) return p; }
   return "";
 }
 /**
@@ -36366,13 +36713,15 @@ function blankMapToSeaInto({ modRoot, gameRoot, dependencyRoots = [] }, snapRoot
   let deletedStates = 0;
   const statesDir = path.join(modRoot, "history", "states");
   snapshotInto(statesDir, path.join("history", "states"));
-  for (const f of listTxt(statesDir)) { try { fs.unlinkSync(path.join(statesDir, f)); deletedStates++; } catch (_) {} }
+  // (#a-copy-needs-the-mod-it-is-copied-over — each one asked of the copy guard first: a later step of this click copying the base game's
+  // supply_nodes.txt into a mod whose base mod Nova cannot see is refused, and the request then puts these files back)
+  for (const f of listTxt(statesDir)) { try { copyInGuardBeforeRemoving(path.join(statesDir, f)); fs.unlinkSync(path.join(statesDir, f)); deletedStates++; } catch (_) {} }
 
   // (3) delete all mod supply-area files — they reference now-deleted states.
   let deletedSupply = 0;
   const supplyDir = path.join(modRoot, "map", "supplyareas");
   snapshotInto(supplyDir, path.join("map", "supplyareas"));
-  for (const f of listTxt(supplyDir)) { try { fs.unlinkSync(path.join(supplyDir, f)); deletedSupply++; } catch (_) {} }
+  for (const f of listTxt(supplyDir)) { try { copyInGuardBeforeRemoving(path.join(supplyDir, f)); fs.unlinkSync(path.join(supplyDir, f)); deletedSupply++; } catch (_) {} }
 
   // (4) strip `capital = N` from every mod country file — a capital whose state is gone is refused (capital_state_missing), not a crash.
   //
@@ -37328,19 +37677,102 @@ function deleteCountry({ modRoot, gameRoot, dependencyRoots = [], tag, reassignT
   if (!ownedStates.length && !histFiles.length) {
     return { ok: false, error: `Country ${T} isn't present on the map (no owned states and no country file).` };
   }
+  // ⛔ #a-removed-country-follows-its-mod — A COUNTRY REMOVED AGAIN WHILE ITS STUB IS STILL IN FORCE (given land back by a paint, which
+  // leaves its history files alone): those files are Nova's own stub, and archiving them as they stood made the stub what Restore brought
+  // back, with no capital and nothing of the country. So a stub's file is archived as the removal the stub names archived it
+  // (findRemovalArchive: this store's <TAG>.json, one set aside, or one kept for a folder the mod was in before), with that removal's
+  // capital and name. A stub whose removal Nova no longer keeps is archived as it is, as before, and so is a stub a line was written into
+  // since: Auto-fix and Set capital write a capital line into it once a paint has given the country land (Save stops for a country with
+  // land and no capital, no_capital_at_all), and 1.0.7's Generate land did over a mod whose folder had moved. That file is the country's
+  // history now.
+  const earlierFor = new Map();   // the stub's `when` → { file, snap } | null
+  const carried = histFiles.map((h) => {
+    const named = h.origin === "mod" ? removalNamedByStub(h.content) : null;
+    if (!named || named.tag !== T) return null;
+    if (!earlierFor.has(named.when)) earlierFor.set(named.when, findRemovalArchive(modRoot, T, named.when));
+    const found = earlierFor.get(named.when);
+    const was = found && (found.snap.countryHistory || []).find((e) => e && typeof e.content === "string" && String(e.file || "").toLowerCase() === String(h.file).toLowerCase());
+    return was ? { found, entry: { origin: was.origin, file: h.file, content: was.content } } : null;
+  });
+  const carriedFrom = carried.find(Boolean) || null;
+  // ⛔ #a-state-given-away-is-held-by-its-new-owner (review of the fix) — …AND THE STATES IT HOLDS WITHOUT OWNING THEM. A country removed
+  // while it occupies another's state at the start (Millennium Dawn's SUD in SSU's 225, RWA in DRC's 308) kept that state's undated
+  // `controller = T`: removed with its land to nobody, or to another country, it still held the state, and the answer counted nothing.
+  // Every state the model does not give T whose block names T as its depth-0 controller is archived as an owned one is, and its line is
+  // handed over below (handOverHeldState). Read off the blocks editStateBlock would edit (stateBlockLocator: one read of each file).
+  const ownedIds = new Set(ownedStates.map((s) => s.id));
+  const namesT = new RegExp("controller\\s*=\\s*" + T + "(?![A-Za-z0-9_])", "i");
+  const heldStates = [];
+  {
+    const loc = stateBlockLocator({ modRoot, gameRoot, dependencyRoots });
+    for (const s of model.states) {
+      if (ownedIds.has(s.id)) continue;
+      const blk = loc.block(s.id);
+      if (!blk || !namesT.test(blk)) continue;
+      const h = historyHoldersAt(blk);
+      if (h && h.controller && h.controller.value.toUpperCase() === T) heldStates.push(s);
+    }
+  }
+  // #a-restored-country-leaves-no-copy-of-a-base-state-file — whether the mod already defined each state, as countryHistory's origin
+  // records for a country file: taking the owner off an inherited state copies its whole file into the mod (editStateBlock), and
+  // restoreCountry takes that copy back out once it is the base file again.
+  // (⛔ #a-removal-is-refused-before-it-writes — the file HOI4 keeps each state's block in, asked once: the archive takes its block, as
+  // readEffectiveStateBlock gives it, and the check below asks which file of the mod's own the edit will write)
+  const keepOf = new Map();
+  const keptFor = (id) => { if (!keepOf.has(id)) keepOf.set(id, stateFileTheGameKeeps({ modRoot, gameRoot, dependencyRoots }, id)); return keepOf.get(id); };
+  const archived = (s) => { const k = keptFor(s.id); return { id: s.id, originalBlock: k ? k.found.block : readEffectiveStateBlock({ modRoot, gameRoot, dependencyRoots }, s.id),
+    origin: s.rootPath && samePath(s.rootPath, modRoot) ? "mod" : "base" }; };
+  // ⛔ #a-copy-needs-the-mod-it-is-copied-over — a removal that would copy a base-game file into an add-on whose base mod Nova cannot see
+  // is refused (safe-write.js, off for every other mod), and asked HERE, before the archive below: refused at its first state, the
+  // removal was put back in the mod but its archive stayed, and Manage countries offered to restore a country that was never removed.
+  // The files steps 2 and 3 would make: each state's file the game keeps, under its own name (editStateBlock), and each history stub.
+  if (copyInGuardIsOn(modRoot)) {
+    for (const s of ownedStates.concat(heldStates)) {
+      const keep = keptFor(s.id);
+      const abs = keep && !keep.inMod ? path.join(modRoot, "history", "states", keep.file) : "";
+      const info = abs ? copyInGuardWouldRefuse(abs) : null;
+      if (info) refuseCopyInIfGuarded(abs, info);
+    }
+    for (const h of histFiles) {
+      const abs = path.join(modRoot, "history", "countries", h.file), info = copyInGuardWouldRefuse(abs);
+      if (info) refuseCopyInIfGuarded(abs, info);
+    }
+  }
 
   // 1. Snapshot FIRST (so the removal is fully reversible even if the app dies mid-operation).
   const snap = {
     tag: T, reassignedTo: RT || null, when: new Date().toISOString(),
-    capital: (model.capitals && model.capitals[T]) || null,
-    name: deriveCountryName(histFiles, T),
-    // #a-restored-country-leaves-no-copy-of-a-base-state-file — whether the mod already defined each state, as countryHistory's origin
-    // records for a country file: taking the owner off an inherited state copies its whole file into the mod (editStateBlock), and
-    // restoreCountry takes that copy back out once it is the base file again.
-    states: ownedStates.map((s) => ({ id: s.id, originalBlock: readEffectiveStateBlock({ modRoot, gameRoot, dependencyRoots }, s.id),
-      origin: s.rootPath && samePath(s.rootPath, modRoot) ? "mod" : "base" })),
-    countryHistory: histFiles.map((h) => ({ origin: h.origin, file: h.file, content: h.content })),
+    capital: (model.capitals && model.capitals[T]) || (carriedFrom && carriedFrom.found.snap.capital) || null,
+    name: (carriedFrom && carriedFrom.found.snap.name) || deriveCountryName(histFiles, T),
+    states: ownedStates.map(archived),
+    ...(heldStates.length ? { heldStates: heldStates.map(archived) } : {}),   // ⛔ #a-state-given-away-is-held-by-its-new-owner — states T held, not owned
+    countryHistory: histFiles.map((h, i) => (carried[i] ? carried[i].entry : { origin: h.origin, file: h.file, content: h.content })),
   };
+  // ⛔ #a-removal-is-refused-before-it-writes (bug pass 5, MW-2) — EVERY FILE OF THE MOD'S OWN THE REMOVAL WILL WRITE IS ASKED FIRST.
+  // A read-only state file stopped the edits below part-way: the states before it had already lost T and the archive was written, but
+  // the answer was safeModWrite's for that one file, "Nothing was changed". The retry it asked for archived T again without the states
+  // already changed, so Restore never brought them back (Hearts of Minecraft's SN7 with 113-State_113.txt read-only: 104 kept no owner
+  // and no core). So each state file of the mod's own whose block an edit below changes, and each history file of the mod's own the
+  // stub goes over, is asked first (fs.accessSync W_OK sees Windows' read-only flag), and a read-only one refuses the removal by name
+  // before the archive or any file is written. A file the edit copies in from a layer below is a new file. A file another program has
+  // open passes this check: a write that still fails says what was already done (below).
+  {
+    const willWrite = new Map();   // absolute path -> the name in the mod the answer gives
+    const ask = (s, transform) => {
+      const k = keptFor(s.id);
+      if (k && k.inMod && k.found && transform(k.found.block) !== k.found.block) willWrite.set(path.join(k.dir, k.file), `history/states/${k.file}`);
+    };
+    for (const s of ownedStates) ask(s, (b) => removeCountryFromStateBlock(b, T, RT));
+    for (const s of heldStates) ask(s, (b) => handOverHeldState(b, T, RT));
+    for (const h of histFiles) if (h.origin === "mod") willWrite.set(path.join(modRoot, "history", "countries", h.file), `history/countries/${h.file}`);
+    const readOnly = [];
+    for (const [abs, rel] of willWrite) { try { fs.accessSync(abs, fs.constants.W_OK); } catch (e) { if (!(e && e.code === "ENOENT")) readOnly.push(rel); } }
+    if (readOnly.length) {
+      const one = readOnly.length === 1;
+      const named = readOnly.length <= 3 ? readOnly.join(", ") : `${readOnly.slice(0, 3).join(", ")} and ${readOnly.length - 3} more`;
+      return { ok: false, readOnly, error: `${named} ${one ? "is" : "are"} read-only, and removing ${T} would change ${one ? "it" : "them"}. Nothing was changed. Untick Read-only in ${one ? "the file's" : "each file's"} Properties (right-click it in File Explorer) and try again.` };
+    }
+  }
   // ⛔ #a-removal-archive-lives-outside-the-mod (B2-28) — in Nova's store for the mod, never in the mod: the snapshot is a backup. A
   // country removed again while an earlier removal of it is still on the list: that one is set aside in the store (replaced/), never
   // written over, since it holds what the country had before that first removal. If it cannot be set aside, nothing is changed.
@@ -37359,45 +37791,237 @@ function deleteCountry({ modRoot, gameRoot, dependencyRoots = [], tag, reassignT
   try { fs.writeFileSync(path.join(snapDir, `${T}.json`), JSON.stringify(snap, null, 2), "utf8"); }
   catch (e) { if (earlierSetAside) { try { fs.renameSync(earlierSetAside, path.join(snapDir, `${T}.json`)); } catch (_) { /* it stays set aside, whole */ } } throw e; }
 
-  // 2. Neutralise the land: reassign owner → RT, or drop owner; always drop T's own cores.
-  // ⚠ Match ONLY the token (+ trailing spaces / one newline) — NOT [^\n]* (the rest of the line): state
-  //   blocks are often written compact on a single line ("history = { owner = X add_core_of = X } }"), so
-  //   eating to end-of-line would swallow the following tokens and the closing braces and corrupt the file.
-  const reOwner = new RegExp("[ \\t]*owner\\s*=\\s*" + T + "\\b[ \\t]*\\r?\\n?", "ig");
-  const reCore = new RegExp("[ \\t]*add_core_of\\s*=\\s*" + T + "\\b[ \\t]*\\r?\\n?", "ig");
-  let statesChanged = 0;
-  for (const s of ownedStates) {
-    const r = editStateBlock({ modRoot, gameRoot, dependencyRoots, stateId: s.id }, (block) => {
-      let b = RT ? setOwnerInStateBlock(block, RT) : block.replace(reOwner, "");
-      b = b.replace(reCore, "");
-      return b;
-    });
-    if (r && r.changed) statesChanged++;
+  // ⛔ #a-removal-is-refused-before-it-writes (MW-2) — …AND A WRITE THAT STILL FAILS PART-WAY SAYS WHAT WAS ALREADY DONE. A file another
+  // program has open passes the check above. The edits below stop at it, and the answer passed up was safeModWrite's for that one file,
+  // "Nothing was changed", while the states before it had already lost T. Now: if nothing in the mod was written yet, the archive goes
+  // back as it was (this one set aside in replaced/, never deleted, an earlier one put back where Restore reads it), and "Nothing was
+  // changed" is true. Otherwise the answer names the file it stopped at, the states that already lost T, and says T is on the restorable
+  // list and to Restore it before trying again: removed again first, those states would be missing from what Restore brings back.
+  let statesChanged = 0, controllersFollowed = 0, heldNotOwned = 0, capitalRemoved = false;
+  const lost = [], letGo = [], emptied = [];   // what was written: owned states edited, held states handed over, history files stubbed
+  let at = "";                                 // the file the step under way writes, in the mod
+  const stoppedPartWay = (e) => {
+    const said = String((e && e.message) || e);
+    if (!lost.length && !letGo.length && !emptied.length) {
+      const aside = path.join(snapDir, "replaced", `${T}-${snap.when.replace(/[:.]/g, "-")}-not-removed.json`);
+      let movedAside = false, back = false;
+      try {
+        fs.mkdirSync(path.dirname(aside), { recursive: true });
+        if (fs.existsSync(aside)) throw new Error("a file of that name is there already");
+        fs.renameSync(path.join(snapDir, `${T}.json`), aside);
+        movedAside = true;
+        if (earlierSetAside) fs.renameSync(earlierSetAside, path.join(snapDir, `${T}.json`));
+        back = true;
+      } catch (_) {
+        // T stays on the list, as the answer below says
+        if (movedAside) { try { fs.renameSync(aside, path.join(snapDir, `${T}.json`)); } catch (_) { /* it stays set aside, whole */ } }
+      }
+      if (back) return { ok: false, error: /\bNothing was changed\./.test(said) ? said : `${said.replace(/[.\s]+$/, "")}. Nothing was changed.` };
+    }
+    const why = said.replace(/\s*Nothing was changed\.[\s\S]*$/, "").replace(/[.\s]+$/, "");
+    const ids = (xs) => (xs.length <= 8 ? (xs.length === 1 ? String(xs[0]) : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`) : `${xs.slice(0, 8).join(", ")} and ${xs.length - 8} more`);
+    const done = [];
+    if (lost.length) done.push(`${lost.length === 1 ? "state" : "states"} ${ids(lost)} ${lost.length === 1 ? "has" : "have"} already ${RT ? `gone to ${RT}` : `lost ${T}`}`);
+    if (letGo.length) done.push(`${T} no longer holds ${letGo.length === 1 ? "state" : "states"} ${ids(letGo)}`);
+    // (the first clause is capitalised below, so none starts with a file's path: "History/countries/…" named no folder there is)
+    if (emptied.length) done.push(`Nova's empty placeholder is already in ${emptied.map((f) => `history/countries/${f}`).join(" and ")}`);
+    const said1 = done.length ? done.join("; ") : `nothing in your mod was changed yet`;
+    return { ok: false, tag: T, reassignedTo: RT || null, stoppedAt: at, statesChanged, ...(heldNotOwned ? { heldNotOwned } : {}), capitalRemoved,
+      ...(earlierSetAside ? { earlierSetAside: earlierSetAside.split(path.sep).join("/") } : {}),
+      error: `Nova stopped part-way through removing ${T}, at ${at}: ${why}. ${said1.charAt(0).toUpperCase()}${said1.slice(1)}. ${T} is on the restorable list: Restore it in 🏳 Manage countries before you try again.` };
+  };
+  try {
+    // 2. Neutralise the land: reassign owner → RT, or drop owner; always drop T's own cores.
+    // (⛔ #a-restore-keeps-what-was-written-since — one transform, removeCountryFromStateBlock, which restoreCountry asks again of the
+    //  block it archived to know whether a state is still as this removal leaves it)
+    for (const s of ownedStates) {
+      let held = false;
+      const k = keptFor(s.id);
+      at = k ? `history/states/${k.file}` : `state ${s.id}`;
+      const r = editStateBlock({ modRoot, gameRoot, dependencyRoots, stateId: s.id }, (block) => {
+        // ⛔ #a-state-given-away-is-held-by-its-new-owner — …AND THE REMOVED COUNTRY NO LONGER HOLDS THE LAND. Its states kept their undated
+        // `controller = T`, so vanilla's West Banat (764), given to Hungary, started held by the Yugoslavia just removed (the stub says it
+        // "starts landless"), and with nobody given the land it stayed held by YUG, unowned; the model and Map Errors said nothing. That line
+        // now names the country given the land, or goes, the statement alone, as the owner's does. A controller naming another country is its
+        // occupation and stays; dated blocks are left as written. Restore puts each block back as it was, the line with it.
+        const b = removeCountryFromStateBlock(block, T, RT);
+        const was = historyHoldersAt(block);
+        held = !!(was && was.controller && was.controller.value.toUpperCase() === T);
+        return b;
+      });
+      if (r && r.changed) { statesChanged++; lost.push(s.id); if (held) controllersFollowed++; }
+    }
+    // …and the states it held without owning them (heldStates, above): the same line, handed over the same way; nothing else in them changes
+    for (const s of heldStates) {
+      const k = keptFor(s.id);
+      at = k ? `history/states/${k.file}` : `state ${s.id}`;
+      const r = editStateBlock({ modRoot, gameRoot, dependencyRoots, stateId: s.id }, (block) => handOverHeldState(block, T, RT));
+      if (r && r.changed) { heldNotOwned++; letGo.push(s.id); }
+    }
+
+    // 3. Neutralise the capital: override each country history file (SAME relative name) with an empty,
+    //    comment-only file so no `capital`/setup runs. Mod files are overwritten; base/dependency files are
+    //    shadowed by the same-named mod file. The snapshot holds the originals for restore.
+    const modCountryDir = path.join(modRoot, "history", "countries");
+    at = "history/countries";
+    fs.mkdirSync(modCountryDir, { recursive: true });
+    const stub =
+      `# ${T} removed by Nova Modding Suite on ${snap.when}.\n` +
+      `# The original is archived by Nova, outside this mod — restore it from the map editor's Manage countries list.\n` +
+      `# Intentionally empty: no capital / no setup, so this tag starts landless and the game won't crash.\n`;
+    for (const h of histFiles) { at = `history/countries/${h.file}`; safeModWrite(path.join(modCountryDir, h.file), stub, "map-deleteCountry"); capitalRemoved = true; emptied.push(h.file); }
+  } catch (e) {
+    return stoppedPartWay(e);
   }
 
-  // 3. Neutralise the capital: override each country history file (SAME relative name) with an empty,
-  //    comment-only file so no `capital`/setup runs. Mod files are overwritten; base/dependency files are
-  //    shadowed by the same-named mod file. The snapshot holds the originals for restore.
-  const modCountryDir = path.join(modRoot, "history", "countries");
-  fs.mkdirSync(modCountryDir, { recursive: true });
-  const stub =
-    `# ${T} removed by Nova Modding Suite on ${snap.when}.\n` +
-    `# The original is archived by Nova, outside this mod — restore it from the map editor's Manage countries list.\n` +
-    `# Intentionally empty: no capital / no setup, so this tag starts landless and the game won't crash.\n`;
-  let capitalRemoved = false;
-  for (const h of histFiles) { safeModWrite(path.join(modCountryDir, h.file), stub, "map-deleteCountry"); capitalRemoved = true; }
-
+  // …and the answer names the archive whose history it carried: where it is now, the earlier one set aside above among them
+  const historyFrom = !carriedFrom ? "" : (earlierSetAside && samePath(carriedFrom.found.file, path.join(snapDir, `${T}.json`)) ? earlierSetAside : carriedFrom.found.file);
   return { ok: true, tag: T, reassignedTo: RT || null, statesChanged, capitalRemoved, snapshot: `${T}.json`,
-    ...(earlierSetAside ? { earlierSetAside: earlierSetAside.split(path.sep).join("/") } : {}) };
+    ...(controllersFollowed ? { controllersFollowed } : {}),   // ⛔ #a-state-given-away-is-held-by-its-new-owner
+    ...(heldNotOwned ? { heldNotOwned } : {}),                 // …and the states it held without owning them, whose line was handed over
+    ...(earlierSetAside ? { earlierSetAside: earlierSetAside.split(path.sep).join("/") } : {}),
+    ...(historyFrom ? { historyFrom: historyFrom.split(path.sep).join("/") } : {}) };
+}
+
+// ⛔ #a-removed-country-follows-its-mod — THE ARCHIVE IS KEYED ON THE MOD'S PATH; THE STUB TRAVELS WITH THE MOD.
+// removedCountriesDir is Nova's store for the mod at THIS path (_novaModScopedDir: the folder's name and a hash of its path), and that key
+// must not change (the warning at _novaModScopedDir). So a mod moved or copied to another folder lost every country removed before: the
+// restorable list named none of them while their archives sat under the old key, Generate land, which reads the same list, no longer kept
+// them removed, and removing one again archived the stub in place of the country (1.0.7, test-a-removed-country-follows-its-mod-to-another-
+// folder.js). What travels with the mod is the stub deleteCountry writes over each of the country's history files, whose first line names
+// the removal exactly: its tag and the archive's `when`, to the millisecond. So a removal is found again by that pair, in any of Nova's
+// removal stores (any folder's <TAG>.json, one set aside in replaced/, one retired in restored/), for a stub still IN FORCE: a file of
+// nothing but comments. One a capital or anything else was written into since is a country that stands again. Read only.
+const REMOVAL_STUB_LINE = /^# ([A-Z0-9_]{2,}) removed by Nova Modding Suite on (\S+)\.\r?$/m;
+/** The removal a Nova stub still in force names: { tag, when }, or null for any other text. */
+function removalNamedByStub(content) {
+  const text = String(content || "").replace(/^\uFEFF/, "");
+  const m = REMOVAL_STUB_LINE.exec(text);
+  if (!m) return null;
+  if (!text.split(/\r?\n/).every((l) => { const t = l.trim(); return !t || t.startsWith("#"); })) return null;
+  return { tag: m[1], when: m[2] };
+}
+/** For each tag, the removal named by a stub in force in the mod's OWN history/countries, in a file whose name starts with that tag:
+ *  Map(TAG → when). `onlyTag` reads only that tag's files. A file over 4 KB is never one (a stub is three comment lines) and is not read. */
+function removalStubsInMod(modRoot, onlyTag = "") {
+  const out = new Map();
+  if (!modRoot) return out;
+  const dir = path.join(modRoot, "history", "countries");
+  const mine = onlyTag ? countryHistoryNameMatcher(onlyTag) : null;
+  for (const f of listTxt(dir)) {
+    if (mine && !mine.test(f)) continue;
+    const p = path.join(dir, f);
+    let named = null;
+    try { if (fs.statSync(p).size <= 4096) named = removalNamedByStub(fs.readFileSync(p, "utf8")); } catch (_) { named = null; }
+    if (!named || out.has(named.tag) || (onlyTag && named.tag !== String(onlyTag).toUpperCase())) continue;
+    if (countryHistoryNameMatcher(named.tag).test(f)) out.set(named.tag, named.when);
+  }
+  return out;
+}
+/** Nova's removal stores, this mod's own first: every folder beside removedCountriesDir(modRoot). Empty when none was ever made. */
+function removalStoreDirs(modRoot) {
+  const own = removedCountriesDir(modRoot);
+  const root = path.dirname(own);
+  let dirs = [];
+  try { dirs = fs.readdirSync(root, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => path.join(root, e.name)).sort(); } catch (_) { return []; }
+  return dirs.filter((d) => samePath(d, own)).concat(dirs.filter((d) => !samePath(d, own)));
+}
+/** The archive of the removal of `tag` made at `when`: { file, snap }, or null. The place inside this mod an older Nova kept archives in,
+ *  then in each store (removalStoreDirs) its <TAG>.json and its replaced/ and restored/ folders (<TAG>-<time>.json, or n-<TAG>-… where a
+ *  carry-out found the name taken): the first whose tag and `when` are the stub's exactly. Read only. */
+function findRemovalArchive(modRoot, tag, when, stores = removalStoreDirs(modRoot)) {
+  const T = String(tag || "").toUpperCase();
+  if (!/^[A-Z0-9_]{2,}$/.test(T) || !when) return null;
+  const aside = new RegExp(`^(?:\\d+-)?${T}-.+\\.json$`, "i");
+  const candidates = modRoot ? [path.join(modRoot, REMOVED_COUNTRIES_SUBDIR, `${T}.json`)] : [];
+  for (const store of stores) {
+    candidates.push(path.join(store, `${T}.json`));
+    for (const sub of ["replaced", "restored"]) {
+      let names = [];
+      try { names = fs.readdirSync(path.join(store, sub)).filter((n) => aside.test(n)).sort(); } catch (_) { names = []; }
+      for (const n of names) candidates.push(path.join(store, sub, n));
+    }
+  }
+  for (const file of candidates) {
+    let snap = null;
+    try { snap = JSON.parse(fs.readFileSync(file, "utf8")); } catch (_) { continue; }
+    if (snap && String(snap.tag || "").toUpperCase() === T && snap.when === when) return { file, snap };
+  }
+  return null;
+}
+/** ⛔ #a-removed-country-follows-its-mod — …AND A REMOVAL RESTORED THROUGH ANOTHER FOLDER NO LONGER STANDS IN THIS ONE. A Restore made through
+ *  a removal found again (copyRemovalFoundAgain) leaves the archive that removal made where it is, in the store of the folder it was made
+ *  in. Once the mod is back in that folder (moved back, a copy that restored it put in the original's place, a drive letter given back),
+ *  that archive is still its store's <TAG>.json, and it was listed: a country back on the map showed as removed, Generate land gave it no
+ *  land, and Restore put the removal's state blocks back over what was written since. The archive `snap` is such a one when (i) its
+ *  removal wrote a stub over a history file, (ii) no history file of the tag's in the mod names that removal any more, in force or not,
+ *  and (iii) the same tag and `when` is retired in ANOTHER store's restored/: Restore ran through another folder. A removal that wrote no
+ *  stub, a stub with a line written into it, and a stub replaced by hand with nothing retired elsewhere keep their row, as before.
+ *  Returns the retired twin's path, or "". Read only. */
+function removalRestoredElsewhere(modRoot, snap, stores = removalStoreDirs(modRoot)) {
+  const T = String((snap && snap.tag) || "").toUpperCase();
+  if (!modRoot || !/^[A-Z0-9_]{2,}$/.test(T) || !snap.when) return "";
+  if (!(Array.isArray(snap.countryHistory) && snap.countryHistory.some((h) => h && h.file))) return "";   // (i)
+  const dir = path.join(modRoot, "history", "countries");
+  const mine = countryHistoryNameMatcher(T);
+  for (const f of listTxt(dir)) {                                                                       // (ii)
+    if (!mine.test(f)) continue;
+    let text = "";
+    try { text = fs.readFileSync(path.join(dir, f), "utf8"); } catch (_) { return ""; }   // a file that cannot be read keeps the row
+    if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+    const line = new RegExp(REMOVAL_STUB_LINE.source, "gm");
+    for (let m = line.exec(text); m; m = line.exec(text)) if (m[1] === T && m[2] === snap.when) return "";
+  }
+  const own = removedCountriesDir(modRoot);
+  const retiredName = (n) => { const u = n.toUpperCase(); return u.endsWith(".JSON") && (u.startsWith(T + "-") || (/^[0-9]+-/.test(u) && u.slice(u.indexOf("-") + 1).startsWith(T + "-"))); };
+  for (const store of stores) {                                                                         // (iii)
+    if (samePath(store, own)) continue;
+    let names = [];
+    try { names = fs.readdirSync(path.join(store, "restored")).filter(retiredName).sort(); } catch (_) { continue; }
+    for (const n of names) {
+      let s = null;
+      try { s = JSON.parse(fs.readFileSync(path.join(store, "restored", n), "utf8")); } catch (_) { continue; }
+      if (s && String(s.tag || "").toUpperCase() === T && s.when === snap.when) return path.join(store, "restored", n);
+    }
+  }
+  return "";
+}
+/** ⛔ #a-removed-country-follows-its-mod — the archive this mod's stub for `T` names, COPIED into this mod's own store as <T>.json for
+ *  restoreCountry to restore from: never moved, never over a file of that name (COPYFILE_EXCL), read back and compared byte for byte. A
+ *  copy that is not whole is taken back (this call's own, made a moment ago), so the next Restore finds the original again. Returns
+ *  { from } | { error } | null when the stub names nothing Nova keeps. */
+function copyRemovalFoundAgain(modRoot, T) {
+  const when = removalStubsInMod(modRoot, T).get(T);
+  const found = when ? findRemovalArchive(modRoot, T, when) : null;
+  if (!found) return null;
+  const snapDir = removedCountriesDir(modRoot);
+  const to = path.join(snapDir, `${T}.json`);
+  let copying = false;
+  try {
+    const original = fs.readFileSync(found.file);
+    fs.mkdirSync(snapDir, { recursive: true });
+    copying = true;
+    fs.copyFileSync(found.file, path.join(snapDir, `${T}.json`), fs.constants.COPYFILE_EXCL);
+    if (!fs.readFileSync(to).equals(original)) throw new Error("the copy did not come out byte for byte the same");
+    return { from: found.file.split(path.sep).join("/") };
+  } catch (e) {
+    // only this call's own copy: never a file that stood at that name before it (EEXIST)
+    if (copying && !(e && e.code === "EEXIST")) { try { fs.unlinkSync(to); } catch (_) { /* nothing was made */ } }
+    return { error: `Nova found the removal of ${T} this mod's stub names (${found.file.split(path.sep).join("/")}), but could not copy it into its store for this mod (${String((e && e.message) || e).slice(0, 160)}). Nothing was changed.` };
+  }
 }
 
 /** List the saved (removed, restorable) countries for a mod. Read-only. ⛔ #a-removal-archive-lives-outside-the-mod (B2-28) — from Nova's
  *  store for the mod, and from the place inside the mod where an older Nova kept them until a Remove or Restore click carries them out;
- *  one row per tag, the store's first. */
+ *  one row per tag, the store's first. ⛔ #a-removed-country-follows-its-mod — …and a removal neither holds, found again by the stub in
+ *  force in the mod (findRemovalArchive), with `foundElsewhere` naming the archive; never one Restore already brought back through
+ *  another folder (removalRestoredElsewhere), whose tag is then looked for by its stub like one neither place holds. */
 function listRemovedCountries({ modRoot }) {
   const out = [];
   if (!modRoot) return out;
   const seen = new Set();
+  const stores = removalStoreDirs(modRoot);
+  const restoredElsewhere = new Set();
   for (const dir of [removedCountriesDir(modRoot), path.join(modRoot, REMOVED_COUNTRIES_SUBDIR)]) {
     let files = [];
     try { files = fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isFile() && e.name.toLowerCase().endsWith(".json")).map((e) => e.name); } catch (_) { continue; }
@@ -37407,11 +38031,26 @@ function listRemovedCountries({ modRoot }) {
         const key = String(snap.tag || f).toUpperCase();
         if (seen.has(key)) continue;
         seen.add(key);
+        if (removalRestoredElsewhere(modRoot, snap, stores)) { restoredElsewhere.add(key); continue; }
         out.push({
           tag: snap.tag, name: snap.name || snap.tag, when: snap.when || null,
           reassignedTo: snap.reassignedTo || null, stateCount: (snap.states || []).length, capital: snap.capital || null,
         });
       } catch (_) {}
+    }
+  }
+  if (stores.length) {
+    for (const [tag, when] of removalStubsInMod(modRoot)) {
+      if (seen.has(tag) && !restoredElsewhere.has(tag)) continue;
+      const found = findRemovalArchive(modRoot, tag, when, stores);
+      if (!found) continue;
+      seen.add(tag);
+      const snap = found.snap;
+      out.push({
+        tag: snap.tag, name: snap.name || snap.tag, when: snap.when || null,
+        reassignedTo: snap.reassignedTo || null, stateCount: (snap.states || []).length, capital: snap.capital || null,
+        foundElsewhere: found.file.split(path.sep).join("/"),
+      });
     }
   }
   return out.sort((a, b) => String(b.when).localeCompare(String(a.when)));
@@ -37426,8 +38065,50 @@ function restoreCountry({ modRoot, gameRoot, dependencyRoots = [], tag }) {
   // ⛔ #a-removal-archive-lives-outside-the-mod (B2-28) — read from Nova's store for the mod, once what an older Nova kept inside the mod was
   // carried there; one the carry-out had to leave in the mod is read where it is
   moveRemovalArchivesOutOfMod(modRoot);
-  const storedPath = path.join(removedCountriesDir(modRoot), `${T}.json`);
+  const snapDir = removedCountriesDir(modRoot);
+  const storedPath = path.join(snapDir, `${T}.json`);
   const legacyPath = path.join(modRoot, REMOVED_COUNTRIES_SUBDIR, `${T}.json`);
+  // ⛔ #a-removed-country-follows-its-mod — …never from the archive this folder keeps for a removal Restore has since brought back THROUGH
+  // ANOTHER FOLDER (removalRestoredElsewhere): the country stands here again, and that restore would put the removal's state blocks back
+  // over what was written since. It is refused, and nothing is changed, unless the mod's stub names a LATER removal of the country, made
+  // in another folder after that Restore and found there (findRemovalArchive): the archive kept here is then set aside in replaced/ (never
+  // written over) and the later removal is copied in below and restored, like any removal found again.
+  let restoredElsewhereAside = "";
+  const keptPath = fs.existsSync(storedPath) ? storedPath : (fs.existsSync(legacyPath) ? legacyPath : "");
+  let kept = null;
+  if (keptPath) { try { kept = JSON.parse(fs.readFileSync(keptPath, "utf8")); } catch (_) { kept = null; } }
+  const restoredAt = kept ? removalRestoredElsewhere(modRoot, kept) : "";
+  if (restoredAt) {
+    const later = removalStubsInMod(modRoot, T).get(T);
+    if (!later || keptPath !== storedPath || fs.existsSync(legacyPath) || !findRemovalArchive(modRoot, T, later)) {
+      return { ok: false, error: `${T} was restored already, through another folder (${restoredAt.split(path.sep).join("/")}), and this mod's ${T} history no longer holds the placeholder its removal wrote: ${T} stands here again. Nova did not restore it a second time over what is there now. Nothing was changed.` };
+    }
+    try {
+      fs.mkdirSync(path.join(snapDir, "replaced"), { recursive: true });
+      const aside = path.join(snapDir, "replaced", `${T}-${new Date().toISOString().replace(/[:.]/g, "-")}.json`);
+      if (fs.existsSync(aside)) throw new Error("a file of that name is there already");
+      restoredElsewhereAside = aside;
+      fs.renameSync(path.join(snapDir, `${T}.json`), restoredElsewhereAside);
+    } catch (e) {
+      return { ok: false, error: `Nova could not set aside the removal of ${T} it keeps for this folder, which was restored already through another folder (${String((e && e.message) || e).slice(0, 160)}), so it did not restore the later removal this mod's stub names. Nothing was changed.` };
+    }
+  }
+  // ⛔ #a-removed-country-follows-its-mod — a removal neither place holds, found again by the mod's stub (the mod was moved or copied from
+  // the folder it was removed in), is COPIED into this mod's store first and restored from the copy: the archive it was found as stays
+  // where it is, whole, and the move into restored/ below retires the copy. A copy that cannot be made changes nothing.
+  let foundElsewhere = "";
+  if (!fs.existsSync(storedPath) && !fs.existsSync(legacyPath)) {
+    const copied = copyRemovalFoundAgain(modRoot, T);
+    if (restoredElsewhereAside && (!copied || copied.error)) {
+      // …and what was set aside above goes back under its own name, never over a file of that name
+      let back = false;
+      try { if (!fs.existsSync(storedPath)) { fs.renameSync(restoredElsewhereAside, path.join(snapDir, `${T}.json`)); back = true; } } catch (_) { /* it stays set aside, whole */ }
+      return { ok: false, error: ((copied && copied.error) || `No saved removal found for ${T}.`)
+        + (back ? "" : ` The removal Nova keeps for this folder stays set aside, whole, at ${restoredElsewhereAside.split(path.sep).join("/")}.`) };
+    }
+    if (copied && copied.error) return { ok: false, error: copied.error };
+    if (copied) foundElsewhere = copied.from;
+  }
   const snapPath = !fs.existsSync(storedPath) && fs.existsSync(legacyPath) ? legacyPath : storedPath;
   let snap;
   try { snap = JSON.parse(fs.readFileSync(snapPath, "utf8")); } catch (_) { return { ok: false, error: `No saved removal found for ${T}.` }; }
@@ -37441,31 +38122,120 @@ function restoreCountry({ modRoot, gameRoot, dependencyRoots = [], tag }) {
   // Counting only `changed` conflated the two, and the snapshot was deleted either way. Measured on a
   // scratch mod: ok:true, statesRestored:0 of 2, snapshot gone — and those two original blocks existed
   // nowhere else.
+  //
+  // ⛔ #a-restore-keeps-what-was-written-since (WTS-1) — …AND ONLY WHILE THE STATE IS STILL AS THE REMOVAL LEFT IT. Every archived block was
+  // written back verbatim, never compared with the block there now, so Restore rolled each of the country's states back to the moment of
+  // removal: measured with the page's own requests (Remove LUX → BEL, a Save raising a victory point and adding factories in state 8,
+  // Restore), the whole mod hashed after the restore exactly as before the removal — the Save's edit gone, the answer {ok:true} and the
+  // check after it silent; a province moved into state 8 since was left in no state (FATAL land_not_in_state), and on a world generated
+  // since the old block went over a new state whose provinces it named as sea. Now each block the state has is asked first:
+  //   · still what the removal wrote (removeCountryFromStateBlock of the archived block, its line endings aside; or what Nova 1.0.6 and
+  //     1.0.7 wrote) → the archived block goes back verbatim, as before, so a Restore with nothing done since leaves the mod byte for byte;
+  //   · written since, on some of the same provinces → only T's own lines go back into the block as it is now (putRemovedCountryBack: the
+  //     owner where it is still the one the removal left, T's core), every other line kept, and the answer names the state
+  //     (keptChangesIn; one given to another country since, ownerLeftIn; a line inside a date or a condition not put back, linesLeftOut);
+  //   · on none of the provinces it had (the map was replaced, or the id given to another state since) → nothing is written there; it is
+  //     named in failedStates with that reason, and the removal is kept.
   let statesRestored = 0;
   const alreadyCorrect = [];
   const failedStates = [];
+  const keptChangesIn = [], ownerLeftIn = [], linesLeftOut = [];
+  const linesPutBack = [];                // (bug pass 5) per state written since: which of T's lines went back ({ id, owner, controller, core })
   const copiedByTheRemoval = new Set();   // state files the removal copied into the mod (the snapshot's origin "base")
+  const RT = String(snap.reassignedTo || "").trim().toUpperCase();
   for (const s of (snap.states || [])) {
     if (!s || !Number.isFinite(s.id) || typeof s.originalBlock !== "string") continue;
-    let r = null;
-    try { r = editStateBlock({ modRoot, gameRoot, dependencyRoots, stateId: s.id }, () => s.originalBlock); }
+    const orig = s.originalBlock;
+    const left = removeCountryFromStateBlock(orig, T, RT);
+    const untouched = [left, removeCountryFromStateBlock(orig, T, RT, true)];
+    let how = "", back = null, r = null;
+    try {
+      r = editStateBlock({ modRoot, gameRoot, dependencyRoots, stateId: s.id }, (cur) => {
+        if (untouched.some((x) => sameTextAcrossEol(x, cur))) { how = "untouched"; return orig; }
+        if (sameTextAcrossEol(cur, orig)) { how = "back"; return cur; }
+        const had = liveProvinceIdsIn(orig);
+        if (had.length && !liveProvinceIdsIn(cur).some((p) => had.includes(p))) { how = "replaced"; return cur; }
+        how = "changed";
+        back = putRemovedCountryBack(cur, orig, left, T, RT);
+        return back.block;
+      });
+    }
     catch (e) { failedStates.push({ id: s.id, error: (e && e.message) || String(e) }); continue; }
-    if (r && r.changed) statesRestored++;
-    else if (r && r.error) failedStates.push({ id: s.id, error: r.error });
+    if (r && r.error) { failedStates.push({ id: s.id, error: r.error }); continue; }
+    if (how === "replaced") {
+      failedStates.push({ id: s.id, replaced: true, error: `none of its provinces is one it held when ${T} was removed: the map was replaced, or the id given to another state since` });
+      continue;
+    }
+    if (back && back.ownerLeft) ownerLeftIn.push({ id: s.id, owner: back.owner });
+    else if (r && r.changed) { statesRestored++; if (how === "changed") keptChangesIn.push(s.id); }
     else alreadyCorrect.push(s.id);
-    if (r && !r.error && r.file && s.origin === "base") copiedByTheRemoval.add(r.file);
+    if (back && back.put && r && r.changed) linesPutBack.push({ id: s.id, owner: back.put.owner, controller: back.put.controller, core: back.put.core });
+    if (back && back.leftOut) linesLeftOut.push({ id: s.id, lines: back.leftOut });
+    if (r && r.file && s.origin === "base") copiedByTheRemoval.add(r.file);
+  }
+  // ⛔ #a-state-given-away-is-held-by-its-new-owner — …and each state it held without owning it (snap.heldStates) gets its block back while
+  // it is still as the removal left it (handOverHeldState of the block archived): T holds it again. One changed since — another country's
+  // state, which the modder may have painted or edited after the removal — is left as it is, and the answer names it (heldLeft).
+  let heldRestored = 0;
+  const heldLeft = [];
+  const heldTotal = Array.isArray(snap.heldStates) ? snap.heldStates.length : 0;
+  for (const s of (snap.heldStates || [])) {
+    if (!s || !Number.isFinite(s.id) || typeof s.originalBlock !== "string") continue;
+    const left = handOverHeldState(s.originalBlock, T, String(snap.reassignedTo || "").toUpperCase());
+    let seen = null, r = null;
+    // (⛔ #a-restore-keeps-what-was-written-since — its line endings aside, as an owned state's is asked: editStateBlock writes a block in
+    // its file's own ending)
+    try { r = editStateBlock({ modRoot, gameRoot, dependencyRoots, stateId: s.id }, (b) => { seen = b; return sameTextAcrossEol(b, left) ? s.originalBlock : b; }); }
+    catch (e) { failedStates.push({ id: s.id, error: (e && e.message) || String(e) }); continue; }
+    if (r && r.changed) heldRestored++;
+    else if (r && r.error) { failedStates.push({ id: s.id, error: r.error }); continue; }
+    else if (seen == null || !sameTextAcrossEol(seen, s.originalBlock)) { heldLeft.push(s.id); continue; }
+    if (r && r.file && s.origin === "base") copiedByTheRemoval.add(r.file);
   }
 
-  // 2. Restore country history files: rewrite mod-origin originals; delete our stub for base-origin ones
+  // 2. Restore country history files: rewrite mod-origin originals; take our stub out for base-origin ones
   //    so the dependency/base file shows through again.
+  //
+  // ⛔ #a-restore-keeps-what-was-written-since (WTS-2) — …ASKING FIRST WHAT THE FILE HOLDS NOW. The stub was unlinked unread, with no copy
+  // anywhere: Country Setup saves into it like any history file (it has no notion of a removed country), so the stability, war support and
+  // politics a modder saved for LUX after removing it were gone, while the answer said nothing — measured with the page's own requests,
+  // 'set_stability = 0.55' was in no file anywhere afterwards. Now the stub THIS removal wrote (removalNamedByStub: its tag and `when`,
+  // nothing but comments) is backed up and removed, as deleteState removes a file. Anything else is the modder's, and leaves the mod by a
+  // MOVE into Nova's store for the mod, beside the archive this restore retires (removed_countries/restored/<TAG>-<time>-<file>): the copy
+  // lands and is compared before the file goes (_moveFileOutOfMod), and the answer names where (historyKept). The country's history from
+  // before the removal then loads again — the modder's lines stay out of it, since a file of that name replaces the one beneath it whole
+  // and theirs has no capital. A mod's own file goes back the same way: one written into since is moved out first, and the original
+  // written in its place. A file that cannot be read or taken out stays where it is, the removal is kept, and the answer says so
+  // (historyStuck).
   const modCountryDir = path.join(modRoot, "history", "countries");
+  const restoreStamp = new Date().toISOString().replace(/[:.]/g, "-");   // the history it moves out and the archive it retires share it
+  const historyKept = [], historyStuck = [];
   for (const h of (snap.countryHistory || [])) {
     // #nova-wrote-into-the-drive-root — the snapshot is a file in the mod; a name in it that is a path (`..\..\x.txt`) was
     // written or deleted wherever it pointed. Only a bare file name inside history/countries is restored.
     if (!h || !h.file || String(h.file) !== path.basename(String(h.file)) || /[\\/]/.test(String(h.file)) || /^\.\.?$/.test(String(h.file))) continue;
-    const p = path.join(modCountryDir, h.file);
-    if (h.origin === "mod") { fs.mkdirSync(modCountryDir, { recursive: true }); safeModWrite(p, h.content || "", "map-restoreCountry"); }
-    else { try { fs.unlinkSync(p); } catch (_) {} }
+    const p = path.join(modCountryDir, h.file), rel = `history/countries/${h.file}`;
+    let now = null, unread = "";
+    try { now = fs.readFileSync(p, "utf8"); } catch (e) { if (!(e && e.code === "ENOENT")) unread = String((e && e.message) || e).slice(0, 200); }
+    const named = now == null ? null : removalNamedByStub(now);
+    const ours = !!named && named.tag === T && named.when === snap.when;
+    const moveOut = () => {
+      const m = _moveFileOutOfMod(modRoot, rel, "removed_countries", { stamp: "restored", as: `${T}-${restoreStamp}-${h.file}` });
+      if (m.moved) historyKept.push({ file: rel, to: m.to.split(path.sep).join("/") });
+      else { const why = /^it could not be taken out of your mod \(([\s\S]*)\)$/.exec(String(m.error || "")); historyStuck.push({ file: rel, error: why ? why[1] : (m.error || "it could not be moved") }); }
+      return m.moved;
+    };
+    if (h.origin === "mod") {
+      if (unread) { historyStuck.push({ file: rel, error: unread }); continue; }
+      if (now != null && sameTextAcrossEol(now, h.content || "")) continue;   // already as it was before the removal
+      if (now != null && !ours && !moveOut()) continue;                        // the modder's lines: moved out first, never written over
+      fs.mkdirSync(modCountryDir, { recursive: true });
+      safeModWrite(p, h.content || "", "map-restoreCountry");
+    } else if (ours) {
+      backupAssetBeforeOverwrite(p, "map-restoreCountry");
+      try { fs.unlinkSync(p); }
+      catch (e) { if (!(e && e.code === "ENOENT")) historyStuck.push({ file: rel, error: String((e && e.message) || e).slice(0, 200) }); }
+    } else if (now != null || unread) moveOut();
   }
 
   // 3. #a-restored-country-leaves-no-copy-of-a-base-state-file — …AND THE STATE FILES THE REMOVAL COPIED IN GO BACK OUT. Taking the owner
@@ -37509,9 +38279,10 @@ function restoreCountry({ modRoot, gameRoot, dependencyRoots = [], tag }) {
   //
   // ⛔ #a-removal-archive-lives-outside-the-mod (B2-28) — restored/ is in Nova's store for the mod, not the mod. An archive still inside the
   // mod goes there by the byte-checked move (_moveFileOutOfMod), or stays where it is.
+  // (⛔ #a-restore-keeps-what-was-written-since — …and a history file left in the mod for want of a move is something left to retry too)
   let archived = "";
-  if (!failedStates.length) {
-    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  if (!failedStates.length && !historyStuck.length) {
+    const stamp = restoreStamp;
     if (snapPath === legacyPath) {
       const r = _moveFileOutOfMod(modRoot, path.join(REMOVED_COUNTRIES_SUBDIR, `${T}.json`), "removed_countries", { stamp: "restored", as: `${T}-${stamp}.json` });
       archived = r.moved ? r.to.split(path.sep).join("/") : "";   // could not move it → it stays in place; never a fall back to deleting
@@ -37525,19 +38296,41 @@ function restoreCountry({ modRoot, gameRoot, dependencyRoots = [], tag }) {
       } catch (_) { archived = ""; }   // could not move it → leave it in place; never fall back to deleting
     }
   }
+  // (⛔ #a-restore-keeps-what-was-written-since — a state left as it is because it holds none of the provinces it had is said in words of
+  // its own: "once those states exist" is not what the modder waits for there)
+  const missing = failedStates.filter((f) => !f.replaced), replaced = failedStates.filter((f) => f.replaced);
+  const total = (snap.states || []).length + heldTotal;
+  const ids = (xs) => `${xs.slice(0, 3).map((f) => f.id).join(", ")}${xs.length > 3 ? ", …" : ""}`;
+  const one = (xs) => xs.length === 1;
+  // (…and a history file it could not take out of the mod, WTS-2: the country starts with what that file says until it goes)
+  const retry = missing.length || historyStuck.length;
+  const warning = (missing.length ? `${missing.length} of ${total} state${total === 1 ? "" : "s"} could not be restored (${ids(missing)}). ` : "")
+    + (replaced.length ? `State${one(replaced) ? "" : "s"} ${ids(replaced)} ${one(replaced) ? "holds" : "hold"} none of the provinces ${one(replaced) ? "it" : "they"} held when ${T} was removed (the map was replaced, or the id given to another state since), so Nova left ${one(replaced) ? "it as it is" : "them as they are"}. ` : "")
+    + (historyStuck.length ? `Nova could not take ${historyStuck.map((h) => h.file).join(" and ")} out of your mod (${historyStuck[0].error}), so ${T} starts with what ${one(historyStuck) ? "that file says" : "those files say"}, not the history it had before the removal: close any program that has ${one(historyStuck) ? "it" : "them"} open. ` : "")
+    + (failedStates.length || historyStuck.length ? `The saved removal has been KEPT ${retry ? `so you can try again${missing.length ? " once those states exist" : ""} — restoring ${T} again is safe.` : "— nothing of it is lost."}` : "");
   return {
     ok: true,
     tag: T,
     statesRestored,
     ...(alreadyCorrect.length ? { alreadyCorrect: alreadyCorrect.length } : {}),
     ...(archived ? { archivedTo: archived } : {}),
+    ...(foundElsewhere ? { foundElsewhere } : {}),
+    ...(restoredElsewhereAside ? { earlierSetAside: restoredElsewhereAside.split(path.sep).join("/") } : {}),
     ...(removedCopies.length ? { removedCopies } : {}),
-    ...(failedStates.length ? {
-      failedStates,
-      warning: `${failedStates.length} of ${(snap.states || []).length} state${(snap.states || []).length === 1 ? "" : "s"} ` +
-        `could not be restored (${failedStates.slice(0, 3).map((f) => f.id).join(", ")}${failedStates.length > 3 ? ", …" : ""}). ` +
-        `The saved removal has been KEPT so you can try again once those states exist — restoring ${T} again is safe.`,
-    } : {}),
+    ...(heldRestored ? { heldRestored } : {}),   // ⛔ #a-state-given-away-is-held-by-its-new-owner — states it holds again without owning them
+    ...(heldLeft.length ? { heldLeft } : {}),    // …and those changed since the removal, left as they are
+    // ⛔ #a-restore-keeps-what-was-written-since — states written since the removal: given back by T's own lines alone, the rest kept; one
+    // given to another country since, left that country's; and the lines naming T inside a date or a condition that were not put back
+    ...(keptChangesIn.length ? { keptChangesIn } : {}),
+    ...(linesPutBack.length ? { linesPutBack } : {}),   // (bug pass 5) …and which of T's lines went back into each of them
+    ...(ownerLeftIn.length ? { ownerLeftIn } : {}),
+    ...(linesLeftOut.length ? { linesLeftOut } : {}),
+    // ⛔ #a-restore-keeps-what-was-written-since (WTS-2) — history files written into since the removal, moved out of the mod into Nova's
+    // store ({ file, to }), and those it could not take out ({ file, error })
+    ...(historyKept.length ? { historyKept } : {}),
+    ...(historyStuck.length ? { historyStuck } : {}),
+    ...(failedStates.length ? { failedStates } : {}),
+    ...(warning ? { warning } : {}),
   };
 }
 
@@ -37727,7 +38520,7 @@ function removeStateBlockFromFile(dir, file, id, failures = null) {
   // keeps a list, says which file and why, as repairRegionOverlaps reports a file it cannot write.
   else {
     backupAssetBeforeOverwrite(p, "map-removeStateBlockFromFile");
-    try { fs.unlinkSync(p); }
+    try { copyInGuardBeforeRemoving(p); fs.unlinkSync(p); }   // (#a-copy-needs-the-mod-it-is-copied-over — journaled in a guarded request)
     catch (e) { if (failures) failures.push({ id: parseInt(id, 10), file, error: (e && e.message) || String(e) }); return false; }
   }
   return true;
@@ -38161,7 +38954,7 @@ function renumberStateId(modRoot, oldId, newId, opts = {}) {
     const m = f.match(/^(\d+)(-.*)?\.txt$/i);
     if (m && Number(m[1]) === oldId) {
       const nf = `${newId}${m[2] || ""}.txt`;
-      if (!fs.existsSync(path.join(statesDir, nf))) { try { fs.renameSync(p, path.join(statesDir, nf)); report.renamedTo = nf; } catch (_) {} }
+      if (!fs.existsSync(path.join(statesDir, nf))) { try { copyInGuardBeforeRemoving(p); copyInGuardBeforeRemoving(path.join(statesDir, nf)); fs.renameSync(p, path.join(statesDir, nf)); report.renamedTo = nf; } catch (_) {} }
     }
     break;
   }
@@ -39041,7 +39834,8 @@ function coastFreezeMask({ modRoot, gameRoot, dependencyRoots = [], raster, isLa
   if (off.adjacencies === false) report.adjacencies = { off: true };
   else {
     let csv = modRoot ? path.join(modRoot, "map", "adjacencies.csv") : "";
-    if (!csv || !fs.existsSync(csv)) { csv = ""; for (const r of baseRootsFor(dependencyRoots, gameRoot, "map")) { const q = path.join(r, "map", "adjacencies.csv"); if (fs.existsSync(q)) { csv = q; break; } } }
+    // the adjacencies.csv that LOADS (layersBelow): under the mod's own replace_path="map" the base game's points are no points of this map
+    if (!csv || !fs.existsSync(csv)) { csv = ""; for (const r of layersBelow(modRoot, gameRoot, dependencyRoots, "map")) { const q = path.join(r, "map", "adjacencies.csv"); if (fs.existsSync(q)) { csv = q; break; } } }
     let points = 0;
     // a start or stop point counts its y from the BOTTOM of the map, as a buildings.txt z does (vanilla's 23 points: read that way
     // the median one stands on its own province, read top-down the median one is 99+ px from it)
@@ -39362,6 +40156,53 @@ function provincesBmpHasColor({ modRoot, gameRoot, dependencyRoots = [] }, packe
   } finally { fs.closeSync(fd); }
 }
 
+/** ⛔ #a-province-the-layer-below-left-without-pixels — THE PROVINCES THE LAYER BELOW ALREADY HAS WITH NO PIXELS, by id: the rows of the
+ *  definition.csv the mod would load without its own (the highest layer below that ships one; replace_path honoured) whose colour the
+ *  provinces.bmp it would load the same way never paints. province_no_pixels subtracts them (#inherited-problem-not-yours). Novum
+ *  Vexillum ships one, 13582 — a stateless lake in Central Asia, no pixel of 142,187,162 in its provinces.bmp — and launches; an add-on
+ *  over it with no map files, and one holding NV's definition.csv verbatim (what one Terrain click leaves), were told Save stops for it,
+ *  and every Save of the map stopped. Scanned the way province_too_small's base pass scans, one bit per colour. Null: nothing to
+ *  subtract — no mod, the base game edited directly, a mod replacing map/ outright, or a layer below that cannot be read. Cached per
+ *  pair of files, and dropped with every look-below answer when a layer below changes. */
+const _baseNoPixelCache = lookBelowCache();
+function baseProvincesWithoutPixels(gameRoot, dependencyRoots = [], modRoot = "") {
+  if (!modRoot || (gameRoot && samePath(modRoot, gameRoot))) return null;   // editing the base game directly: it IS yours
+  let defPath = "", bmpPath = "";
+  for (const r of layersBelow(modRoot, gameRoot, dependencyRoots, "map")) {
+    if (!r || samePath(r, modRoot)) continue;
+    const d = path.join(r, "map", "definition.csv"), b = path.join(r, "map", "provinces.bmp");
+    if (!defPath && fs.existsSync(d)) defPath = d;
+    if (!bmpPath && fs.existsSync(b)) bmpPath = b;
+    if (defPath && bmpPath) break;
+  }
+  if (!defPath || !bmpPath) return null;
+  const key = (defPath + "|" + bmpPath).toLowerCase();
+  if (_baseNoPixelCache.has(key)) return _baseNoPixelCache.get(key);
+  let out = null;
+  try {
+    const bb = fs.readFileSync(bmpPath);
+    const bOff = bb.readUInt32LE(10), bW = bb.readInt32LE(18), bH = Math.abs(bb.readInt32LE(22)), bpp = bb.readUInt16LE(28);
+    if (bpp === 24 && bW > 0 && bH > 0) {
+      const bRs = Math.floor((24 * bW + 31) / 32) * 4;
+      const rows = Math.min(bH, Math.floor((bb.length - bOff) / bRs));
+      const painted = new Uint32Array(1 << 19);                       // one bit for each of the 2^24 colours
+      for (let y = 0; y < rows; y++) {
+        const rowO = bOff + y * bRs;
+        for (let x = 0; x < bW; x++) { const o = rowO + x * 3; const k = ((bb[o + 2] << 16) | (bb[o + 1] << 8) | bb[o]) >>> 0; painted[k >>> 5] |= 1 << (k & 31); }
+      }
+      // the rows read as validateMapFiles reads the mod's own: id;r;g;b, the id-0 dummy left out
+      out = new Set();
+      for (const ln of fs.readFileSync(defPath, "utf8").split(/\r?\n/)) {
+        const c = ln.split(";"); if (c.length < 4) continue; const id = parseInt(c[0], 10); if (!Number.isFinite(id) || id <= 0) continue;
+        const k = (((+c[1]) << 16) | ((+c[2]) << 8) | (+c[3])) >>> 0;
+        if (!(painted[k >>> 5] & (1 << (k & 31)))) out.add(id);
+      }
+    }
+  } catch (_) { out = null; }
+  _baseNoPixelCache.set(key, out);
+  return out;
+}
+
 /**
  * File-level + bitmap-shape map checks the model-based validators can't see — the wiki's fatal classes:
  * provinces.bmp must be 24-bit with dimensions ×256 (else HOI4 crashes on startup), province ids in
@@ -39577,7 +40418,18 @@ function validateMapFiles({ modRoot, gameRoot, dependencyRoots = [] }) {
       if (defColors) {
         const absent = [];
         for (const [key, id] of defColors) { const [r, g, b] = key.split(",").map(Number); if (id > 0 && !count.has(((r << 16) | (g << 8) | b) >>> 0)) absent.push(id); }
-        if (absent.length) problems.push({ severity: "error", rule: "province_no_pixels", file: "map/provinces.bmp", provinces: absent.slice(0, 40), message: `${absent.length} province(s) in definition.csv have NO pixels in provinces.bmp (${absent.slice(0, 12).join(", ")}${absent.length > 12 ? ", …" : ""}). HOI4 builds the map and carries on (only a launch started with -debug writes "… has no pixels in provinces.bmp" to error.log); no launch has yet shown what a province with no pixels does after that, so Nova stops Save for it until one does. The colour was painted over entirely; restore it or remove the definition row.` });
+        // ⛔ #a-province-the-layer-below-left-without-pixels — #inherited-problem-not-yours, as province_too_small above and
+        // province_color_not_defined below already were: only a mod that ships either file of the pair can have emptied a province,
+        // and not one the layer below already has with no pixels (baseProvincesWithoutPixels). This rule is in the FATAL set, so an
+        // add-on over Novum Vexillum, which owns neither file, was stopped at every Save over NV's own lake 13582 and told to repaint
+        // or delete a row of a map it does not ship. A province the mod's own paint or rows left without pixels is still reported.
+        let noPixels = absent;
+        if (noPixels.length && !(modOwnsMapFile(modRoot, gameRoot, path.join("map", "provinces.bmp")) || modOwnsMapFile(modRoot, gameRoot, path.join("map", "definition.csv")))) noPixels = [];
+        if (noPixels.length) {
+          const below = baseProvincesWithoutPixels(gameRoot, dependencyRoots, modRoot);
+          if (below && below.size) noPixels = noPixels.filter((id) => !below.has(id));
+        }
+        if (noPixels.length) problems.push({ severity: "error", rule: "province_no_pixels", file: "map/provinces.bmp", provinces: noPixels.slice(0, 40), message: `${noPixels.length} province(s) in definition.csv have NO pixels in provinces.bmp (${noPixels.slice(0, 12).join(", ")}${noPixels.length > 12 ? ", …" : ""}). HOI4 builds the map and carries on (only a launch started with -debug writes "… has no pixels in provinces.bmp" to error.log); no launch has yet shown what a province with no pixels does after that, so Nova stops Save for it until one does. The colour was painted over entirely; restore it or remove the definition row.` });
 
         // ⛔ …AND THE MIRROR: A PAINTED COLOUR WITH NO ROW. #a-painted-colour-needs-a-definition-row
         //
@@ -40797,7 +41649,9 @@ function effectiveUnitStacksSource({ modRoot, gameRoot, dependencyRoots = [] }) 
 
 /**
  * Which rows contradict the province they name. Read-only; used by the validator and by the fixer.
- * Returns { seaTypeOnLand, landTypeOnSea, seaMissingFloor, source, isModsOwn, rows }.
+ * Returns { seaTypeOnLand, landTypeOnSea, seaMissingFloor, source, isModsOwn, rows }. A seaMissingFloor entry is { province, missing
+ * (the FLOOR types the fixer adds), lacking (the REQUIRED types it lacks, which is what the rule fails it on), noRows (true only when
+ * the file gives it no row at all) }.
  */
 function findUnitStackMismatches({ modRoot, gameRoot, dependencyRoots = [], model }) {
   const out = { seaTypeOnLand: [], landTypeOnSea: [], seaMissingFloor: [], source: "", isModsOwn: false, rows: 0 };
@@ -40833,11 +41687,17 @@ function findUnitStackMismatches({ modRoot, gameRoot, dependencyRoots = [], mode
   // A sea province short of the REQUIRED set cannot draw a fleet. Zero of 13,799 across six shipping maps
   // — and it is REQUIRED, not FLOOR, precisely because Novum Vexillum's sea provinces stop at eight types.
   // `missing` is then filled out to the full floor, so a province worth repairing is repaired properly.
+  // #a-unit-stack-message-says-what-it-found — `lacking` and `noRows` say what the rule found: a province turned from land to sea
+  // usually still carries its land rows (NV's 10166 over the base game has seventeen and lacks only 11 and 12), and the message
+  // called every one of them a sea province with "no unit positions at all".
   for (const [pid, k] of kind) {
     if (k !== "sea" || pid < 1) continue;
     const have = seen.get(pid);
     if (UNITSTACK_SEA_REQUIRED.every((t) => have && have.has(t))) continue;
-    out.seaMissingFloor.push({ province: pid, missing: UNITSTACK_SEA_FLOOR.filter((t) => !have || !have.has(t)) });
+    out.seaMissingFloor.push({
+      province: pid, missing: UNITSTACK_SEA_FLOOR.filter((t) => !have || !have.has(t)),
+      lacking: UNITSTACK_SEA_REQUIRED.filter((t) => !have || !have.has(t)), noRows: !have,
+    });
   }
   return out;
 }
@@ -42013,11 +42873,38 @@ function validateMapBitmapRules({ modRoot, gameRoot, dependencyRoots = [] }) {
       const wrong = us.seaTypeOnLand.length + us.landTypeOnSea.length;
       const short = us.seaMissingFloor.length;
       if (wrong || short) {
-        const provs = [...new Set([...us.seaTypeOnLand, ...us.landTypeOnSea].map((r) => r.province))];
-        const bits = [];
-        if (us.seaTypeOnLand.length) bits.push(`${us.seaTypeOnLand.length} naval slot(s) sit on LAND province(s) (${provs.slice(0, 6).join(", ")}${provs.length > 6 ? ", …" : ""})`);
-        if (us.landTypeOnSea.length) bits.push(`${us.landTypeOnSea.length} "ship in port" slot(s) sit on SEA province(s)`);
-        if (short) bits.push(`${short} sea province(s) have no unit positions at all`);
+        // the short sea provinces after the slots' own, so the province the Problems panel zooms to (the first) is the one it was
+        const provs = [...new Set([...us.seaTypeOnLand, ...us.landTypeOnSea, ...us.seaMissingFloor].map((r) => r.province))];
+        // ⛔ #a-unit-stack-message-says-what-it-found — EACH PART FROM ITS OWN LIST: ITS OWN PROVINCES, BY THEIR OWN KIND, AND WHOSE FILE IT
+        // IS. This printed one merged province list after "LAND" and called the land-only slots' provinces "SEA". A lake fails both
+        // tests, so it lands in either list: Novum Vexillum's two lakes — 7349 with sea-only types 11, 12 and 15, 8913 with land-only 19
+        // and 20 — read "3 naval slot(s) sit on LAND province(s) (7349, 8913), 2 "ship in port" slot(s) sit on SEA province(s)". And it
+        // always said the mod "owns a definition.csv and does not" own a unitstacks.txt, although findUnitStackMismatches says whose file
+        // it read (isModsOwn) and NV ships its own 9.8 MB one. A modder following it looked for land, sea and a missing file.
+        // ⛔ …AND THE SHORT SEA PROVINCES TOO. That part said "N sea province(s) have no unit positions at all" of any sea province short
+        // of the required set, and one turned from land to sea keeps its land rows: with NV's map over the base game, 10166 has seventeen
+        // and lacks only 11 and 12. It now names each one and the required types it lacks, and says "none at all" only when that is so.
+        // "Every sea province on the shipping maps carries" them: 23,541 of 23,541 on the eight installed maps that own both files
+        // (measured 2026-12-01; test-a-unit-stack-must-match-its-province.js re-derives the set from them on every run).
+        const on = (list) => {
+          const byKind = new Map();
+          for (const r of list) { const k = r.kind || "untyped"; if (!byKind.has(k)) byKind.set(k, []); if (!byKind.get(k).includes(r.province)) byKind.get(k).push(r.province); }
+          return [...byKind].map(([k, ps]) => `${k} province${ps.length === 1 ? "" : "s"} ${ps.slice(0, 6).join(", ")}${ps.length > 6 ? ", …" : ""}`).join(" and ");
+        };
+        const orList = (a) => (a.length < 2 ? a.join("") : `${a.slice(0, -1).join(", ")} or ${a[a.length - 1]}`);
+        const lacks = (r) => (r.noRows ? `province ${r.province} has no unit positions at all` : `province ${r.province} has no type ${orList(r.lacking || [])}`);
+        const wrongBits = [];
+        if (us.seaTypeOnLand.length) wrongBits.push(`${us.seaTypeOnLand.length} sea-only slot(s) on ${on(us.seaTypeOnLand)}`);
+        if (us.landTypeOnSea.length) wrongBits.push(`${us.landTypeOnSea.length} land-only "ship in port" slot(s) on ${on(us.landTypeOnSea)}`);
+        const shortBit = short
+          ? `${short} sea province(s) lack slot types every sea province on the shipping maps carries (${us.seaMissingFloor.slice(0, 6).map(lacks).join("; ")}${short > 6 ? "; …" : ""})`
+          : "";
+        const head = !us.isModsOwn
+          ? `map/unitstacks.txt still describes the map you started from: ${wrongBits.join(", ")}${wrong && short ? "; and " : ""}${shortBit}.`
+          : wrong
+            ? `This mod's own map/unitstacks.txt has ${wrong} row(s) that its own definition.csv contradicts: ${wrongBits.join(", ")}${short ? `; and ${shortBit}` : ""}.`
+            : `In this mod's own map/unitstacks.txt, ${shortBit}.`;
+        const inherited = us.isModsOwn ? "" : " All six shipping maps that own a definition.csv also own a unitstacks.txt; this mod owns a definition.csv and does not, so it inherits rows describing the ORIGINAL province types.";
         // A WARNING. Novum Vexillum ships this and launches, and hoi4.exe's unitstacks loader (nudgestacks.cpp)
         // checks only ": Invalid province" and ": Invalid stack index" — never a slot's kind against its province.
         // It misplaces counters; it does not stop a load. #a-map-message-matches-what-the-engine-checks
@@ -42025,7 +42912,7 @@ function validateMapBitmapRules({ modRoot, gameRoot, dependencyRoots = [] }) {
           severity: "warning", rule: "unitstacks_disagrees_with_province_type",
           provinces: provs.slice(0, 20),
           items: [...us.seaTypeOnLand, ...us.landTypeOnSea].slice(0, 60),
-          message: `map/unitstacks.txt still describes the map you started from: ${bits.join(", ")}. That file says where HOI4 draws unit counters, and its slot types are province-kind specific — types 11-18 and 30-37 are sea-only (0 rows on land across vanilla's 265,355), 19 and 20 are land-only. All six shipping maps that own a definition.csv also own a unitstacks.txt; this mod owns a definition.csv and does not, so it inherits rows describing the ORIGINAL province types. Auto-fix drops the contradicting slots and gives any new sea province the thirteen every sea province in vanilla has.`,
+          message: `${head} That file says where HOI4 draws unit counters, and its slot types are province-kind specific — types 11-18 and 30-37 are sea-only (0 rows on land across vanilla's 265,355), 19 and 20 are land-only.${inherited} Auto-fix drops the contradicting slots and gives any new sea province the thirteen every sea province in vanilla has.`,
         });
       }
     }
@@ -46463,8 +47350,10 @@ function setCountryCapital({ modRoot, gameRoot, dependencyRoots = [], tag, state
   const T = String(tag || "").trim().toUpperCase(), sid = parseInt(stateId, 10);
   if (!/^[A-Z0-9_]{2,}$/.test(T) || !Number.isFinite(sid)) return { changed: false, error: "Bad tag / state id." };
   const files = findCountryHistoryFiles({ modRoot, gameRoot, dependencyRoots }, T);
-  const modDir = path.join(modRoot, "history", "countries"); fs.mkdirSync(modDir, { recursive: true });
-  if (!files.length) { const f = `${T}.txt`; safeModWrite(path.join(modDir, f), `capital = ${sid}\n`, "map-setCountryCapital"); return { changed: true, file: f, created: true }; }
+  // (the folder is made where a file is written, not up here: a capital that is already the capital writes nothing, not even a folder —
+  // #a-capital-already-there-writes-nothing below)
+  const modDir = path.join(modRoot, "history", "countries");
+  if (!files.length) { const f = `${T}.txt`; fs.mkdirSync(modDir, { recursive: true }); safeModWrite(path.join(modDir, f), `capital = ${sid}\n`, "map-setCountryCapital"); return { changed: true, file: f, created: true }; }
   const target = files.find((x) => x.origin === "mod") || files[0];
   let content = target.content;
   // ⛔ #a-capital-set-only-by-set-capital — …AND EVERY set_capital THE START RUNS ON THIS COUNTRY, POINTED AT THE SAME STATE, in the same
@@ -46497,6 +47386,17 @@ function setCountryCapital({ modRoot, gameRoot, dependencyRoots = [], tag, state
   const everyCase = !pointAll && !repair && toPoint.length < startSets.length
     && setCapitalsLeftDecideEveryCase(content, start, startSets.filter((s) => !toPoint.includes(s)), sid);
   const point = everyCase ? startSets : toPoint, kept = startSets.filter((s) => !point.includes(s));
+  // ⛔ #a-capital-already-there-writes-nothing — SET CAPITAL ON THE STATE THAT ALREADY IS THE CAPITAL CHANGES NOTHING, AND WRITES NOTHING.
+  // This wrote whatever it was asked: on an add-on over Millennium Dawn, Set capital on the USA's own capital (1182) copied MD's whole 49 KB
+  // USA - USA.txt into the add-on, byte for byte, and from then on that copy hid every update MD makes to the USA's history (a mod's file
+  // replaces the same-named one below it wholesale); on a mod over the base game it copied GER - Germany.txt in and dropped the comment on
+  // its capital line (`capital = 64 # Berlin/Brandeburg`), and on a mod already shipping that file it rewrote it, comment lost, a backup
+  // taken. The modder had asked for nothing to change. So when the start's undated line (the one the replace below would rewrite) already
+  // names the state and no start set_capital needs pointing at it, nothing is copied, written or backed up: { changed: false, unchanged }.
+  // Auto-fix skips this case itself (`newCap === cap`), and Generate land and Swap countries count only answers that changed.
+  const lineNow = /(?:^|[^A-Za-z0-9_])capital[ \t]*=[ \t]*(\d+)/.exec(topLevelOnly(maskComments(content)));
+  const lineNamesIt = !!lineNow && parseInt(lineNow[1], 10) === sid;
+  if (!point.length && lineNamesIt) return { changed: false, unchanged: true, file: target.file };
   if (point.length) content = pointSetCapitalDigits(content, point, sid);
   const pointed = { ...(point.length ? { setCapitalPointed: { from: [...new Set(point.map((s) => s.id))], lines: point.length, ...(everyCase ? { everyCase: true } : {}) } } : {}),
     ...(kept.length ? { setCapitalKept: { ids: [...new Set(kept.map((s) => s.id))], lines: kept.length } } : {}) };
@@ -46520,8 +47420,11 @@ function setCountryCapital({ modRoot, gameRoot, dependencyRoots = [], tag, state
   // only what the 1936 start actually reads. Both maskers preserve length, so the offsets address `content`
   // itself and the author's own bytes are spliced back.
   const findable = topLevelOnly(maskComments(content));
-  const cm = /(?:^|[^A-Za-z0-9_])capital[ \t]*=[ \t]*\d+[ \t]*(?:#[^\n\r]*)?/.exec(findable);
-  if (cm) {
+  const cm = /(?:^|[^A-Za-z0-9_])capital[ \t]*=[ \t]*(\d+)[ \t]*(?:#[^\n\r]*)?/.exec(findable);
+  // (⛔ #a-capital-already-there-writes-nothing — a line that already names the state stays as written, its comment with it: the comment
+  // describes that state still. Only the start's set_capital lines pointed above make this write.)
+  if (cm && parseInt(cm[1], 10) === sid) { /* the line stands */ }
+  else if (cm) {
     // The match may start on the character before `capital`; keep it.
     const lead = /^[A-Za-z0-9_]/.test(findable[cm.index]) ? 0 : 1;
     const at = cm.index + lead;
@@ -46553,6 +47456,7 @@ function setCountryCapital({ modRoot, gameRoot, dependencyRoots = [], tag, state
   // but the else branch prepends `capital = N\n`, which is a pocket of LF at line 1 of a CRLF file.
   // Demonstrated: a 5-line all-CRLF country file with no capital line came back 5 CRLF + 1 LF. 1,308 of
   // the installed corpus's country files are entirely CRLF (Rise of Nations, Old World Blues, Road to 56).
+  fs.mkdirSync(modDir, { recursive: true });
   safeModWrite(outPath, matchMapFileEol(target.content, content), "map-setCountryCapital");
   // ⛔ #a-capital-says-the-file-it-copied-in — a country file from a layer below is copied into the mod WHOLE to change one line (France: 36 KB,
   // 1,405 lines), and from then on that layer's changes to it no longer reach the mod; the answer said nothing of it (tool campaign B2-19).
@@ -46835,6 +47739,7 @@ function createCountry({ modRoot, gameRoot, dependencyRoots = [], tag, name, rgb
       if (migratedTags) safeModWrite(tagsFile, tagsTxt, "map-createCountry-migrate");
       // The old file must GO, not merely be superseded: leaving it declares every one of those tags a
       // second time, after the dynamic marker, which is the very thing being fixed.
+      copyInGuardBeforeRemoving(legacyTagsFile);   // (#a-copy-needs-the-mod-it-is-copied-over — journaled in a guarded request)
       fs.unlinkSync(legacyTagsFile);
     } catch (e) {
       // ⚠️ SAY SO. A swallowed failure here leaves the mod carrying BOTH files — every migrated tag
@@ -47121,6 +48026,7 @@ function migrateLegacyRegionBackup(modRoot) {
     const strays = fs.readdirSync(legacyDir).filter((f) => !f.toLowerCase().endsWith(".txt"));
     if (strays.length) return { movedTo: dest, warning: `Copied ${files.length} file(s) out of ${legacyDir}, but left the directory in place because it also holds: ${strays.slice(0, 5).join(", ")}.` };
 
+    for (const f of files) copyInGuardBeforeRemoving(path.join(legacyDir, f));   // (#a-copy-needs-the-mod-it-is-copied-over — all, before any goes)
     for (const f of files) fs.unlinkSync(path.join(legacyDir, f));
     fs.rmdirSync(legacyDir);                       // rmdir, not rmSync -- it refuses a non-empty directory
     return { movedTo: dest, warning: "" };
@@ -47486,6 +48392,7 @@ function _moveFileOutOfMod(modRoot, rel, kind, opts = {}) {
   let made = false;   // `to` holds this call's own copy (`to` was a free name a moment ago)
   const dropOwnCopy = () => { if (made) { try { fs.unlinkSync(to); } catch (_) { /* it stays beside the file: nothing is lost either way */ } } };
   try {
+    copyInGuardBeforeRemoving(live);   // (#a-copy-needs-the-mod-it-is-copied-over — a refused request moves nothing more out; this one comes back)
     const bytes = fs.readFileSync(live);
     fs.mkdirSync(path.dirname(to), { recursive: true });
     made = true;
@@ -47506,6 +48413,57 @@ function _moveFileOutOfMod(modRoot, rel, kind, opts = {}) {
     dropOwnCopy();   // the file itself is untouched: a copy that threw half-way must not stand at its name
     return { moved: false, to: "", error: String((e && e.message) || e).slice(0, 200) };
   }
+}
+
+/** ⛔ #a-backup-copy-left-in-the-mod — WHAT AN OLDER NOVA LEFT INSIDE A MOD, READ ONLY: Mod Health's backup_copy_in_mod row.
+ *
+ *  Nova 1.0.6 and earlier left its own copies inside the mod it edited, and they are still there: 26 map writers copied the file they
+ *  were about to rewrite to a sibling named like it with ".bak" on the end (until d35a4fee), fixFractionedRegions kept
+ *  map/strategicregions_bak/ (until 8efe48b0), and Remove country kept its archives in .nova/removed_countries/ and its restored/
+ *  (until 8cb11c40). The game reads none of them. The launcher uploads the whole mod folder, so they go up to the Workshop with the
+ *  mod: measured 2026-09-16 on the owner's machine, 43 such files and 63.9 MB, one in a subscribed Workshop item.
+ *
+ *  ⛔ ONLY THE NAMES THOSE VERSIONS GAVE THEM, IN THE FOLDERS THEY PUT THEM IN. Each of the 26 writers copied a file sitting directly
+ *  in map/ (buildings.txt, provinces.bmp, definition.csv, adjacencies.csv, rivers.bmp, weatherpositions.txt, railways.txt,
+ *  supply_nodes.txt), a country history file directly in history/countries/, or common/countries/colors.txt; `git log -G` over the
+ *  shipped modules up to 1.0.7 finds no other writer. None wrote below map/'s top level, and none in history/states/. This lister
+ *  once looked under all of map/ and in history/states/ too, and so named a modder's own editor copies there (a backup-on-save in
+ *  map/strategicregions/, say) as copies an older Nova left (review of b1). So it lists: those eight map copies directly in map/; a
+ *  history file's copy (.txt and the ending) directly in history/countries/; colors.txt's directly in common/countries/; the .txt
+ *  files directly in map/strategicregions_bak/; the .json files directly in .nova/removed_countries/ and its restored/. A copy of
+ *  any other file, or one anywhere else in the mod (a tools/ folder of the modder's own), is not listed. The list is history: no
+ *  Nova since writes any of them. Files only, never a folder or a link, and nothing is opened: a name from the listing and a size
+ *  from a stat.
+ *
+ *  Returns [{ rel, bytes, shape }], shape "copy" | "region_backup" | "removal_archive", sorted by rel.
+ *  ⚠️ IT ONLY READS. test-a-backup-must-not-ship-with-the-mod.js lets that ending be spelled in shipped code inside this body alone, and
+ *  only while the body calls nothing that writes, copies, moves or deletes. */
+function findLeftoverBackupsInMod(modRoot) {
+  const out = [];
+  if (!modRoot) return out;
+  const root = path.resolve(modRoot);
+  const entries = (parts) => { try { return fs.readdirSync(path.join(root, ...parts), { withFileTypes: true }); } catch (_) { return []; } };
+  const add = (parts, shape) => {
+    let st = null;
+    try { st = fs.statSync(path.join(root, ...parts)); } catch (_) { st = null; }
+    if (st && st.isFile()) out.push({ rel: parts.join("/"), bytes: st.size, shape });
+  };
+  // [the folder, whether a name in it (lower-cased) is one of the copies the old writers left there] — directly in it, never deeper
+  const MAP_COPIES = new Set(["buildings.txt", "provinces.bmp", "definition.csv", "adjacencies.csv", "rivers.bmp", "weatherpositions.txt",
+    "railways.txt", "supply_nodes.txt"].map((f) => f + ".bak"));
+  const COPIES = [
+    [["map"], (n) => MAP_COPIES.has(n)],
+    [["history", "countries"], (n) => /\.txt\.bak$/.test(n)],
+    [["common", "countries"], (n) => n === "colors.txt.bak"],
+  ];
+  for (const [parts, isCopy] of COPIES) {
+    for (const e of entries(parts)) if (e.isFile() && isCopy(e.name.toLowerCase())) add([...parts, e.name], "copy");
+  }
+  for (const e of entries(["map", "strategicregions_bak"])) if (e.isFile() && /\.txt$/i.test(e.name)) add(["map", "strategicregions_bak", e.name], "region_backup");
+  for (const sub of [[], ["restored"]]) {
+    for (const e of entries([".nova", "removed_countries", ...sub])) if (e.isFile() && /\.json$/i.test(e.name)) add([".nova", "removed_countries", ...sub, e.name], "removal_archive");
+  }
+  return out.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
 }
 
 /** ⛔ #a-refused-move-leaves-no-copy (tool campaign B1-24, B2-30) — a state file a refused edit copied into the mod goes back out, when it holds
@@ -47660,15 +48618,57 @@ function restoreMapBaseline({ modRoot, gameRoot }) {
       const dd = path.join(modRoot, d);
       const staged = dd + ".nova-restoring";
       const aside = dd + ".nova-previous";
+      // ⛔ #a-restore-baseline-stopped-by-an-open-file (WTS-3) — A RESTORE THAT DOES NOT PUT ITS COPY IN PLACE TAKES IT BACK OUT OF THE MOD,
+      // AND A FOLDER IT CANNOT MOVE ASIDE IS SAID IN WORDS. The baseline's copy is staged inside the mod, beside the live folder, which is
+      // then renamed aside; a program holding a file in it open (an editor, an image viewer, the game) refuses that rename. The throw went to
+      // the catch at the end, which answered the bare "EPERM: operation not permitted, rename '…\map' -> '…\map.nova-previous'" and left the
+      // staged copy in the mod: a whole map folder (3.2 MB of the base game's, hundreds of MB on a custom map) that the next Workshop upload
+      // carries and only another Restore took out, while the page said "Restore failed" and nothing of an open file or what to do. Now a
+      // staged copy this restore does not put in place leaves the mod by the move a leftover takes (Nova's baseline_restores store,
+      // unfinished-restore/<dir>): nothing is deleted, and the baseline it copies is untouched either way. The refused swap answers
+      // refused:"held": which folder, that a program has a file in it open, to close it and Restore again — and, when it is so, that nothing
+      // in the mod was changed. test-a-restore-baseline-stopped-by-an-open-file.js.
+      let stagedLeft = "";
+      const unstage = () => {
+        if (!fs.existsSync(staged)) return;
+        const r = _moveOutOfMod(modRoot, d + ".nova-restoring", "baseline_restores", { stamp, as: path.join("unfinished-restore", d) });
+        if (!r.moved) stagedLeft = r.error || "it could not be moved";
+      };
+      const shown = d.split(path.sep).join("/");
+      const stagedLeftSaid = () => (stagedLeft ? ` The baseline's copy of ${shown}/ is still in your mod, at ${shown}.nova-restoring/ (${stagedLeft}); the next 🛟 Restore moves it out.` : "");
+      // (bug pass 5, a follow-up — a copy, or a swap in, that fails and whose staged copy cannot be moved out either says where that copy is:
+      // the error was thrown bare to the catch at the end, which answered it alone, and the copy left in the mod went unsaid)
+      const withStagedLeft = (e) => {
+        if (!stagedLeft) return e;
+        const said = new Error(`${String((e && e.message) || e).replace(/[.\s]+$/, "")}.${stagedLeftSaid()}`);
+        if (e && e.code) said.code = e.code;
+        return said;
+      };
       fs.mkdirSync(path.dirname(dd), { recursive: true });
-      fs.cpSync(s, staged, { recursive: true });        // if this throws, the live dir is untouched
+      try { fs.cpSync(s, staged, { recursive: true }); }   // if this throws, the live dir is untouched
+      catch (e) { unstage(); throw withStagedLeft(e); }
       const hadLive = fs.existsSync(dd);
-      if (hadLive) fs.renameSync(dd, aside);
+      if (hadLive) {
+        try { fs.renameSync(dd, aside); }
+        catch (e) {
+          unstage();
+          const untouched = !restored.length && !movedAside.length && !replacedMovedTo.length && !replacedLeftInMod.length && !leftoversMovedTo.length;
+          const code = (e && e.code) || String((e && e.message) || e).slice(0, 120);
+          // (bug pass 5, a follow-up — "a program has a file in it open" alone only for EBUSY: Windows refuses the rename for a read-only or
+          // protected folder too, with the EPERM or EACCES an open file inside it also gives)
+          const why = code === "EBUSY" ? "a program has a file in it open (an editor, an image viewer, Hearts of Iron IV). Close it and 🛟 Restore again."
+            : "a program has a file in it open (an editor, an image viewer, Hearts of Iron IV), or the folder is read-only. Close the program, or make the folder writable, and 🛟 Restore again.";
+          return { ok: false, refused: "held", ...moves(),
+            error: `Nova could not move your mod's ${shown}/ folder aside to put the baseline's in its place (${code}): ${why}`
+              + (stagedLeft ? stagedLeftSaid() : untouched ? " Nothing in your mod was changed." : "") };
+        }
+      }
       try {
         fs.renameSync(staged, dd);
       } catch (e) {
         if (hadLive && !fs.existsSync(dd)) { try { fs.renameSync(aside, dd); } catch (_) {} }  // put it back
-        throw e;
+        unstage();
+        throw withStagedLeft(e);
       }
       // The swap is done and the restored content is in place: the folder it replaced goes out of the mod, into the store
       if (hadLive) {
@@ -49202,7 +50202,7 @@ function planWeatherPositions({ modRoot, gameRoot, dependencyRoots = [] }, plan,
   const modFile = path.join(modRoot, "map", "weatherpositions.txt");
   let text = "", existed = false;
   if (fs.existsSync(modFile)) { text = fs.readFileSync(modFile, "utf8"); existed = true; }
-  else if (!readReplacePaths(modRoot).has("map")) for (const r of baseRootsFor(dependencyRoots, gameRoot, "map")) {
+  else for (const r of layersBelow(modRoot, gameRoot, dependencyRoots, "map")) {
     const p = path.join(r, "map", "weatherpositions.txt");
     if (fs.existsSync(p)) { text = fs.readFileSync(p, "utf8"); break; }
   }
@@ -49515,7 +50515,7 @@ function rebuildStrategicRegions({ modRoot, gameRoot, dependencyRoots = [], dryR
     const put = (r, bytes) => { try { safeModWrite(path.join(modRoot, ...r.split("/")), bytes, "map-rebuildStrategicRegions-restore", { poolBackup: false }); return true; } catch (e) { putErrors.push({ file: r, error: String((e && e.message) || e).replace(/\s*Nothing was changed\.[\s\S]*$/, "") }); return false; } };
     const below = (r) => {
       const parts = r.split("/");
-      const roots2 = parts[1] === "strategicregions" ? rootsBelow : (readReplacePaths(modRoot).has("map") ? [] : baseRootsFor(dependencyRoots, gameRoot, "map"));
+      const roots2 = parts[1] === "strategicregions" ? rootsBelow : layersBelow(modRoot, gameRoot, dependencyRoots, "map");
       for (const root of roots2) {
         const p = path.join(root, ...parts);
         if (!fs.existsSync(p)) continue;
@@ -49682,6 +50682,7 @@ module.exports = {
   fixDrownedFleetBerths,    // …and its MOVE-ONLY repair: 314 of 426 have a real harbour; 0 need deleting
   fixAirWingsBasedAbroad,   // #a-wing-the-map-sent-abroad — re-keys each such wing to its own country's nearest air base with room
   baseRootsFor,             // #always-pass-the-subpath — exported so a test can prove the subpath cuts roots
+  layersBelow,              // …and what LOADS beneath a mod, its own replace_path too: set-province-terrain judges a row by it
   findIdeologies,           // #new-country-has-vanilla-ideologies — the overlay answer, not vanilla ids
   countryPoliticsLines,     // …and the government block all three country creators write from it
   provinceTouchesWater,     // #erase-can-only-cut-one-province-deep — the bitmap answer, not the stale column
@@ -49814,6 +50815,8 @@ module.exports = {
   paintedHeightsRecordPath,  // ⛔ #a-painted-coast-goes-back-the-way-it-came — where the heights a paint's raise moved are recorded
   PAINTED_HEIGHTS_MAX_ENTRIES,  // …and how many pixels it holds
   migrateLegacyRegionBackup,
+  findLeftoverBackupsInMod,     // ⛔ #a-backup-copy-left-in-the-mod — the copies an older Nova left inside a mod, read only (Mod Health's row)
+  moveFileOutOfMod: _moveFileOutOfMod,   // ⛔ #a-file-leaves-the-mod-by-a-move — server.js takes back a split's files this way (#a-country-gets-its-own-tree)
   flipProvinceToLand,
   generateLand: generateLandInBackupScope,   // #generate-land-evicted-its-own-backups — every caller gets the click's backup scope
   // #a-generated-world-nobody-rules — both asked directly by a test: the first over the six installed maps,
@@ -49941,6 +50944,7 @@ module.exports = {
   stateFileTheGameKeeps,    // #the-state-the-game-keeps — server.js's findStateFile and /api/state-province pick the state HOI4 keeps
   sortByGameFileOrder,      // #the-state-the-game-keeps — server.js's state catalogue sorts its files as hoi4.exe does
   setOwnerInStateBlock,
+  historyHoldersAt,   // ⛔ #a-state-given-away-is-held-by-its-new-owner — a state history's undated owner and controller, with where each stands
   setStateFieldsInBlock,
   editStateBlock,
   writeStateOwner,

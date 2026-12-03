@@ -54,14 +54,14 @@ ok(!!fnSrc, "eraseProvinceLocal was found in public/map.js");
 
 // A coastline: 1 = sea, 2 = coastal land, 3 = land behind it, 4 = land behind THAT, 9 = an isolated inland
 // province touching nothing but land. Only 2 has coastal=true in the definition, exactly like a real map.
-function harness() {
+function harness(column3 = false) {
   const erasedThisStroke = new Set();
   const eraseSkippedInland = new Set();
   const provinceType = new Map([[1, "sea"], [2, "land"], [3, "land"], [4, "land"], [9, "land"]]);
   const provinceDef = new Map([
     [1, { id: 1, type: "sea", coastal: false }],
     [2, { id: 2, type: "land", coastal: true }],
-    [3, { id: 3, type: "land", coastal: false }],
+    [3, { id: 3, type: "land", coastal: column3 }],
     [4, { id: 4, type: "land", coastal: false }],
     [9, { id: 9, type: "land", coastal: false }],
   ]);
@@ -113,15 +113,17 @@ console.log("\n-- …one ring at a time, never further than the water has actual
   ok(h.run(9) === false, "…and so is the province beyond it");
 }
 
-console.log("\n-- the column is still the fast path: only a `false` is second-guessed --");
+console.log("\n-- ⛔ #a-coast-is-asked-of-the-map: a column that says coastal is asked of the map too --");
 {
-  // A province whose column says coastal is taken at its word without consulting the graph at all, which is
-  // what map-data does ("the column is right the overwhelming majority of the time").
-  const h = harness();
-  const before = h.provinceType.get(2);
-  ok(before === "land" && h.run(2) === true, "a column-coastal province needs no neighbour check");
-  ok(/pdef\.coastal/.test(fnSrc), "…and the source still consults the column first", fnSrc.slice(0, 200));
-  ok(/provNeighborsCache/.test(fnSrc), "…falling back to the province-adjacency graph", fnSrc.slice(0, 200));
+  // This section said the opposite until 1.0.8: a province whose column said coastal was taken at its word, the graph never asked. But
+  // nothing updates that column when the map changes — a ✏ Paint shape stroke over a province's only sea pixels leaves it `true` — and
+  // that erase made a sea no ship can reach (the base game's 3205). So the graph is asked whatever the column says
+  // (test-a-coast-is-asked-of-the-map.js holds the rest, with the server).
+  const h = harness(true);   // 3's column says coastal, but it touches only land (2 and 4)
+  ok(h.run(3) === false, "a province whose column says coastal but which touches no sea is refused", [...h.eraseSkippedInland]);
+  ok(h.eraseSkippedInland.has(3), "…and recorded as skipped-inland, so the message can say so");
+  ok(h.run(2) === true && h.run(3) === true, "…until the coast in front of it is erased: then it borders the water, and goes", [...h.eraseSkippedInland]);
+  ok(/provNeighborsCache/.test(fnSrc), "…and the source asks the province-adjacency graph", fnSrc.slice(0, 200));
 }
 
 console.log(`\n=== the erase brush can cut more than one province deep: ${pass} checks, ${fails.length} failed ===`);

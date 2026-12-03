@@ -13,13 +13,18 @@
   const DEFAULT_RENDER_LIMIT = 300;
   let renderLimit = DEFAULT_RENDER_LIMIT;
   let ruleFilter = null; // when set (via a category chip), show only problems of this rule
+  let lastFixOutcome = null; // { mod, html }: the last Fix all's note, shown above that mod's list until a manual Rescan or a mod switch (fixOutcomeHtml)
+  let lastProblemsMod = null; // the activeModPath that lastProblems was scanned for (showFixOutcome)
 
   // Each problem's entity belongs to one maker — so the card can deep-link "Open in <Maker>".
   const MAKER_BY_TYPE = {
     focus: ["index.html", "Focus Tree"], focus_tree: ["index.html", "Focus Tree"],
     idea: ["ideas.html", "National Spirits"], character: ["characters.html", "Characters"],
     event: ["events.html", "Event Maker"], decision: ["decisions.html", "Decision Maker"],
-    tech: ["research.html", "Research Tree"], equipment: ["research.html", "Research Tree"],
+    tech: ["research.html", "Research Tree"],
+    // #equipment-lives-in-military — equipment is edited in the Military tab, which Home's progress strip already links it
+    // to; this sent it to the Research Tree. A `unit` row (a division names group) is chosen in a template there too.
+    equipment: ["army.html", "Military"], unit: ["army.html", "Military"],
     country: ["country-setup.html", "Country Setup"],
   };
   // Friendly category names for the rules (shared by the score sub-line + the filter chips).
@@ -41,6 +46,8 @@
     tech_unknown_folder: "techs without a folder", tech_negative_position: "off-grid techs",
     recruit_character_misplaced: "misplaced recruits",
     dependency_not_found: "a dependency that isn't installed",
+    dependency_not_listed: "a mod under a dependency that isn't listed",   // ⛔ #an-addon-of-an-addon-reads-the-mod-under-it (server.js)
+    backup_copy_in_mod: "backup copies inside the mod",   // ⛔ #a-backup-copy-left-in-the-mod (server.js leftoverBackupCopiesRow)
   };
 
   // THE DETERMINISTIC FIX TIER — the one place that says which problems Nova repairs itself.
@@ -88,12 +95,14 @@
   //   OUT broken_reference             698  which thing they meant is a judgement
   //   OUT focus_no_icon                 213  needs an icon chosen
   //   OUT dependency_not_found           95  the fix is to install or fix the dependency, not to edit a file
+  //   OUT dependency_not_listed         new  a line in descriptor.mod, which no fix of either tier writes
   //   OUT event_option_no_name           54  two answers: name it, or mark the event hidden
   //   OUT file_unbalanced_braces         49  where the brace goes is a guess; the reader already recovers
   //   OUT division_names_group_undefined 15  needs a names list written
   //   OUT country_no_flag                 6  needs an image, not script
   //   OUT event_no_options / no_title   2/1  two answers, same as event_option_no_name
   //   OUT recruit_character_misplaced     2  moving it needs judgement about which history file
+  //   OUT backup_copy_in_mod            new  not a text edit at all: the copies have to leave the mod folder (#a-backup-copy-left-in-the-mod)
   //
   //   OUT focus_self_reference           12  DECLINED DELIBERATELY, and this is the close call. The repair
   //       is single-answer — drop the self-entry — but it comes in two shapes (a sole-entry
@@ -189,6 +198,7 @@
       }
       sel.addEventListener("change", () => {
         localStorage.setItem("activeModPath", sel.value);
+        lastFixOutcome = null; // it was about the other mod
         scan();
       });
     } catch (e) {
@@ -286,7 +296,7 @@
   const RULE_HELP = {
     duplicate_id: "Every focus, idea, event, decision, and tech needs a unique id. When two share one, HOI4 keeps a single definition and the other silently vanishes or behaves unpredictably. Rename one so each id appears only once.",
     division_names_group_undefined: "A division template names a division_names_group, and HOI4 looks it up in common/units/names_divisions. If nothing defines it, every division built from that template is nameless in game. Define the group, or clear the field so the country’s default division names are used.",
-    tooltip_key_no_localization: "custom_effect_tooltip prints the localisation for a key into a tooltip. With no text behind that key the player is shown the raw id instead of a sentence. The effect and its text live in different files, so writing one and forgetting the other is easy — add the key to a localisation file, or drop the tooltip line. One case has no loc key to add: a key spelled with a letter outside ASCII (an accented token, say) can never be a localisation key, so the fix is in the script — point the tooltip at an ASCII key and localise that, or write the text itself in quotes, which the game prints as written.",
+    tooltip_key_no_localization: "custom_effect_tooltip prints the localisation for a key into a tooltip. With no text behind that key the player is shown the raw id instead of a sentence. The effect and its text live in different files, so writing one and forgetting the other is easy — add the key to a localisation file, or drop the tooltip line. One case has no loc key to add: a key spelled with a letter outside ASCII (an accented token, say) can never be a localisation key, so the fix is in the script — point the tooltip at an ASCII key and localise that, or write the text itself in quotes, which the game prints as written. And when the key's text is already written in a .yml the game does not load because of its name (it has to end in _l_english.yml for English), the row names that file and says what to do: rename it, or, when files the game loads already hold other text for its keys (an old copy), copy the key's line into one of them, since a rename would make those texts compete.",
     // #help-text-contradicted-its-own-finding — this said a whole file becomes unreadable and everything in
     // it disappears from the makers. That stopped being true when the readers were taught to close an open
     // block at end of file, the way Clausewitz does, and the finding one line below now says the opposite.
@@ -295,8 +305,8 @@
     country_no_flag: "A country with no gfx/flags/<TAG>.tga gets a blank placeholder everywhere its flag would appear — country select, diplomacy, unit counters, event popups. Only flagged for countries this mod introduces itself. Country Setup → Flag writes the .tga plus the medium/small sizes and the ideology variants from one image.",
     orphan_spirit: "A national spirit only shows up in-game if something grants it. If no focus reward, event, decision, or the country's game-start setup adds it, it's defined but never used. Grant it (the one-click fix adds it at game start) or delete it.",
     broken_reference: "References must point to something that exists in your mod or the base game. A mistyped or renamed id makes the reward/effect silently do nothing, and the game logs an error. Correct the id to match the real one, or create the thing it points to.",
-    missing_localization: "Readable names and descriptions live in localisation .yml files, keyed by id. With no matching key the game shows the raw id (or a blank) instead of a name. Add the loc key — the one-click fix writes a sensible default you can edit. One case has no loc key to add: a key spelled with a letter outside ASCII (an accented name token, say) can never be a localisation key, so the fix is in the script — spell the token in ASCII and localise that, or write the name as a quoted literal.",
-    loc_missing_bom: "HOI4 localisation files must begin with a UTF-8 byte-order mark (BOM). Without it the game ignores the entire file, so every name and description in it breaks. The one-click fix re-saves the file with the BOM and changes nothing else — and if the file turns out to be in an older encoding (Windows-1252, UTF-16) it says so instead of guessing, because re-saving it blindly would replace every accented character.",
+    missing_localization: "Readable names and descriptions live in localisation .yml files, keyed by id. With no matching key the game shows the raw id (or a blank) instead of a name. Add the loc key — the one-click fix writes a sensible default you can edit. One case has no loc key to add: a key spelled with a letter outside ASCII (an accented name token, say) can never be a localisation key, so the fix is in the script — spell the token in ASCII and localise that, or write the name as a quoted literal. And one case has its text already: the key is written in a .yml the game does not load because of its name (a localisation file's name has to end in _l_english.yml for English). The row names that file and says what to do: rename it, or, when files the game loads already hold other text for its keys (an old copy), copy the key's line into one of them, since a rename would make those texts compete.",
+    loc_missing_bom: "HOI4 localisation files must begin with a UTF-8 byte-order mark (BOM). Without it the game ignores the entire file, so every name and description in it breaks. The one-click fix re-saves the file with the BOM and changes nothing else — and if the file turns out to be in an older encoding (Windows-1252, UTF-16) it says so instead of guessing, because re-saving it blindly would replace every accented character. A BOM is not all a file needs: its name has to end in _l_<language>.yml (_l_english.yml for English; localisation/languages.yml excepted), or the game skips it whatever its encoding. Then the row says so, names the file to rename it to, and offers no button, since a BOM alone would change nothing in game; once the file has its new name, the button is there. When files the game loads already hold other text for its keys, the row says that too: renaming it would make those texts compete.",
     loc_duplicate_key: "The same localisation key is defined more than once in one file. HOI4 keeps only the last occurrence, so the earlier copies are dead text — typically an accidental copy-paste that silently overwrote the string you meant. Delete the duplicate lines (or rename them if they were supposed to be different keys).",
     focus_icon_unresolved: "The focus names a sprite that nothing declares — not this mod, its dependencies, or the base game. In game the node draws the default \"?\" placeholder, exactly like a focus with no icon at all. Sprite names are case-sensitive: GFX_goal_generic_Neutrality_focus does not find GFX_goal_generic_neutrality_focus, so check the capitals as well as the spelling. Nova's focus editor substitutes its own placeholder image for a missing sprite, so the node can look right there while the game shows a question mark.",
     loc_duplicate_key_across_files: "The same key is defined with DIFFERENT text in two files of the same language. This is the one HOI4 has no rule for: within a single file it keeps the last line, but between two files the wiki says the winner \"does not seem to have a consistent pattern\" — so which text a player sees is not something you chose, and it can differ between installs. Keep the wording you want in one file and delete it from the other. Nova will not pick for you: that is the author's call, so there is no auto-fix.",
@@ -309,6 +319,8 @@
     tech_unknown_folder: "This technology is assigned to a research folder that isn't defined, so it won't appear in any research tab. Use an existing folder name, or create the custom folder it expects.",
     tech_negative_position: "A technology at a negative grid position can render off-screen or overlap others in the research tree. Give it a non-negative x/y position.",
     recruit_character_misplaced: "recruit_character only runs in a country's game-start history file. Inside a focus, event, or decision it does nothing. Move the recruit into the country's history setup, or use the appropriate runtime effect.",
+    // ⛔ #a-backup-copy-left-in-the-mod — never spells the files' ending: the names on the card come from disk (server.js)
+    backup_copy_in_mod: "Nova 1.0.6 and earlier kept an extra copy of some of the files it rewrote right beside them, inside your mod: buildings.txt, provinces.bmp, definition.csv, adjacencies.csv, rivers.bmp, weatherpositions.txt, the railway and supply files, the country colours and the country history files. The region repair kept its backup folder there too (map/strategicregions_bak), and Remove country its archives (.nova/removed_countries): leave those where they are if you may want the countries back, since Restore reads them there and your next Remove or Restore moves them out of the mod for you. The game never reads any of them, but the launcher uploads the whole mod folder, so they go up to the Workshop with your mod, and the copy of a map picture can be tens of megabytes. Nova keeps its backups outside the mod now. Only copies with the names those versions gave them, in the folders they put them in, are listed: a copy you keep of any other file, or anywhere else in the mod, is not.",
   };
 
   function renderProblems() {
@@ -342,10 +354,12 @@
 
     if (!lastProblems.length) {
       box.innerHTML = '<div class="mh-empty">✓ No problems found. Every spirit is granted and all references resolve.</div>';
+      showFixOutcome(box);
       return;
     }
     if (!list.length) {
       box.innerHTML = '<div class="mh-empty">No problems match' + (q ? ' “' + escapeHtml(searchQuery.trim()) + '”' : " this filter") + ". 🎉</div>";
+      showFixOutcome(box);
       return;
     }
     // errors first, then warnings
@@ -393,6 +407,10 @@
         // deterministic tier already says as much — "the fix is to install or fix the dependency, not to
         // edit a file".
         "dependency_not_found",
+        // ⛔ #an-addon-of-an-addon-reads-the-mod-under-it — the same file and the same risk: the repair is one more line in
+        // descriptor.mod's dependencies, and the AI path handed the descriptor to a model would rewrite the very block that
+        // decides which mods Nova reads. The row names the line to add.
+        "dependency_not_listed",
         // ⛔ THE CARD CONTRADICTED ITS OWN EXPLANATION. This rule's help text ends "Nova will not pick for
         // you: that is the author's call, so there is no auto-fix" — and the card offered one anyway. Which
         // of two different wordings survives is exactly the judgement the text says Nova will not make.
@@ -424,6 +442,10 @@
         // into focus_no_icon, which mod-index itself says renders the identical "?" in game: laundering,
         // reported as a fix.
         "focus_icon_unresolved",
+        // ⛔ #a-backup-copy-left-in-the-mod — the copies an older Nova left inside the mod. Their repair is to take files OUT of the
+        // mod folder, not a text edit in a file that exists, which CLAUDE.md keeps out of both tiers; and the file the row names is a
+        // copy the game never reads, so the AI path would be handed the one file whose contents do not matter.
+        "backup_copy_in_mod",
       ]);
       // ⭐ THE OTHER HALF OF THE ANSWER, and the reason three rules had to be withdrawn in one night.
       //
@@ -461,8 +483,14 @@
       // missing content (asking a model to invent a vanilla event into somebody's mod) or to edit the
       // descriptor. The scanner marks those `autoFix: false` rather than making the card re-read its own
       // sentence to work it out. #replace-path
-      if (p.file && !NO_AUTOFIX.has(p.rule) && p.autoFix !== false) {
-        const deterministic = isDeterministicFix(p);
+      //
+      // #a-differing-duplicate-got-a-dead-ai-button — and a rule in the deterministic tier whose gate refuses THIS problem
+      // has no fix of either kind. loc_duplicate_key is a derivation only when the copies match; the 46% that differ fell
+      // through to "✨ AI Auto-Fix", whose confirm promised "Every copy says exactly the same thing", and the server's own
+      // loc_duplicate_key branch refuses them before the AI path is reached. Which text survives is the author's call.
+      const deterministic = isDeterministicFix(p);
+      const tierDeclines = !deterministic && Object.prototype.hasOwnProperty.call(DETERMINISTIC_FIXES, p.rule);
+      if (p.file && !NO_AUTOFIX.has(p.rule) && p.autoFix !== false && !tierDeclines) {
         const label = p.rule === "loc_missing_bom" ? "🩹 Add the BOM"
           : (deterministic ? "🩹 Auto-fix" : "✨ AI Auto-Fix");
         const bg = deterministic ? "#1f6feb" : "#5d3b8e";
@@ -476,6 +504,34 @@
         // does not read its absence as "Nova forgot".
         fixHtml += '<div class="mh-nofix" style="margin-top: 8px; font-size:12px; color:#8b949e;">' +
             '🚫 No auto-fix: the key the game reads here cannot be a localisation key, and writing any other key would change nothing in game. The repair is in the script, as above.' +
+          '</div>';
+      } else if (p.locTextInUnloadedFile) {
+        // #a-misnamed-loc-file-is-not-loaded — the text is already written, in a file the game skips because of its name: say why
+        // there is no button, as above. #a-rename-that-makes-two-texts-compete — and what to do is the row's: rename that file, or,
+        // when renaming it would make its other keys compete (`competingKeys`), copy this key's line across.
+        fixHtml += '<div class="mh-nofix" style="margin-top: 8px; font-size:12px; color:#8b949e;">' +
+            '🚫 No auto-fix: this text is already written, in ' + escapeHtml(p.locTextInUnloadedFile) + ', which the game does not load because of its name. ' +
+            (p.competingKeys > 0
+              ? 'Copy its line into a file the game loads, as above; Nova writes no made-up text in place of the one already written.'
+              : 'Rename that file, as above; a second copy of the text would compete with it once it loads.') +
+          '</div>';
+      } else if (p.rule === "loc_missing_bom" && p.notLoadedByName) {
+        // #a-misnamed-loc-file-is-not-loaded — a BOM alone does not make the game load a file it skips by its name, so the scan offers
+        // no "Add the BOM" for it: say why, as above. It stays on the list until the file is renamed (or its lines copied across).
+        fixHtml += '<div class="mh-nofix" style="margin-top: 8px; font-size:12px; color:#8b949e;">' +
+            '🚫 No auto-fix: the game skips this file because of its name, and a BOM alone would not change that. ' +
+            (p.competingKeys > 0
+              ? 'Copy any line you still need from it into a file the game loads, as above.'
+              : 'Rename it, as above, and Mod Health offers “Add the BOM” for it under its new name.') +
+          '</div>';
+      } else if (p.rule === "loc_duplicate_key" && p.allIdentical === false) {
+        // #a-differing-duplicate-got-a-dead-ai-button — say why there is no button, as above.
+        // #the-same-text-is-not-different-text — and say it truly: copies whose text matches but whose lines do not (a comment,
+        // the number after the colon) are not "different things"; the fix removes only lines that match whole.
+        fixHtml += '<div class="mh-nofix" style="margin-top: 8px; font-size:12px; color:#8b949e;">' +
+            (p.sameText === true
+              ? '🚫 No auto-fix: every copy says the same thing, but the lines differ outside the quotes, and Nova removes only lines that match whole, so a note on one is not lost. Delete the earlier copies yourself. HOI4 uses the last one.'
+              : '🚫 No auto-fix: the copies say different things, so which one you meant is your call. HOI4 uses the last one.') +
           '</div>';
       }
 
@@ -524,8 +580,59 @@
           '<button class="mh-fixallbtn" type="button">Fix all ' + autoFixable.length + '</button>' +
         "</div>");
     }
+    showFixOutcome(box);
 
     // (The "by type" triage now lives in the clickable #mhCats chips above the list — see renderCats.)
+  }
+
+  // #fix-all-outcome-wiped — WHAT FIX ALL DID, KEPT FOR THE RESCAN THAT FOLLOWS IT.
+  //
+  // The outcome was written into the button alone, and every Fix all ends in a rescan that replaces #content, banner and
+  // button with it, 0.7 s later. So "✓ Fixed 3 · 2 failed" flashed past, WHY those two failed, which the reply carries row
+  // by row ("That file is not valid UTF-8…"), was never shown at all, and a refusal of the whole request (a Workshop
+  // download, a mod folder that is gone) flashed past the same way. On a mod the size of Millennium Dawn the rescan is ~23 s
+  // of "Scanning mod…", and then the list looks as if nothing was tried. The note now stays above the list until the next
+  // manual Rescan or mod switch.
+  //
+  // It still rescans when the whole request is refused. That reply's `error` also comes from the route's outer catch, which
+  // can be reached after earlier files in the batch were written, so a refusal is not proof the disk is unchanged, and a
+  // list showing problems already fixed would be worse than a slow one.
+  const MAX_FIX_REASONS = 5;
+  function fixOutcomeHtml(data, failure) {
+    const note = (border, body) => '<div class="mh-fixoutcome" style="margin:0 0 12px; padding:10px 14px; border:1px solid ' + border +
+      '; border-radius:8px; background:#0d1117; color:#c9d1d9; font-size:13px; line-height:1.5;">' + body + "</div>";
+    if (failure) return note("#f85149", "✗ <b>Fix all failed:</b> " + escapeHtml(failure));
+    const d = data || {};
+    const fixed = d.fixed || 0, failed = d.failed || 0, files = d.filesWritten || 0;
+    const count = (n, one, many) => n + " " + (n === 1 ? one : many);
+    let body = (failed ? "⚠️" : "✓") + " <b>Fix all</b> fixed " + count(fixed, "problem", "problems") + " in " + count(files, "file", "files") +
+      (failed ? ", and " + failed + " could not be fixed:" : ".");
+    if (failed) {
+      // One line per distinct reason, naming the first few problems it stopped.
+      const reasons = new Map();
+      for (const r of Array.isArray(d.results) ? d.results : []) {
+        if (!r || !r.error) continue;
+        const why = String(r.error);
+        if (!reasons.has(why)) reasons.set(why, []);
+        reasons.get(why).push(String(r.entityId || r.rule || "?"));
+      }
+      const list = [...reasons];
+      body += '<ul style="margin:6px 0 0; padding-left:20px;">' + list.slice(0, MAX_FIX_REASONS).map(([why, ids]) =>
+        "<li>" + escapeHtml(why) + ' <span style="color:#8b949e;">(' +
+          escapeHtml(ids.slice(0, 3).join(", ") + (ids.length > 3 ? " and " + (ids.length - 3) + " more" : "")) + ")</span></li>").join("") + "</ul>";
+      if (list.length > MAX_FIX_REASONS) {
+        body += '<div style="color:#8b949e;">…and ' + count(list.length - MAX_FIX_REASONS, "other reason", "other reasons") + ".</div>";
+      }
+    }
+    return note(failed ? "#d29922" : "#2ea043", body);
+  }
+  // #fix-all-note-follows-its-mod — and only above the list of the mod it is about. The Active Mod selector stays live while
+  // a Fix all runs, which on a big mod is seconds, and its reply can land after a switch. Then mod A's "✓ Fix all fixed 2
+  // problems" was drawn above mod B's list, by the rescan that follows the reply or by the switch's own scan, which a server
+  // busy with the batch (fix-batch is synchronous) answers after it. The note carries the mod it was sent for, and the list
+  // the mod it was scanned for.
+  function showFixOutcome(box) {
+    if (lastFixOutcome && lastFixOutcome.mod === lastProblemsMod) box.insertAdjacentHTML("afterbegin", lastFixOutcome.html);
   }
 
   // Run every deterministic auto-fix in sequence. Each call re-reads the file fresh and is backed up
@@ -559,10 +666,12 @@
       if (data.error) throw new Error(data.error);
       ok = data.fixed || 0;
       fail = data.failed || 0;
+      lastFixOutcome = { mod: modPath, html: fixOutcomeHtml(data) };
       btn.textContent = "✓ Fixed " + ok + (fail ? " · " + fail + " failed" : "")
         + " in " + (data.filesWritten || 0) + " file" + ((data.filesWritten === 1) ? "" : "s") + " — rescanning…";
     } catch (e) {
       fail = targets.length;
+      lastFixOutcome = { mod: modPath, html: fixOutcomeHtml(null, (e && e.message) || "Fix all failed") };
       btn.textContent = "✗ " + (e && e.message ? e.message : "Fix all failed") + " — rescanning…";
     }
     setTimeout(scan, 700);
@@ -642,6 +751,21 @@
           status.textContent = "⚠ " + data.refWarning.trim();
           return; // no rescan: nothing was actually granted, and a rescan would say otherwise
         }
+        // ⛔ #an-add-the-inherited-history-has-copies-it — `unchanged`: the country's history already grants the spirit in the
+        // top-level add_ideas Nova edits, so nothing was written. When that history is the base game's or a base mod's
+        // (`inherited`), set-startup used to copy the whole file into the mod first, and the rescan found the grant in the copy.
+        // It copies nothing now, so "✓ Added" was false and the rescan listed the spirit again: the base game's Italy and
+        // vittoria_mutilata, in a mod with its own copy of the base game's common/ideas/italy.txt. The orphan rule counts only
+        // the grants in the mod and the mods it depends on, so the row stays. Say why, and do not rescan, which would redraw the
+        // row without this line. characters.js setRecruit reads the same two flags.
+        if (data.unchanged) {
+          status.style.color = "#8b949e";
+          status.textContent = data.inherited
+            ? tag + " already grants this spirit at game start in the history your mod inherits (the base game's or a base mod's). " +
+              "Nothing was written. Mod Health counts only the grants in your mod and the mods it depends on, so it may still list this spirit."
+            : tag + "'s history in your mod already grants this spirit at game start. Nothing was written.";
+          return;
+        }
         status.textContent = "✓ Added to " + tag + ". Rescanning…";
         setTimeout(scan, 400);
       } catch (e) {
@@ -655,15 +779,42 @@
     return String(s || "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   }
 
+  // ⛔ #a-gone-mod-folder-called-healthy — WHICH MOD THE SCAN'S FIGURES ARE FOR, AND WHETHER THAT SCAN ANSWERED.
+  //
+  // 📋 Copy report read lastProblems and nothing else. Mod Health keeps a mod whose folder has since been moved or renamed as
+  // "<name> (not detected)", and the server refuses to scan a folder that is not there, so the page said "Could not scan mod:
+  // That mod folder is no longer there…" while the report, built from state the refusal never touched, said "Errors: 0 …
+  // ✓ Content scan: no problems found": the clean bill of health the page had stopped giving. After another mod had been
+  // scanned, it put that mod's problems under the gone one's name, and a scan still running did the same to any mod switched
+  // to. So every scan records the mod it was for and, when it failed, why; an answer to a scan a newer one has replaced is
+  // dropped; and the report gives figures only from a scan of the mod it names that answered.
+  let scannedMod = null;   // the activeModPath of the last scan that answered (null: none has yet)
+  let scanFailed = "";     // why that scan has no figures, when it failed or was refused ("" when it answered with them)
+  let scanSeq = 0;         // which scan is the newest; an older one's answer is about a mod that may no longer be selected
+
   // Plain-text report of the current scan — for pasting into a forum post, bug report, or AI assistant.
   function buildReport() {
     const sel = $("modSelector");
     const modName = sel && sel.options[sel.selectedIndex] ? sel.options[sel.selectedIndex].text : "(unknown mod)";
     const lines = ["Nova — Mod Health report", "Mod: " + modName, "Generated: " + new Date().toLocaleString()];
-    if (lastIsVanilla) {
+    // #a-gone-mod-folder-called-healthy — nothing below is another mod's, or a clean result for a scan that never answered.
+    const selected = localStorage.getItem("activeModPath") || "";
+    if (scannedMod === null || normalizePath(scannedMod) !== normalizePath(selected)) {
+      lines.push("", "(Mod Health has not finished scanning this mod. Copy the report again when the scan is done.)");
+    } else if (scanFailed) {
+      lines.push("", "Mod Health could not scan this mod: " + scanFailed);
+    } else if (lastIsVanilla) {
       lines.push("", "(Viewing the read-only vanilla game files — health checks only run on a mod.)");
       return lines.join("\n");
+    } else {
+      reportScanLines(lines);
     }
+    reportCrashLines(lines, selected);
+    return lines.join("\n");
+  }
+
+  // The scan's part of the report: its counts, the mod's contents, and the problems it found.
+  function reportScanLines(lines) {
     const errs = lastProblems.filter((p) => p.severity === "error");
     const warns = lastProblems.filter((p) => p.severity === "warning");
     lines.push("Errors: " + errs.length + "    Warnings: " + warns.length, "");
@@ -719,11 +870,22 @@
       section("ERRORS", errs);
       section("WARNINGS", warns);
     }
-    // Map & version "Will it crash?" findings (published by modhealth-crashcheck.js).
-    const crash = (typeof window !== "undefined" && window.__mhCrashReport) ? window.__mhCrashReport.items : null;
+  }
+
+  // The "Will it crash?" card's part: its map & version findings (published by modhealth-crashcheck.js).
+  function reportCrashLines(lines, selected) {
+    const check = (typeof window !== "undefined" && window.__mhCrashReport) || null;
+    const crash = check ? check.items : null;
     if (Array.isArray(crash)) {
       lines.push("", "=== MAP & VERSION (Will it crash?) ===");
-      if (!crash.length) lines.push("✓ No map or version problems found.");
+      // #a-gone-mod-folder-called-healthy — a check of another mod (the one switched away from, while this one's still runs) is
+      // not this mod's, and a map the card could not check is said so, never read as a map with no problems.
+      if (normalizePath(check.modPath) !== normalizePath(selected)) {
+        lines.push("(The “Will it crash?” check has not finished for this mod. Copy the report again when it has.)");
+        return;
+      }
+      if (check.notChecked) lines.push("Map not checked: " + check.notChecked);
+      if (!crash.length) { if (!check.notChecked) lines.push("✓ No map or version problems found."); }
       else {
         // Capped the same way, and for the same reason: Old World Blues produces 760 map findings, Novum
         // Vexillum 404, Millennium Dawn 297. Capping only the CONTENT problems above would have left this
@@ -744,7 +906,6 @@
         }
       }
     }
-    return lines.join("\n");
   }
 
   async function copyReport(btn) {
@@ -764,6 +925,7 @@
 
   async function scan() {
     const modPath = localStorage.getItem("activeModPath") || "";
+    const seq = ++scanSeq;   // #a-gone-mod-folder-called-healthy (scannedMod)
     $("content").className = "mh-loading";
     $("content").textContent = "Scanning mod…";
     $("summary").innerHTML = "";
@@ -778,10 +940,13 @@
       const url = "/api/mod/index?fresh=1" + (modPath ? "&modPath=" + encodeURIComponent(modPath) : "");
       const res = await fetch(url);
       const data = await res.json();
+      if (seq !== scanSeq) return;   // a newer scan has begun: this answer may be about a mod no longer selected
       if (data.error) throw new Error(data.error);
       lastProblems = data.problems || [];
+      lastProblemsMod = modPath;
       lastCounts = data.counts || {};
       lastIsVanilla = Boolean(data.isVanilla);
+      scannedMod = modPath; scanFailed = "";
       renderLimit = DEFAULT_RENDER_LIMIT; // a fresh scan starts capped again
       renderSummary(data);
       renderScore(data);
@@ -790,13 +955,16 @@
       $("filterBar").style.display = (!lastIsVanilla && lastProblems.length) ? "flex" : "none";
       renderProblems();
     } catch (e) {
+      if (seq !== scanSeq) return;
+      // #a-gone-mod-folder-called-healthy — the figures from before are not this mod's: 📋 Copy report says why there are none
+      scannedMod = modPath; scanFailed = String((e && e.message) || e);
       $("content").className = "mh-error";
       $("content").textContent = "Could not scan mod: " + (e.message || e);
     }
   }
 
   document.addEventListener("DOMContentLoaded", async () => {
-    $("rescanBtn").addEventListener("click", scan);
+    $("rescanBtn").addEventListener("click", () => { lastFixOutcome = null; scan(); }); // #fix-all-outcome-wiped: a Rescan clears it
     const copyBtn = $("copyReportBtn");
     if (copyBtn) copyBtn.addEventListener("click", () => copyReport(copyBtn));
     // Delegate clicks.
@@ -829,6 +997,9 @@
         // #confirm-names-the-wrong-file, again: a dialog must describe what actually changes. The generic
         // deterministic wording is "Re-save …", which is true of the BOM fix and false of this one — this
         // one DELETES lines, and consent to a re-save is not consent to a deletion.
+        // #the-namespace-card-went-to-the-ai — and the namespace fix ADDS a line: the dialog names it, read off the id the way the
+        // server derives it (the part before the id's LAST dot).
+        const eventNs = (() => { const id = String(problem.entityId || ""); const d = id.lastIndexOf("."); return d > 0 ? id.slice(0, d) : id; })();
         const confirmMsg = problem.rule === "loc_value_malformed"
           ? `Close the quote at the end of line ${problem.line} in "${problem.file}"? `
             + `The value never closes, so HOI4 stops reading it there — and a localisation value is one line, `
@@ -836,6 +1007,10 @@
           : problem.rule === "loc_duplicate_key"
           ? `Delete ${(problem.copies || 2) - 1} duplicate line(s) for "${problem.entityId}" from "${problem.file}"? `
             + `Every copy says exactly the same thing and HOI4 already ignores all but the last, so nothing changes in game. (A backup is kept.)`
+          : problem.rule === "event_namespace_undeclared"
+          ? `Add the line "add_namespace = ${eventNs}" at the top of "${problem.file}"? `
+            + `HOI4 registers an event only when its namespace is declared, and the namespace is the part of the event id before its last dot, `
+            + `so there is nothing to choose. Nothing else in the file changes. (A backup is kept.)`
           : LOC_ONLY_FIXES.has(problem.rule)
           ? `Add the missing text for "${problem.entityId || problem.file}" to this mod's English localisation? `
             + `Only a localisation .yml is touched — "${problem.file}" is not modified. (A backup is kept.)`

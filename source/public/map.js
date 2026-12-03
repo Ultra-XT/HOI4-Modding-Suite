@@ -1814,6 +1814,67 @@
     const k = Number(sb.keptAtSea) || 0, on = Number(sb.count) || 0;
     return k ? ` ${k.toLocaleString()} fewer province${k === 1 ? " was" : "s were"} raised than asked: the ${on.toLocaleString()} sea province${on === 1 ? "" : "s"} on the date line stay sea, as in the world underneath, and that was all the rest of the sea.` : "";
   }
+  /**
+   * ⛔ #a-state-given-away-is-held-by-its-new-owner — WHAT AN OWNER WRITE DID TO THE STATE'S CONTROLLER LINE, said once per state as the Save left
+   * it. A state's history may name who holds it undated (vanilla's West Banat: `owner = YUG`, `controller = YUG`); handing the state over moves that
+   * line with the owner when it named the old owner, and the Owner box's "— none —" takes it out with the owner. `rec` { from, to }: the controller
+   * the Save found and the one it left ("" taken out); `shown` the state's name for the line. "" when the Save left it as it was. Pure.
+   */
+  function controllerFollowedNote(rec, shown) {
+    const from = String((rec && rec.from) || ""), to = String((rec && rec.to) || "");
+    if (!from || from.toUpperCase() === to.toUpperCase()) return "";
+    return to
+      ? `🪖 ${shown}: its history also named ${from} as the country holding it (controller = ${from}), so that line names ${to} now as well, and ${to} holds the state at the start. A controller naming any other country is an occupation and is left as written.`
+      : `🪖 ${shown}: its history also named ${from} as the country holding it (controller = ${from}), and that line went with the owner, so ${from} no longer holds the state at the start.`;
+  }
+  /**
+   * ⛔ #a-state-given-away-is-held-by-its-new-owner — WHAT ✖ REMOVE COUNTRY OR ITS RESTORE DID TO THE LINES NAMING THE COUNTRY AS THE ONE HOLDING A
+   * STATE (controller = TAG), for the end of their line. `r` the answer: delete-country's controllersFollowed (states of its own whose line named
+   * it) and heldNotOwned (another country's states it held at the start), each handed to r.reassignedTo or taken out; restore-country's
+   * heldRestored (such states it holds again) and heldLeft (their ids, changed after the removal, so left as they are). "" for none. Pure.
+   */
+  function countryHeldNote(r) {
+    const tag = String((r && r.tag) || ""), to = String((r && r.reassignedTo) || "");
+    const n = (k) => Number(r && r[k]) || 0, s = (x) => (x === 1 ? "" : "s");
+    const own = n("controllersFollowed"), others = n("heldNotOwned"), back = n("heldRestored");
+    const left = r && Array.isArray(r.heldLeft) ? r.heldLeft : [];
+    let out = "";
+    if (own) out += ` In ${own} of them its history also named ${tag} as the country holding the state (controller = ${tag}): ${to ? `that line names ${to} now` : "that line went with the owner"}, so ${tag} holds none of its land at the start.`;
+    if (others) out += ` ${tag} also held ${others} state${s(others)} another country owns (controller = ${tag}): ${to ? `that line names ${to} now, so ${to} holds ${others === 1 ? "it" : "them"}` : `that line went, so ${others === 1 ? "its owner holds it" : "their owners hold them"}`} at the start.`;
+    if (back) out += ` ${tag} holds ${back} state${s(back)} another country owns again, as before the removal (controller = ${tag}).`;
+    if (left.length) out += ` State${s(left.length)} ${left.join(", ")}, which ${tag} held without owning, changed after the removal, so Nova left ${left.length === 1 ? "it as it is" : "them as they are"}: ${tag} does not hold ${left.length === 1 ? "it" : "them"} at the start.`;
+    return out;
+  }
+  /**
+   * ⛔ #a-restore-keeps-what-was-written-since — WHAT ↩ RESTORE DID WHERE THE MOD HAD MOVED ON SINCE THE REMOVAL, for the end of its line.
+   * `r` restore-country's answer: keptChangesIn (ids of states written since the removal, given back by the country's own owner and core
+   * lines alone, every other line kept), ownerLeftIn ([{ id, owner }]: states given to another country since, or left with no owner, which
+   * keep that owner), linesLeftOut ([{ id, lines }]: lines naming the country inside a date or a condition of such a state, not put back),
+   * historyKept ([{ file, to }]: a history file of the country's written into since the removal, MOVED out of the mod into Nova's store, to
+   * `to`, so the history it had before the removal loads again — WTS-2). "" for none. Pure.
+   * (bug pass 5, a follow-up — linesPutBack ([{ id, owner, controller, core }]: which of the country's lines went back into each such state,
+   * read off the block before and after). The line said "owner and core lines" for every state written since, also where only the core went
+   * back or a controller line came too; it now names the lines that did, and for a state that kept another owner, the core put back there.)
+   */
+  function countryRestoreNote(r) {
+    const tag = String((r && r.tag) || "");
+    const list = (k) => (r && Array.isArray(r[k]) ? r[k] : []), s = (x) => (x === 1 ? "" : "s");
+    const kept = list("keptChangesIn"), given = list("ownerLeftIn").filter((g) => g && g.id != null), out = list("linesLeftOut").filter((l) => l && l.id != null);
+    const put = new Map(list("linesPutBack").filter((p) => p && p.id != null).map((p) => [String(p.id), p]));
+    const linesOf = (p, owner = true) => {
+      const w = [owner && p.owner && "owner", p.controller && "controller", p.core && "core"].filter(Boolean);
+      return w.length ? `${tag}'s ${w.length === 1 ? w[0] : `${w.slice(0, -1).join(", ")} and ${w[w.length - 1]}`} line${s(w.length)}` : "";
+    };
+    let note = "";
+    for (const h of list("historyKept").filter((x) => x && x.file)) note += ` ${h.file} had been written into since ${tag} was removed, so Nova MOVED it out of your mod (not deleted), to ${h.to}: ${tag} starts with the history it had before the removal.`;
+    const byLines = new Map();   // the lines put back -> the states they went back into, in the answer's order
+    for (const id of kept) { const p = put.get(String(id)); const k = (p && linesOf(p)) || `${tag}'s own lines`; byLines.set(k, (byLines.get(k) || []).concat(id)); }
+    for (const [what, ids] of byLines) note += ` State${s(ids.length)} ${ids.join(", ")} had changed since ${tag} was removed, so Nova put back only ${what} there and kept everything else as you left it.`;
+    for (const g of given) { const p = put.get(String(g.id)), also = p ? linesOf(p, false) : ""; note += ` State ${g.id} ${g.owner ? `went to ${g.owner}` : "was left with no owner"} after ${tag} was removed, so Nova left its owner as it is${also ? ` and put back only ${also}` : ""}.`; }
+    const n = out.reduce((a, l) => a + (Number(l.lines) || 0), 0);
+    if (n) note += ` In state${s(out.length)} ${out.map((l) => l.id).join(", ")}, ${n} line${s(n)} naming ${tag} inside a date or a condition ${n === 1 ? "was" : "were"} not put back: add ${n === 1 ? "it" : "them"} by hand if you want ${n === 1 ? "it" : "them"}.`;
+    return note;
+  }
   // ⛔ #a-set-capital-alternative-of-its-own-is-left (review D2) — WHAT A CAPITAL WRITE DID TO THE COUNTRY'S set_capital LINES, said. Set capital
   // and Auto-fix point every set_capital at the start that would override the new line — one that runs whatever the DLC, and one naming a
   // state the country does not own — and leave one naming a state of its own under a DLC or another condition; the server said which
@@ -3218,6 +3279,12 @@
     // and back (the per-session "allow vanilla edits" flag is easy to lose between pages), enable it
     // RIGHT HERE on the same server, then continue the save — so testing map tools on vanilla "just
     // works" with one confirmation, with no disconnect between where you flip it and where you save.
+    // ⛔ #verify-integrity-leaves-what-nova-adds (bug pass 5, MW-3) — Steam's Verify puts back the files the game ships that are changed
+    // or missing, and leaves every other file where it is. Once this confirm turns vanilla editing on, + New state, New country, + new
+    // strategic region and + new supply area write NEW files into the game folder for the rest of the session (a state 1082 holding a
+    // province of Ile de France, a country's tag, history, names and 15 flags, zz_nova_regions.txt, zz_nova_areas.txt, localisation), and
+    // those load under every mod after the "undo" this said Verify was. home.js's switch says the same, and also names what the other
+    // pages add (a new event, decision, national spirit or character saved on the base game goes into a new custom_*.txt by default), since it opens them all.
     if (isVanillaTarget(modPath())) {
       let allowVanilla = false;
       try { allowVanilla = (await fetch("/api/settings/allow-vanilla-edits").then((r) => r.json())).allowed === true; } catch (_) {}
@@ -3226,8 +3293,9 @@
           "You're saving to the VANILLA Hearts of Iron IV game files — not a mod.\n\n" +
           "Vanilla editing is currently OFF. Turn it ON now and save?\n\n" +
           "• Changes go into your real game install and affect every save.\n" +
-          "• Undo any time with Steam → HOI4 → Verify integrity of game files.\n" +
-          "• This resets to OFF next time you launch Nova.\n\n" +
+          "• Steam → HOI4 → Verify integrity of game files restores the files the game ships with; a file Nova adds there stays until you delete it. That includes the files of a new state, country, flag, strategic region or supply area, and the files that name them: they load under every mod until you delete them by hand.\n" +
+          "• This resets to OFF next time you launch Nova.\n" +
+          "• Until then it is on for every page of Nova, not only the map: Save on the other pages writes into the game's files too.\n\n" +
           "Turn on vanilla editing and save?"
         );
         if (!ok) {
@@ -3251,6 +3319,7 @@
     const idMap = {};
     const writeWarnings = dropped.slice(); // per-write advisories (e.g. a capital taken from its previous owner), after what the purges dropped
     const ownerTrail = new Map();          // ⛔ #a-paint-taken-back-says-no-capital-lost (B2-16): state id → the first paint's owner before, and what it said
+    const controllerSaid = new Map();      // ⛔ #a-state-given-away-is-held-by-its-new-owner: state id → { from, to, note }, the controller line as the Save leaves it
     // ⛔ #a-raise-says-the-sea-it-cuts-off — THE SEAS THIS SAVE'S WRITES SAY THEY CUT OFF, ASKED AGAIN WHEN IT ENDS. A write is judged on the map as it stands when it lands, and
     // the rest of the Save can open a way through, or make that sea land itself (the paint goes last of all), so the note is asked of the
     // map this Save leaves, however it ends: a Save that stops has left one too. Words and walk are the server's (seasStillCutOff).
@@ -3537,6 +3606,18 @@
             ownerTrail.delete(body.stateId);
           }
         } else if (capW && writeWarnings.indexOf(capW) === -1) writeWarnings.push(capW);
+        // ⛔ #a-state-given-away-is-held-by-its-new-owner — …and the state's controller line, moved with the owner or taken out with it: one note a
+        // state, from the controller the Save found to the one it leaves, replaced in place by each later owner write of that state, and gone when
+        // the Save hands it back (typeof: the sandboxes that lift this function may not lift the note)
+        if (res.controllerFollowed && body.stateId != null && typeof controllerFollowedNote === "function") {
+          const cf = res.controllerFollowed, was = controllerSaid.get(body.stateId);
+          const rec = { from: was ? was.from : String(cf.from || ""), to: String(cf.to || "") };
+          const note = controllerFollowedNote(rec, nameOfSavedState(body.stateId));
+          const at = was && was.note ? writeWarnings.indexOf(was.note) : -1;
+          if (at !== -1) { if (note) writeWarnings[at] = note; else writeWarnings.splice(at, 1); }
+          else if (note && writeWarnings.indexOf(note) === -1) writeWarnings.push(note);
+          controllerSaid.set(body.stateId, { from: rec.from, to: rec.to, note });
+        }
         // #an-air-wing-based-in-a-state-that-is-gone — deleting or merging a state names the air wings still based in it.
         if (res.airWingWarning && writeWarnings.indexOf(res.airWingWarning) === -1) writeWarnings.push(res.airWingWarning);
         // #a-set-capital-alternative-of-its-own-is-left — what Set capital did to the country's set_capital lines (review D2: never read).
@@ -4342,6 +4423,21 @@
       d[i] = col[0]; d[i + 1] = col[1]; d[i + 2] = col[2]; d[i + 3] = 255;
     }
     if (showBorders) bakeBorders(d);
+    // ⛔ #a-brush-acts-on-the-province-on-screen — …AND A RECOLOUR KEEPS THE UNSAVED STROKE. pidGrid still names the province a ✏ Paint shape
+    // stroke painted over (a stroke does not rebuild it), so Borders off and on, a change of Colour by, or an erase drew the stroke back in the
+    // old province's colour while the Save went on to write it. A painted pixel the grid does not have yet is drawn in the colour of the
+    // province the stroke gives it, flat, as the brush draws it; after an Undo the grid has them, borders and all, and they are left as drawn.
+    if (typeof paintDiff !== "undefined" && paintDiff && paintDiff.size) {
+      for (const q of paintDiff.values()) {
+        if (!q || !(q.x >= 0 && q.y >= 0 && q.x < imgW && q.y < imgH)) continue;
+        const v = colorToProvince.get((q.r << 16) | (q.g << 8) | q.b), pid = v === undefined ? -1 : v, px = q.y * imgW + q.x;
+        if (pidGrid[px] === pid) continue;
+        let col = cache.get(pid);
+        if (!col) { col = provinceColor(pid); cache.set(pid, col); }
+        const i = px * 4;
+        d[i] = col[0]; d[i + 1] = col[1]; d[i + 2] = col[2]; d[i + 3] = 255;
+      }
+    }
     octx.putImageData(out, 0, 0);
   }
 
@@ -6784,6 +6880,41 @@
   let eraseHeld = new Map();          // province -> why this stroke left it: a queued paint of it that a later write rests on (#a-dropped-paint-refuses-what-rests-on-it)
   let eraseBaseKept = new Map();      // province -> the refusal: it is the last land of a state the mod does not own (#emptying-a-base-state-is-refused-at-the-click)
   let eraseSupplyRail = null;         // what the stroke's land took with it from the hubs and railways (#an-erase-takes-the-hub-and-the-rail-on-its-land)
+  /**
+   * ⛔ #a-coast-is-asked-of-the-map — …AND, WHILE A ✏ Paint shape STROKE IS UNSAVED, OF THE MAP THE STROKE LEAVES. A Save sends its flips before
+   * the painted shapes (flushMapSaves posts /api/map/paint-provinces after its queue), so the server judges an erase on the map as saved, and
+   * the game then loads the map the stroke leaves: a stroke of 6384 over the sea pixels in front of the base game's 3205, and an erase of 3205
+   * before the Save, made a sea nothing joins (fractioned_naval_region, HOI4 refuses the map), and both judges had passed it. So land whose
+   * shore the unsaved stroke changes — a pixel of it beside the sea painted another province, or a sea pixel beside it painted land — waits
+   * for the stroke to be saved. → the Set of those provinces, empty with nothing painted. A pixel as saved is read from baseImageDataPristine
+   * where the stroke painted it and from pidGrid elsewhere (the same on both maps); the east–west seam joins, as in the game. Kept for the
+   * erase stroke until it turns a province to sea. (typeof: tests lift the erase without a picture.)
+   */
+  function shoresAStrokeCuts() {
+    if (typeof paintDiff === "undefined" || !paintDiff || !paintDiff.size || typeof baseImageDataPristine === "undefined" || !baseImageDataPristine
+      || !baseImageDataPristine.data || baseImageDataPristine.data.length < imgW * imgH * 4 || !pidGrid) return new Set();
+    const kept = shoresAStrokeCuts.kept;
+    if (kept && kept.diff === paintDiff && kept.size === paintDiff.size && kept.stroke === erasedThisStroke && kept.flips === erasedThisStroke.size) return kept.ids;
+    const W = imgW, H = imgH, pic = baseImageDataPristine.data, ids = new Set();
+    const idOf = (r, g, b) => { const v = colorToProvince.get((r << 16) | (g << 8) | b); return v === undefined ? -1 : v; };
+    const now = new Map();   // pixel → the province the stroke gives it
+    for (const q of paintDiff.values()) if (q && q.x >= 0 && q.y >= 0 && q.x < W && q.y < H) now.set(q.y * W + q.x, idOf(q.r, q.g, q.b));
+    const saved = (i) => (now.has(i) ? idOf(pic[i * 4], pic[i * 4 + 1], pic[i * 4 + 2]) : pidGrid[i]);
+    const sea = (id) => provinceType.get(id) === "sea";
+    const land = (id) => { if (id < 0) return false; const t = provinceType.get(id); return t !== "sea" && t !== "lake"; };
+    for (const [i, n] of now) {
+      const s = saved(i);
+      if (s === n) continue;
+      const x = i % W, y = (i - x) / W;
+      const nbs = [y * W + (x + 1) % W, y * W + (x + W - 1) % W];
+      if (y > 0) nbs.push(i - W);
+      if (y + 1 < H) nbs.push(i + W);
+      if (land(s) && nbs.some((j) => sea(saved(j)))) ids.add(s);   // a pixel of its shore painted another province
+      if (sea(s) && !sea(n)) for (const j of nbs) { const t = saved(j); if (land(t)) ids.add(t); }   // the sea in front of it painted land
+    }
+    shoresAStrokeCuts.kept = { diff: paintDiff, size: paintDiff.size, stroke: erasedThisStroke, flips: erasedThisStroke.size, ids };
+    return ids;
+  }
   function eraseProvinceLocal(pid) {
     if (pid === undefined || pid < 0 || erasedThisStroke.has(pid)) return false;
     // ⛔ #a-save-walks-the-queue — this takes the province's staged move out and can empty a new state whose create is on its way. commitEraseStroke says why nothing happened.
@@ -6807,21 +6938,47 @@
     // — which by then bordered the water just created — came back "Those provinces are INLAND … Nothing was
     // changed."
     //
-    // The column stays the fast path, exactly as on the server; only a `false` is checked against the map.
     // provNeighborsCache is the province-adjacency graph the bucket-fill already builds from the border
     // geometry, and that geometry does not change when a province is merely retyped, so it survives a whole
     // stroke. provinceType IS updated per erase below, which is what makes the second ring legal.
+    //
+    // ⛔ #a-coast-is-asked-of-the-map — …AND A `true` IS ASKED TOO. This trusted a column that said coastal: a stroke of ✏ Paint shape over
+    // the three sea pixels that were the base game's 3205's only coast (x2750–2752 y449), saved, and the column still said `true` (the paint
+    // save sets no coastal flag), so 🧹 Erase on 3205 said "Erased 1 coastal province to sea" and the Save made a sea no ship can reach:
+    // HOI4 refuses the map (fractioned_naval_region), and the drowned land took a railway and 13 buildings with it. HOI4 itself plays the
+    // bitmap's answer ("Bitmap adjacency result will be prefered", map.cpp), so the guard asks the map for every province, as flipProvinceToSea
+    // now does on the server. Measured on the base game and the seven installed Workshop maps: no land province whose column says coastal
+    // lacks a sea neighbour on the bitmap, so no erase those maps allow today is refused. A sea beside it across the east–west seam counts,
+    // as the game's neighbour list joins the seam (the graph, from borderEdges, does not). A province the graph does not hold at all —
+    // a stand-in page with no map, since every province the brush can reach has pixels and so neighbours — is judged by its column, as
+    // the server judges one when it has no provinces.bmp. (typeof: tests lift this function without the graph or the grid.)
     if (!pdef) { eraseSkippedInland.add(pid); return false; }
-    if (!pdef.coastal) {
-      if (!provNeighborsCache) buildProvNeighbors();
-      let touchesWater = false;
-      for (const nb of (provNeighborsCache.get(pid) || [])) {
-        const nt = provinceType.get(nb);
-        // ⛔ #a-lake-shore-is-not-a-coast (B1-1) — a SEA neighbour: ships do not sail a lake, so land whose only water is a lake (vanilla 751 on the Great
-        // Lakes) became a sea no ship could reach, with coast rows and a new warning behind it, where the guard's own words call it inland.
-        if (nt === "sea") { touchesWater = true; break; }
+    {
+      if (!provNeighborsCache && typeof buildProvNeighbors === "function") buildProvNeighbors();
+      const nbs = provNeighborsCache ? provNeighborsCache.get(pid) : undefined;
+      if (nbs === undefined) {
+        if (!pdef.coastal) { eraseSkippedInland.add(pid); return false; }
+      } else {
+        let touchesWater = false;
+        for (const nb of nbs) {
+          const nt = provinceType.get(nb);
+          // ⛔ #a-lake-shore-is-not-a-coast (B1-1) — a SEA neighbour: ships do not sail a lake, so land whose only water is a lake (vanilla 751 on the Great
+          // Lakes) became a sea no ship could reach, with coast rows and a new warning behind it, where the guard's own words call it inland.
+          if (nt === "sea") { touchesWater = true; break; }
+        }
+        if (!touchesWater && typeof pidGrid !== "undefined" && pidGrid && typeof imgW === "number" && typeof imgH === "number" && imgW > 1) {
+          for (let y = 0; y < imgH && !touchesWater; y++) {
+            const l = pidGrid[y * imgW], r = pidGrid[y * imgW + imgW - 1];
+            if ((l === pid && provinceType.get(r) === "sea") || (r === pid && provinceType.get(l) === "sea")) touchesWater = true;
+          }
+        }
+        if (!touchesWater) { eraseSkippedInland.add(pid); return false; }
       }
-      if (!touchesWater) { eraseSkippedInland.add(pid); return false; }
+    }
+    // …and land whose shore an unsaved ✏ Paint shape stroke changes waits for that stroke's Save (shoresAStrokeCuts, above)
+    if (typeof shoresAStrokeCuts === "function" && shoresAStrokeCuts().has(pid)) {
+      if (!eraseHeld.has(pid)) eraseHeld.set(pid, `🚫 Province ${pid} was not erased: your unsaved ✏ Paint shape stroke changes its shore, and 💾 Save writes the province shapes after the erase, so the erase would be judged on the map as saved and could leave a sea nothing joins, which HOI4 refuses to load. Save, then erase it.`);
+      return false;
     }
     // ⛔ #emptying-a-base-state-is-refused-at-the-click — not the last land of a state the mod does not own: the brush leaves it, and the stroke's
     // end says why (commitEraseStroke). The rest of the stroke goes on. (`typeof`: as in doMoveProvince.)
@@ -6890,17 +7047,33 @@
   // (R/24)th pixel instead, on the belief that provinces are at least 8 px across; a brush of 48 px or more stepped over thin and small
   // provinces: one click at 256 on the base game's map left about one in ten of the provinces inside the disc untouched, 39 of them lying
   // entirely inside it, and the count line said nothing of them.
+  //
+  // ⛔ #a-brush-acts-on-the-province-on-screen — …THE PROVINCE THE PIXEL SHOWS. pidGrid is rebuilt by a load, an Undo and the Save's end, not
+  // by a ✏ Paint shape stroke (stampBrushAt), so where a stroke had just painted the base game's 6314 (Lithuania) over 9262 (Latvia) the grid
+  // still said 9262: the HUD and the inspector named 6314 under the cursor, 🧹 Erase there staged a flip of 9262 and the Save drowned Latvia's
+  // province with its supply hub, a railway and 11 buildings, and 🏔 Terrain made 9262 desert, while 6314 stayed as it was. A painted pixel
+  // is read off the stroke itself (paintDiff, which is what the Save writes there), every other one off the grid, which is right there
+  // whichever picture it was built from. (typeof: tests lift this function with the grid alone.)
   function provincesUnderDisc(p, R) {
     const out = [], seen = new Set();
     const take = (id) => { if (id === undefined || seen.has(id)) return; seen.add(id); out.push(id); };
-    if (p.x >= 0 && p.y >= 0 && p.x < imgW && p.y < imgH) take(pidGrid[p.y * imgW + p.x]);
+    let painted = null;   // pixel index → the province the unsaved stroke gives it, for the stroke's pixels inside the disc's square
+    if (typeof paintDiff !== "undefined" && paintDiff && paintDiff.size && typeof colorToProvince !== "undefined" && colorToProvince) {
+      for (const q of paintDiff.values()) {
+        if (!q || q.x < p.x - R || q.x > p.x + R || q.y < p.y - R || q.y > p.y + R || q.x < 0 || q.y < 0 || q.x >= imgW || q.y >= imgH) continue;
+        const v = colorToProvince.get((q.r << 16) | (q.g << 8) | q.b);
+        (painted || (painted = new Map())).set(q.y * imgW + q.x, v === undefined ? -1 : v);
+      }
+    }
+    const at = (i) => { if (painted) { const v = painted.get(i); if (v !== undefined) return v; } return pidGrid[i]; };
+    if (p.x >= 0 && p.y >= 0 && p.x < imgW && p.y < imgH) take(at(p.y * imgW + p.x));
     for (let dy = -R; dy <= R; dy++) {
       const y = p.y + dy;
       if (y < 0 || y >= imgH) continue;
       const half = Math.floor(Math.sqrt(R * R - dy * dy)), row = y * imgW;
       let prev;
       for (let x = Math.max(0, p.x - half), x1 = Math.min(imgW - 1, p.x + half); x <= x1; x++) {
-        const id = pidGrid[row + x];
+        const id = at(row + x);
         if (id !== prev) { take(id); prev = id; }
       }
     }
@@ -7120,6 +7293,20 @@
     if (sid === undefined) { setStatus("🏛 Set capital: that province isn't in a state."); return; }
     const st = stateById.get(sid), owner = (st && st.owner) ? st.owner : (provinceToOwner[pid] || "");
     if (!owner) { setStatus("🏛 Set capital: this state has no owner — assign one with 🖌 Paint owner first."); return; }
+    // ⛔ #a-capital-already-there-writes-nothing — the state that already is the country's capital: nothing to change, so nothing is queued
+    // (the write copied the country's whole history file into the mod, frozen as the layer below has it now). Unless a set_capital of the
+    // country's own at the start names another state: that one the write points here, so it is queued as before.
+    if (model && model.capitals && Number(model.capitals[owner]) === Number(sid)) {
+      const ymd = (d) => String(d || "").split(".").map((x) => parseInt(x, 10) || 0);
+      const start = ymd(model.startDate);
+      // (the day, not the hour, as map-data.js setCapitalAtStart judges it: a block on the start's own day is that start's, whatever hour it names)
+      const atStart = (d) => { if (!d) return true; const a = ymd(d); for (let i = 0; i < 3; i++) { if ((a[i] || 0) !== (start[i] || 0)) return (a[i] || 0) < (start[i] || 0); } return true; };
+      const sets = (((model.capitalSets || {})[owner] || {}).sets) || [];
+      if (!sets.some((s) => s && s.id != null && Number(s.id) !== Number(sid) && atStart(s.date))) {
+        setStatus(`🏛 ${st ? (st.displayName || st.name || ("state " + sid)) : ("state " + sid)} is already ${owner}'s capital: nothing to change.`);
+        return;
+      }
+    }
     pushUndo("Set capital");
     if (!model.capitals) model.capitals = {};
     model.capitals[owner] = sid;
@@ -7872,7 +8059,7 @@
         return;
       }
       if (!r.ok || d.error) throw new Error(d.error || "Save failed.");
-      if (armyModel !== modelAtRequest) { if (statusEl) statusEl.textContent = "Saved — country changed while saving, so this applies to the previous country."; return; }
+      if (armyModel !== modelAtRequest) { if (statusEl) statusEl.textContent = d.unchanged ? "Nothing changed in the previous country's army — nothing was written." : "Saved — country changed while saving, so this applies to the previous country."; return; }
       armyModel.file = d.file || armyModel.file;
       // …and the file on disk is now what this Save wrote, so the next Save is compared with that (army.js re-baselines the same way)
       if (d.fingerprint) armyModel.fingerprint = d.fingerprint;
@@ -7880,6 +8067,13 @@
       for (const dv of armyModel.divisions) if (dv) delete dv._dirty; // saved → no longer unsaved
       // ⛔ #an-army-placement-is-an-undo-step — the file now holds them: a boundary (typeof: tests lift armySave alone)
       if (typeof armyUndo !== "undefined") { armyUndo = []; armyRedo = []; updateUndoButtons(); }
+      // #an-army-save-that-changes-nothing-writes-nothing — the server wrote nothing (`unchanged`): no file to name, nothing this Save
+      // wired, no DLC variant left behind. Both lines said "Saved … → history/units/ABK_nova.txt" for a file that exists nowhere.
+      if (d.unchanged) {
+        if (statusEl) { statusEl.style.color = "#8b949e"; statusEl.textContent = "Nothing changed — nothing was written."; }
+        setStatus(`🪖 Nothing changed in ${armyTag}'s army — nothing was written.`);
+        return;
+      }
       // Be honest about DLC-split armies: only the one variant we wrote was updated.
       const others = (armyVariants || []).filter((v) => v.file !== armyModel.file);
       const variantNote = others.length ? ` DLC variants NOT changed: ${others.map((v) => v.file).join(", ")}.` : "";
@@ -11355,12 +11549,26 @@
       const btn = $("ccRemoveBtn"); btn.disabled = true; btn.textContent = "Removing…";
       try {
         const r = await fetch("/api/map/delete-country", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ modPath: modPath(), tag, reassignTo }) }).then((x) => x.json());
-        if (!r || !r.ok) { nbAlert("Remove failed: " + ((r && r.error) || "unknown")); btn.disabled = false; btn.textContent = "Remove country"; return; }
+        // ⛔ #a-stopped-removal-shows-what-it-wrote — a removal that stopped part-way (`stoppedAt`) HAS written: the states it gave away
+        // before the stop are in the mod. The map is read again as after a finished removal, through the check a Save ends with, with the
+        // answer on screen. It used to stay as it was: the map still showed those states as the removed country's, and the dialog offered
+        // Remove again for that country, the retry the answer warns against (it would archive the country without those states). The
+        // answer says to Restore it first, from 🏳 Manage countries, whose list is read when it opens.
+        if (r && !r.ok && r.stoppedAt) {
+          close();
+          nbAlert(String(r.error || `Removing ${tag} stopped part-way, at ${r.stoppedAt}.`), "Remove stopped part-way");
+          await reloadAfterImmediateWrite("✗ " + String(r.error || `Removing ${tag} stopped part-way, at ${r.stoppedAt}.`), { afterSave: true });   // ⛔ #every-reload-after-a-write-keeps-the-army-work
+          return;
+        }
+        // ⛔ #a-removal-is-refused-before-it-writes — any other failed Remove reads the restorable list again, so the dialog shows what
+        // Nova's store holds after it (it read "Nothing removed yet." under an answer naming a removal that was on the list)
+        if (!r || !r.ok) { nbAlert("Remove failed: " + ((r && r.error) || "unknown")); btn.disabled = false; btn.textContent = "Remove country"; refreshRemoved(); return; }
         close();
         // ⛔ #a-removed-country-keeps-its-line (B2-5) — through the check a Save ends with, as Restore below does: a plain load() reloaded the rivers
         // overlay, whose line replaced this one, and no check of the map followed the write. (⛔ #every-reload-after-a-write-keeps-the-army-work, B4-2: and the 🪖 Army tool's work is kept.)
-        await reloadAfterImmediateWrite(`Removed ${r.tag}${r.reassignedTo ? " → land to " + r.reassignedTo : ""} (${r.statesChanged} state(s)).`, { afterSave: true });
-      } catch (e) { nbAlert("Remove failed: " + e.message); btn.disabled = false; btn.textContent = "Remove country"; }
+        // (⛔ #a-state-given-away-is-held-by-its-new-owner — …and the states whose history also named it as the country holding them)
+        await reloadAfterImmediateWrite(`Removed ${r.tag}${r.reassignedTo ? " → land to " + r.reassignedTo : ""} (${r.statesChanged} state(s)).${countryHeldNote(r)}`, { afterSave: true });
+      } catch (e) { nbAlert("Remove failed: " + e.message); btn.disabled = false; btn.textContent = "Remove country"; if ($("ccRemovedList")) refreshRemoved(); }
     });
 
     async function refreshRemoved() {
@@ -11383,11 +11591,15 @@
           const r = await fetch("/api/map/restore-country", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ modPath: modPath(), tag }) }).then((x) => x.json());
           if (!r || !r.ok) { nbAlert("Restore failed: " + ((r && r.error) || "unknown")); b.disabled = false; b.textContent = "Restore"; return; }
           close();
-          // #an-immediate-map-write-skips-the-save-gate — a restore writes each state block and the capital line back as they were when the
-          // country was removed, so a state merged away since leaves land in no state and a capital on a state that is gone. Check it the
-          // way a Save is checked, and keep what was restored on screen past the reload.
+          // #an-immediate-map-write-skips-the-save-gate — a restore writes each state block still as the removal left it, and the capital line,
+          // back as they were when the country was removed (a block written since gets only the country's own lines back), so a capital on a
+          // state merged away since is a capital on a state that is gone. Check it the way a Save is checked, and keep what was restored on
+          // screen past the reload.
           // #a-restore-reads-only-the-states-the-mod-loads — a restore that could not put a state back says which, and that the removal was kept.
-          await reloadAfterImmediateWrite(`Restored ${r.tag} (${r.statesRestored} state(s)).${r.warning ? " " + r.warning : ""}`, { afterSave: true });   // ⛔ #every-reload-after-a-write-keeps-the-army-work
+          // (⛔ #a-state-given-away-is-held-by-its-new-owner — …and the states it held without owning them: held again, or left as changed since)
+          // (⛔ #a-restore-keeps-what-was-written-since — …and the states written since the removal: given back by its own lines, the rest kept;
+          // a history file written into since: moved out of the mod, never deleted, and where it went said)
+          await reloadAfterImmediateWrite(`Restored ${r.tag} (${r.statesRestored} state(s)).${countryHeldNote(r)}${countryRestoreNote(r)}${r.warning ? " " + r.warning : ""}`, { afterSave: true });   // ⛔ #every-reload-after-a-write-keeps-the-army-work
         } catch (e) { nbAlert("Restore failed: " + e.message); b.disabled = false; b.textContent = "Restore"; }
       }));
     }

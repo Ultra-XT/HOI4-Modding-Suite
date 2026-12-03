@@ -62,7 +62,7 @@ const LEFT = {
     tryConvertDdsToPngPathAsync:    { n: 1, disk: true,  why: "the same converted pictures, made off the main thread" },
     "route /api/icon-image":        { n: 2, disk: true,  why: "the same converted pictures, looked for before a picture is resolved by its path" },
     fingerprintDirs:                { n: 2, disk: true,  why: BUILDER + ": the research and equipment catalogues save what it gives and keep the count beside it, the MIO and variant scans add it where they call it (its second line keeps the time for savedInTheTickOf)" },
-    collectCountryCatalogByRoots:   { n: 2, disk: true,  token: true, why: "the saved country catalogue: Nova's writes ride beside its fingerprint" },
+    collectCountryCatalogByRoots:   { n: 3, disk: true,  token: true, why: "the saved country catalogue: Nova's writes ride beside its fingerprint — the mod's history/countries, common/ideologies and common/bookmarks folders among them, which pick the name the game shows (#a-country-named-by-another-countrys-name)" },
     "route /api/ideas/catalog":     { n: 1, disk: true,  why: "the saved idea catalogue: the idea writers call clearIdeasCatalogCache, which deletes the saved copies as well as the one in memory" },
     collectAllTechnologies:         { n: 1, disk: true,  token: true, why: "the saved research catalogue (fingerprintDirs): Nova's writes ride beside it" },
     collectAllEquipments:           { n: 1, disk: true,  token: true, why: "the saved equipment catalogue (fingerprintDirs): Nova's writes ride beside it" },
@@ -72,7 +72,8 @@ const LEFT = {
     "route /api/buildings/icon-file": { n: 1, disk: false, why: "a picture that would not convert, remembered by its stamp for a minute at most; " + ICONS },
     savedInTheTickOf:               { n: 1, disk: false, why: "not a cache: the time a saved answer was saved at, read to distrust it at a start with no writes to compare" },
     collectHoi4Diagnostics:         { n: 1, disk: false, why: "not a cache: picks the newest crash folder" },
-    pruneIconCache:                 { n: 1, disk: false, why: "not a cache: deletes the oldest converted pictures" },
+    pruneIconCache:                 { n: 1, disk: false, why: "not a cache: deletes the cache entries nothing has used for 14 days" },
+    noteIconCacheHit:               { n: 1, disk: false, why: "not a cache: a validated hit's entry, read to move its time to now at most once a day (#the-cache-forgot-what-it-uses) — never one whose time is one of its files', savedInTheTickOf's trace" },
     "route /api/load":              { n: 1, disk: false, why: "not a cache: is the editor's recovery snapshot a second newer than the file?" },
   },
   "safe-write.js": {
@@ -239,7 +240,9 @@ const has = (file, fn, how) => results[file].rows.some((r) => r.fn === fn && r.c
 ok(has("map-data.js", "stableRootStamp", "line"), "⭐ map-data.js stableRootStamp — the stamp test-a-renamed-state-keeps-its-regions-name.js failed on — counts on its line");
 ok(has("map-data.js", "provincePixelLookup", "next"), "(map-data.js provincePixelLookup counts on the next line)");
 ok(has("server.js", "getModReplacePaths", "line") && has("server.js", "getCountryLocNames", "line"), "(server.js getModReplacePaths and getCountryLocNames count on the line)");
-ok(has("server.js", "route /api/events/list", "gen") && has("server.js", "walk", "gen"), "(server.js: the events list and the localisation key walk count through a gen)");
+// The events files' cached parse: moved out of the list's route so the ids Duplicate counts and the save's note on an inherited id
+// read through the same stamp (#duplicate-reuses-an-inherited-event-id).
+ok(has("server.js", "parsedEventsFileCached", "gen") && has("server.js", "walk", "gen"), "(server.js: the events files' cached parse, which the events list reads through, and the localisation key walk count through a gen)");
 // …the builders are found by what they return — the four the reviews named among them — and every call of each is a row of its own
 const sv = results["server.js"];
 ok(["fileFingerprintPart", "fingerprintDirs", "dirMtimeMs", "modIndexFingerprint"].every((b) => sv.builders.includes(b)), `⭐⭐ the stamp builders in server.js, derived from what they give back (${sv.builders.length}): ${sv.builders.join(", ")}`, sv.builders);

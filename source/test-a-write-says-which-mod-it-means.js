@@ -119,6 +119,50 @@ console.log("\n[⭐ every client write to one of them names its mod]");
     offenders.concat(["a write that omits it lands in whatever mod was LAST LOADED, or fails right after the user picked one"]));
 }
 
+console.log("\n[⭐ the names writes: every POST to /api/localization/* names the mod it means]");
+{
+  // ⛔ #a-name-goes-to-the-mod-being-edited — the check above cannot see these: their handlers write through writeUtf8BomFile and
+  // judge the file through resolveLocalizationPath (`modRoot || getActiveRoot()`), so neither the write nor the fallback is in the
+  // handler's own text. The focus page's Save sent its names to /api/localization/upsert naming no mod, and once a tree was opened
+  // with keepRoot (every pick of the focus page's list), the server judged the file by ITS mod and refused the names typed into the
+  // mod being edited, on every Save. The endpoints are DERIVED: each /api/localization/* write that reads req.body.modPath.
+  const LOC = new Set();
+  const re = /app\.(post|put|delete|patch)\(\s*"(\/api\/localization\/[^"]+)"/g;
+  let m;
+  while ((m = re.exec(SRV)) !== null) {
+    let i = SRV.indexOf("{", m.index), d = 0, end = m.index;
+    for (; i < SRV.length; i++) { if (SRV[i] === "{") d++; else if (SRV[i] === "}") { d--; if (!d) { end = i; break; } } }
+    if (/req\.body(?:\s*&&\s*req\.body)?\.modPath/.test(SRV.slice(m.index, end + 1))) LOC.add(m[2]);
+  }
+  rec(`${LOC.size} names endpoints can be told which mod: ${[...LOC].join(", ")}`, ["/api/localization/upsert", "/api/localization/validate", "/api/localization/create"].every((u) => LOC.has(u)), [...LOC]);
+  const offenders = [];
+  let posts = 0;
+  for (const f of fs.readdirSync(PUB)) {
+    if (!f.endsWith(".js")) continue;
+    const src = stripJsComments(fs.readFileSync(path.join(PUB, f), "utf8"));
+    const callRe = /fetch\(\s*["'`](\/api\/localization\/[^"'`?$]+)["'`]\s*,\s*\{/g;
+    let c;
+    while ((c = callRe.exec(src)) !== null) {
+      if (!LOC.has(c[1])) continue;
+      const win = src.slice(c.index, c.index + 700);
+      if (!/method:\s*["'](POST|PUT|DELETE|PATCH)["']/i.test(win)) continue;
+      posts++;
+      // the object the body is made of: its own keys, up to its first closing brace (no key before modPath holds one)
+      const body = /body:\s*JSON\.stringify\(\s*\{([^}]*)/.exec(win);
+      if (!body || !/(?:^|[\s,{])modPath\s*:/.test(body[1])) offenders.push(`${f}:${src.slice(0, c.index).split("\n").length} ${c[1]}`);
+    }
+  }
+  rec(`every one of the ${posts} POSTs to them names its mod in the body it sends`, posts >= 4 && offenders.length === 0, offenders.length ? offenders : posts);
+  // …and the desktop's file picker (Electron only, so read, not driven) opens in the mod the page edits — editorRequestModRoot(), which
+  // names the working mod for a tree from a layer below — and the file picked there is judged by that same mod
+  const APP = stripJsComments(fs.readFileSync(path.join(PUB, "app.js"), "utf8"));
+  const at = APP.indexOf("async function promptLocalizationTargetFromDesktopPicker(");
+  const picker = at === -1 ? "" : APP.slice(at, APP.indexOf("\n}", at));
+  rec("the desktop's names-file picker opens in the mod the page edits, and the file it picks is judged by that mod",
+    /const modRoot = editorRequestModRoot\(\) \|\|/.test(picker) && /pickLocalizationFile\(modRoot \? \{ modRoot \}/.test(picker) && /JSON\.stringify\(\{ path: picked, modPath: modRoot \}\)/.test(picker),
+    picker.slice(0, 600));
+}
+
 console.log("\n[the three that were fixed]");
 {
   const APP = stripJsComments(fs.readFileSync(path.join(PUB, "app.js"), "utf8"));

@@ -300,7 +300,9 @@ console.log("\n[1c] a localisation failure must not strand the structural edits"
   rec("…exactly once", (save.match(/pendingEffectEdits = new Map\(\);/g) || []).length === 1, (save.match(/pendingEffectEdits = new Map\(\);/g) || []).length);
 
   // CONTROL: the failure paths still exist and still keep the tree dirty for a retry.
-  rec("CONTROL: a localisation failure still marks the tree dirty", /localization request failed[\s\S]{0,400}markDirty\(true\)/.test(save), "the retry prompt went");
+  // …marking it BEFORE it says why: markDirty(true) writes "Loaded N focuses (unsaved)" over the status line, so after the reason it
+  // wiped the reason (#a-save-says-why-its-names-were-not-written; test-a-name-saved-goes-to-the-mod-being-edited.js drives it)
+  rec("CONTROL: a localisation failure still marks the tree dirty, before it says why", /markDirty\(true\);[\s\S]{0,160}localization request failed/.test(save), "the retry prompt went, or the reason is written over");
   rec("CONTROL: …and still says the tree itself was saved", /Focus tree was saved, but the localization/.test(save), "the message no longer distinguishes the two writes");
 }
 
@@ -325,7 +327,9 @@ console.log("\n[2] Country Setup — a refusal must not read as a save");
   const save = fnText(CS, "saveCountryDetails");
   rec("the save asks the flush how it went", /const allWritten = await flushStagedStartup\(\)/.test(save), "the result is ignored");
   rec("…and only marks clean when everything landed", /if \(allWritten\) csMarkClean\(\)/.test(save), "the page would go clean over unwritten work");
-  rec("…and only claims success then too", /else if \(allWritten\)[\s\S]{0,80}saved successfully/.test(save), "a refusal would still say 'saved successfully'");
+  // …and, since #gated-spirit-remove-is-a-silent-no-op, not even then when a spirit it was removing came back on the list
+  // (test-a-spirit-remove-that-changes-nothing-stays-on-the-list.js runs that rule); the success still needs allWritten.
+  rec("…and only claims success then too", /else if \(allWritten(?: && [^)]*)?\)[\s\S]{0,80}saved successfully/.test(save), "a refusal would still say 'saved successfully'");
   // Ordering: the message must follow the write, not precede it.
   rec("…with the message AFTER the staged half is written",
     save.indexOf("flushStagedStartup()") < save.indexOf("saved successfully"), "success is announced before the write");

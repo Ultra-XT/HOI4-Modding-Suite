@@ -97,7 +97,6 @@ const ALLOWED = [
   ["fs.writeFileSync(fd, content, \"utf8\")", "the atomic write INSIDE safeModWrite"],
   // Backups and caches are Nova's, not the modder's.
   ["fs.writeFileSync(backupPath,", "writing the recovery copy itself"],
-  ["fs.writeFileSync(bp, original,", "writing the recovery copy itself"],
   ["fs.writeFileSync(savedPath,", "a diagnostics dump under Nova's own directory"],
   ["fs.writeFileSync(ACTIVE_MOD_STATE_FILE,", "Nova's app-data, not a mod"],
   ["fs.writeFileSync(gameFolderChoiceTmp,", "game-folder.json — the Game folder setting (#nova-does-not-find-the-game), in Nova's app-data (GAME_FOLDER_CHOICE_FILE under NOVA_APP_DATA_DIR) beside active-mod.json, not a mod; written to a temporary file and renamed over"],
@@ -116,8 +115,9 @@ const ALLOWED = [
   ["fs.writeFileSync(_tp, _prior.join", "warm-timings.log under Nova's cache directory"],
   // Binary assets that already take their own backup are no longer named here: "backupAssetBeforeOverwrite already ran" was a
   // reason nobody checked. A write is now excused for it only when its own function or route calls backupAssetBeforeOverwrite on
-  // the same path before it (backedUpFirst, below) — the upload's .dds, the newspaper background, the research background, and
-  // the three picture imports — so taking the backup out fails here (#icon-import-no-backup).
+  // the same path before it (backedUpFirst, below) — the upload's .dds, the newspaper background (Upload newspaper's and Apply
+  // newspaper style's), the research background, and the three picture imports — so taking the backup out fails here
+  // (#icon-import-no-backup).
   // Nova's own sidecars inside the mod folder: editor metadata, not game content, rewritten constantly.
   // Backing these up on every keystroke-driven save would bury the real backups.
   ["fs.writeFileSync(previewPath,", "editor_research_preview.json — Nova's own metadata"],
@@ -163,7 +163,6 @@ const ALLOWED = [
   ["fs.copyFileSync(texPng, outPath)", "the async twin of the line above, likewise called with cachePath only"],
   ["fs.renameSync(worldRunTmp, WORLD_RUN_STATE_FILE)", "world-run.json in Nova's app-data: its temporary file, excused above, renamed over it"],
   ["fs.copyFileSync(stateFileInfo.path, statePath)", "Create country and the New-mod template take a state from the layer below: only when the file the game keeps for it is not the mod's (!stateFileInfo.inMod) is it copied into the mod's history/states under its own name. A mod file of that name would shadow the lower one (stateFileTheGameKeeps skips every name the mod ships, case-insensitively), so there is none to overwrite; the edit that follows is safeModWrite's"],
-  ["fs.copyFileSync(absPath, bp)", "Mod Health's recovery copy itself (bp), taken before its fix"],
   ["fs.copyFileSync(origBak, own)", "heals a legacy Nova rewrite: puts the mod's own interface/eventwindow.gui back from the .nova-orig copy an older Nova kept, and only over a file that begins with NOVA_EVENTGUI_MARKER — Nova's stripped copy, never the modder's"],
   ["fs.copyFileSync(srcOpt, p.optEntry)", "Apply newspaper style's own copy of the chosen source's option-entry art (nova_event_option_entry.dds, novaNewspaperPaths): nothing else writes that name, and the source keeps its own"],
   ["fs.copyFileSync(srcMin, p.minimize)", "…and of its minimize-button art (nova_event_button_minimize.dds), likewise"],
@@ -193,6 +192,14 @@ const ALLOWED = [
   ["fs.renameSync(snapPath, dest)", "restoreCountry moves the removed country's archive into restored/ in Nova's store for the mod (~/.nova/removed_countries, removedCountriesDir) under a new timestamped name, instead of deleting it; outside the mod (one an older Nova left inside the mod leaves by _moveFileOutOfMod)"],
   ["fs.renameSync(path.join(snapDir, `${T}.json`), earlierSetAside)", "Remove country: an earlier archive of the same tag set aside into replaced/ in Nova's store for the mod (~/.nova/removed_countries, removedCountriesDir), never written over; outside the mod"],
   ["fs.renameSync(earlierSetAside, path.join(snapDir,", "…and put back under its own name in that store when the new archive cannot be written; outside the mod"],
+  // ⛔ #a-removal-is-refused-before-it-writes (1.0.8, MW-2) — a removal stopped before anything in the mod was written puts its store back as it was
+  ["fs.renameSync(path.join(snapDir, `${T}.json`), aside)", "Remove country stopped before it wrote anything into the mod: this removal's archive set aside into replaced/ in Nova's store for the mod (~/.nova/removed_countries, removedCountriesDir), never over a file of that name and never deleted, so the earlier removal goes back under <TAG>.json; outside the mod"],
+  ["fs.renameSync(aside, path.join(snapDir,", "…and put back under <TAG>.json in that store when the earlier removal cannot go back there, so the country stays on the restorable list the answer names; outside the mod"],
+  // ⛔ #a-removed-country-follows-its-mod (1.0.8) — a removal found again by the mod's stub, copied into this mod's own store to restore from
+  ["fs.copyFileSync(found.file, path.join(snapDir,", "Restore country: an archive found again by the mod's stub (copyRemovalFoundAgain), COPIED from another folder's removal store into this mod's own (~/.nova/removed_countries, removedCountriesDir) under its <TAG>.json, never over a file of that name; outside the mod, and the archive it copies is left where it is"],
+  // ⛔ #a-removed-country-follows-its-mod (1.0.8) — the archive a folder keeps for a removal already restored through another folder, set aside
+  ["fs.renameSync(path.join(snapDir, `${T}.json`), restoredElsewhereAside)", "Restore country: the archive Nova keeps for this folder, of a removal Restore already brought back through another folder (removalRestoredElsewhere), set aside into replaced/ in Nova's store for the mod (~/.nova/removed_countries, removedCountriesDir), never over a file of that name, so the later removal the mod's stub names can be copied in and restored; outside the mod"],
+  ["fs.renameSync(restoredElsewhereAside, path.join(snapDir,", "…and put back under its own name in that store when the later removal cannot be copied in; outside the mod"],
   ["fs.renameSync(p, path.join(statesDir, nf))", "renames a renumbered state's file to its new id, only when that name is free: it overwrites nothing and the bytes move whole"],
   ["fs.copyFileSync(path.join(legacyDir, f), path.join(dest, f))", "moves Nova's legacy in-mod region backup OUT of the mod, to ~/.nova (copied, counted, then removed)"],
   ["fs.cpSync(path.join(modRoot, d), path.join(staged, d)", "a map baseline's copy of the mod's map directories, OUT into its staging folder under ~/.nova/map_baselines"],
@@ -232,14 +239,9 @@ const ALLOWED = [
 // owner with the widening and left for its own change (each needs a test of its own and a back-out). Listed so the suite stays
 // green while they are open, printed by every run so they are not forgotten, and stale-checked like ALLOWED: fix one, and its
 // entry fails until it is deleted. Matched on the call's text, so one entry may name the same call in two places.
-const GAPS = [
-  ["fs.appendFileSync(tagsFile, tagLine, \"utf8\")", "POST /api/countries/create appends the new tag to the mod's common/country_tags/custom_countries.txt outside safeModWrite: no backup, no temporary file, no lock retry, and a file whose last line has no newline gets the new tag glued onto it"],
-  ["fs.promises.writeFile(outPath, tgaBuf)", "POST /api/flags/import-custom-image (the focus tree's custom flag) and POST /api/flags/upload-country-flag (Country Setup, through writeHoi4FlagSetForStem) write gfx/flags/<stem>.tga, medium/ and small/, over the mod's own flag of that name, with no backup"],
-  ["fs.promises.writeFile(variantPath, tgaBuf)", "…and its four ideology variants, likewise"],
-  ["fs.promises.writeFile(mirrorBase, tgaBuf)", "…and the mirror tag's flag, likewise"],
-  ["fs.promises.writeFile(mirrorVariant, tgaBuf)", "…and the mirror tag's variants, likewise"],
-  ["fs.copyFileSync(srcBg, p.bg)", "POST /api/events/apply-newspaper-style copies the source's background over gfx/interface/nova_event_news_bg.dds with no backup; after Upload newspaper that file is the modder's own picture, and /api/events/upload-newspaper backs the same file up before it replaces it — the fix next door, not adopted"],
-];
+// None is open: the six the widening found were closed for 1.0.8 — the new country's tag line (safeModWrite), the four flag writes
+// in both flag routes (safeModWrite, #flag-upload-no-backup), and Apply newspaper style's background (backed up first).
+const GAPS = [];
 
 // ── fs handed on under another name ─────────────────────────────────────────────────────────────────────────────────────────────
 //
@@ -282,6 +284,7 @@ const NOT_A_WRITE = {
   "promises.access": "reads", constants: "flags", closeSync: "closes a descriptor",
   fsyncSync: "flushes a descriptor that an excused open made", mkdirSync: "makes a folder", mkdtempSync: "makes a fresh temp folder",
   chmodSync: "a file's attributes, not its bytes", unlinkSync: "deletes", rmSync: "deletes", rmdirSync: "deletes",
+  utimesSync: "a file's times, not its bytes (noteIconCacheHit moves a used cache entry's time: #the-cache-forgot-what-it-uses)",
 };
 
 // ── the scan ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -467,7 +470,10 @@ const shown = (c) => { const S = byName(c.rel); return { at: c.at, in: c.in ? c.
   // (final-int: and the two renames that set an earlier archive aside in the same store and put it back, which came in with B2-28 after
   // the widening was cut, are followed the same way: their entries give the same reason.)
   const MD = byName("map-data.js");
-  const ARCHIVE_NEEDLES = ["fs.writeFileSync(path.join(snapDir,", "fs.renameSync(path.join(snapDir,", "fs.renameSync(earlierSetAside, path.join(snapDir,"];
+  // (1.0.8: and the copy of an archive found again by the mod's stub into this mod's store, #a-removed-country-follows-its-mod, and the
+  // set-aside of the archive a folder keeps for a removal already restored through another folder, with its put-back)
+  // (1.0.8, MW-2: and the put-back of a removal stopped before it wrote anything into the mod, #a-removal-is-refused-before-it-writes)
+  const ARCHIVE_NEEDLES = ["fs.writeFileSync(path.join(snapDir,", "fs.renameSync(path.join(snapDir,", "fs.renameSync(earlierSetAside, path.join(snapDir,", "fs.copyFileSync(found.file, path.join(snapDir,", "fs.renameSync(restoredElsewhereAside, path.join(snapDir,", "fs.renameSync(aside, path.join(snapDir,"];
   const archiveReasonHolds = (m) => {
     const sites = [];
     for (const needle of ARCHIVE_NEEDLES) for (let at = m.indexOf(needle); at !== -1; at = m.indexOf(needle, at + 1)) {

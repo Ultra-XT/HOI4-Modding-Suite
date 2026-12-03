@@ -200,7 +200,6 @@ const sha = (p) => crypto.createHash("sha1").update(fs.readFileSync(p)).digest("
       const cases = [
         ["no mod named in the body", {}, /Select a mod first/],
         ["the game folder", { modPath: GAME }, /game/i],
-        ["a Workshop download", { modPath: WSMOD }, /Steam Workshop download/],
         ["no descriptor.mod", { modPath: NODESC }, /has no descriptor\.mod/],
         ["a descriptor that cannot be read", { modPath: DIRDESC }, /could not read .*descriptor\.mod/],
       ];

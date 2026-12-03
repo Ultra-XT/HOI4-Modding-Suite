@@ -26,8 +26,9 @@ const path = require("path");
 // MODS_ROOT is read when server.js is required, so this must be set first.
 const MODS_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "nova-depsroot-"));
 process.env.HOI4_MODS_ROOT = MODS_ROOT;
-const { createApp } = require("./server.js");
+const { createApp, modIndexFingerprint, modIndexDiskPath } = require("./server.js");
 const { stripJsComments } = require("./testlib-strip-comments.js");
+const crypto = require("crypto");
 
 const PORT = 53703;
 const BASE = "http://127.0.0.1:" + PORT;
@@ -119,6 +120,47 @@ function makeMod(folder, displayName, extra, replacePaths) {
     const cDep = (c.problems || []).filter((p) => p.rule === "dependency_not_found");
     rec("an unknown dependency is still reported", cDep.length === 1, cDep.map((p) => p.entityId));
     rec("...with NO suggestion, because guessing is worse than not", cDep[0] && !cDep[0].suggestion, cDep[0] && cDep[0].suggestion);
+    // #a-replace-path-is-named-by-the-descriptor-that-declares-it (LB-3) — with no near name the sentence ran on into the next one:
+    // "…but no installed mod has that name Nova cannot read that mod's content…"
+    rec("⭐ ...and its sentence ends before the next one begins", cDep[0] && /no installed mod has that name\. Nova cannot read/.test(cDep[0].message), cDep[0] && cDep[0].message);
+    rec("CONTROL: with a near name, the question ends it", bDep[0] && /no installed mod has that name — did you mean "Millennium Dawn: A Modern Day Mod"\? Nova /.test(bDep[0].message), bDep[0] && bDep[0].message);
+
+    console.log("\n-- ⭐⭐ the counts count the row the server adds (#the-counts-missed-the-servers-own-rows) --");
+    // Mod Health's ring and chips, and Home's strip, read `counts`, not the list. The dependency row joins the list AFTER
+    // buildModIndex has counted its own rows, so a mod whose only problem was that row read "Healthy — No problems detected" in
+    // Mod Health, and "✓ No problems detected" on Home, above the very warning card that said otherwise.
+    const only = makeMod("only_dep_mod", "only_dep_mod", `dependencies={\n\t"No Such Mod Installed"\n}\n`);
+    const d = await scan(only);
+    const dRows = d.problems || [];
+    rec("THE CONTROL: the unresolved dependency is that mod's only problem", dRows.length === 1 && dRows[0].rule === "dependency_not_found", dRows.map((p) => p.severity + ":" + p.rule));
+    rec("⭐⭐ the warning is counted", !!d.counts && d.counts.warnings === 1, d.counts);
+    rec("…and so is the problem", !!d.counts && d.counts.problems === 1 && d.counts.errors === 0, d.counts);
+    const isErr = (p) => p.severity === "error", isWarn = (p) => p.severity === "warning";
+    for (const [label, j] of [["the typo mod", b], ["the unknown mod", c], ["the dependency-only mod", d]]) {
+      const rows = j.problems || [], k = j.counts || {};
+      rec(`${label}: every count is the count of the list shown`,
+        k.problems === rows.length && k.errors === rows.filter(isErr).length && k.warnings === rows.filter(isWarn).length,
+        { counts: { problems: k.problems, errors: k.errors, warnings: k.warnings }, rows: rows.map((p) => p.severity + ":" + p.rule) });
+    }
+    const home = await (await fetch(BASE + "/api/mod/index?modPath=" + encodeURIComponent(only))).json();
+    rec("…and Home's request (no fresh=1) is answered with the same counts", !!home.counts && home.counts.warnings === 1 && home.counts.problems === 1, home.counts);
+
+    console.log("\n-- …and a copy 1.0.7 saved to disk with the old counts is not taken back --");
+    // Home's first request of a session takes back the mod index saved at the last launch when its fingerprint matches. That
+    // fingerprint is the mod's files and the rules label, so a copy saved before this fix carried the old counts — no warning for
+    // this very mod — and would be served on Home until a file of the mod changed. The label moved past the one 1.0.7 saved under.
+    const saved = makeMod("saved_by_107_mod", "saved_by_107_mod", `dependencies={\n\t"No Such Mod Installed"\n}\n`);
+    const MARK = "PRB_a_copy_saved_under_the_old_counts";
+    const oldLabel = "rules-v6:" + crypto.createHash("sha1").update(fs.readFileSync(path.join(__dirname, "mod-index.js"))).digest("hex").slice(0, 16);
+    const diskAt = modIndexDiskPath(saved);
+    fs.mkdirSync(path.dirname(diskAt), { recursive: true });
+    fs.writeFileSync(diskAt, JSON.stringify({ fingerprint: modIndexFingerprint(saved, oldLabel), payload: {
+      modRoot: saved, isVanilla: false, counts: { problems: 0, errors: 0, warnings: 0 }, entities: [],
+      problems: [{ severity: "warning", rule: "dependency_not_found", entityType: "mod", entityId: MARK, file: "descriptor.mod", message: MARK }] } }));
+    const cold = await (await fetch(BASE + "/api/mod/index?modPath=" + encodeURIComponent(saved))).json();
+    rec("⭐ Home's cold request does not take back the copy saved under the old label",
+      !(cold.problems || []).some((p) => p.entityId === MARK), (cold.problems || []).map((p) => p.entityId));
+    rec("…and counts the warning the mod has", !!cold.counts && cold.counts.warnings === 1, cold.counts);
 
     console.log("\n-- derived: every rule mod-index can emit has a human label --");
     // Nothing guarded this, so a new rule showed its raw snake_case name in the category chips. The map
@@ -140,6 +182,7 @@ function makeMod(folder, displayName, extra, replacePaths) {
     try { fs.rmSync(MODS_ROOT, { recursive: true, force: true }); } catch (_) { /* scratch only */ }
   }
 
+  for (const f of fails) console.log("   FAILED: " + f);   // named again here: the runner shows only the last lines of a failing file
   console.log("\n" + (fails.length ? "FAILED " + fails.length + "/" + checks : "PASSED " + checks + "/" + checks));
   process.exitCode = fails.length ? 1 : 0;
 })();

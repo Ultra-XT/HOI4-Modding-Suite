@@ -89,8 +89,22 @@ const stackRows = (d) => fs.readFileSync(path.join(d, "map", "unitstacks.txt"), 
       const v = await S.validate(a);
       rec("⭐⭐⭐ the add-on is told its unit positions describe the old map", told(v).length === 1, lib.rulesIn(v));
       const msg = told(v).length ? told(v)[0].message : "";
-      rec("⭐⭐⭐ …for its own new sea province, and not for the dependency's slot on land 2",
-        /1 sea province\(s\) have no unit positions at all/.test(msg) && !/naval slot/.test(msg) && !(told(v)[0].provinces || []).includes(2), { msg: msg.slice(0, 200), provinces: told(v)[0] && told(v)[0].provinces });
+      // ⚠️ The slot part reads "N sea-only slot(s) on <kind> province …" since the message names each part by its own list
+      // (#a-unit-stack-message-says-what-it-found); it read "N naval slot(s) sit on LAND province(s)", and a check for that old
+      // phrase alone would pass whatever the message said of land 2.
+      // ⚠️ …and the short part names its province and the required types it lacks. This check asserted "1 sea province(s) have no
+      // unit positions at all" of province 5, which carries the two slots below (review of F5). The wording is derived from the
+      // rule's own answer, and that answer from the rows the dependency's file gives 5.
+      const short = md.findUnitStackMismatches({ modRoot: a, gameRoot: W.GAME, dependencyRoots: [DEP] }).seaMissingFloor;
+      const five = short.length === 1 && short[0].province === 5 ? short[0] : null;
+      const has5 = new Set(GAME_STACKS.concat([DEP_ROW]).filter((l) => l.startsWith("5;")).map((l) => +l.split(";")[1]));
+      const lacking = five && Array.isArray(five.lacking) ? five.lacking : [];
+      rec("THE CONTROL: the rule's own answer is province 5 alone, which the file gives rows, lacking none of the types it has",
+        !!five && has5.size > 0 && five.noRows === false && lacking.length > 0 && lacking.every((t) => !has5.has(t)), { short, has5: [...has5] });
+      const or = (x) => (x.length < 2 ? x.join("") : `${x.slice(0, -1).join(", ")} or ${x[x.length - 1]}`);
+      rec("⭐⭐⭐ …for its own new sea province, named with the required types it lacks, and not for the dependency's slot on land 2",
+        lacking.length > 0 && msg.includes(`1 sea province(s) lack slot types every sea province on the shipping maps carries (province 5 has no type ${or(lacking)})`)
+        && !/have no unit positions at all/.test(msg) && !/sea-only slot|naval slot/.test(msg) && !(told(v)[0].provinces || []).includes(2), { msg: msg.slice(0, 260), provinces: told(v)[0] && told(v)[0].provinces });
       const r = md.fixUnitStacks({ modRoot: a, gameRoot: W.GAME, dependencyRoots: [DEP] });
       // 5 already carries slots 1 and 2 as land; the fixer adds the rest of the floor
       rec("⭐⭐ fixUnitStacks repairs it: drops nothing, adds the sea floor for 5", !!r && r.changed === true && r.removed === 0 && r.added === SEA_FLOOR.filter((t) => t !== 1 && t !== 2).length, r);

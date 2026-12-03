@@ -23,8 +23,8 @@ const ok = (n, c, x) => { assert.ok(c, n + (x !== undefined ? " -> " + JSON.stri
 const mk = (root, rel, body) => { const p = path.join(root, ...rel.split("/")); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, body); };
 const state = (id, owner) => `state = {\n\tid = ${id}\n\tname = "S${id}"\n\tmanpower = 1000\n\tstate_category = town\n\tprovinces = { ${id} }\n\thistory = { owner = ${owner} }\n}\n`;
 const GAME = path.join(ROOT, "game"), DEP = path.join(ROOT, "dep");
-mk(GAME, "map/definition.csv", "0;0;0;0;land;false;unknown;0\n1;10;0;0;land;false;plains;1\n2;20;0;0;land;false;plains;1\n3;30;0;0;land;false;plains;1\n");
-for (const [id, o] of [[1, "AAA"], [2, "AAA"], [3, "BBB"]]) mk(GAME, `history/states/${id}-S${id}.txt`, state(id, o));
+mk(GAME, "map/definition.csv", "0;0;0;0;land;false;unknown;0\n1;10;0;0;land;false;plains;1\n2;20;0;0;land;false;plains;1\n3;30;0;0;land;false;plains;1\n4;40;0;0;land;false;plains;1\n");
+for (const [id, o] of [[1, "AAA"], [2, "AAA"], [3, "BBB"], [4, "BBB"]]) mk(GAME, `history/states/${id}-S${id}.txt`, state(id, o));
 mk(GAME, "history/countries/AAA - Aland.txt", "capital = 1\nset_research_slots = 3\n");
 mk(DEP, "descriptor.mod", 'name="dep"\n');
 mk(DEP, "history/countries/BBB - Bland.txt", "capital = 3\nset_research_slots = 2\n");
@@ -38,7 +38,8 @@ try {
   ok("…and the answer names the file it copied in and the layer", r.materialisedFrom && r.materialisedFrom.file === "history/countries/AAA - Aland.txt" && r.materialisedFrom.layer === "base game" && path.resolve(r.materialisedFrom.root) === path.resolve(GAME), r);
 
   console.log("=== 2. a dependency's country file ===");
-  const d = md.setCountryCapital({ modRoot: MOD, gameRoot: GAME, dependencyRoots: [DEP], tag: "BBB", stateId: 3 });
+  // (on BBB's other state: Set capital on the capital BBB already has, 3, copies nothing — #a-capital-already-there-writes-nothing)
+  const d = md.setCountryCapital({ modRoot: MOD, gameRoot: GAME, dependencyRoots: [DEP], tag: "BBB", stateId: 4 });
   ok("the answer says it came from a dependency", d && d.changed && d.materialisedFrom && d.materialisedFrom.layer === "dependency" && path.resolve(d.materialisedFrom.root) === path.resolve(DEP), d);
 
   console.log("=== 3. control: the mod's own file ===");

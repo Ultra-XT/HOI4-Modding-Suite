@@ -102,10 +102,14 @@ function readStates(mod) {
     // It writes immediately then reloads (the success status is transient — load() overwrites it), so wait on
     // the POST response itself, then on the reload settling. A Go that cannot be clicked, or a POST that never goes out,
     // is a FAIL of this test (its catch, then its finally), not an unhandled rejection that skips the cleanup.
-    const genResp = page.waitForResponse((r) => r.request().method() === "POST" && r.url().includes("/api/map/generate-land"), { timeout: 15000 }).catch(() => null);
-    await page.click("#mapGenConfirmBtn", { timeout: 10000 });
+    // The server runs in this process and answers Generate land's POST synchronously, so this process cannot see its own click
+    // complete until the POST is answered. A fixed 10 s was overrun on a loaded machine (11.9 s on the test PC with a game running,
+    // 2026-11-28, on 1.0.7's code as on 1.0.8's): wait as long as the runner's click timeout, which exists for exactly this.
+    const GEN_MS = Number(process.env.NOVA_E2E_CLICK_TIMEOUT_MS) || 45000;
+    const genResp = page.waitForResponse((r) => r.request().method() === "POST" && r.url().includes("/api/map/generate-land"), { timeout: GEN_MS }).catch(() => null);
+    await page.click("#mapGenConfirmBtn", { timeout: GEN_MS });
     const resp = await genResp;
-    if (!resp) throw new Error("Generate sent no POST /api/map/generate-land within 15 s");
+    if (!resp) throw new Error(`Generate sent no POST /api/map/generate-land within ${GEN_MS / 1000} s`);
     const body = await resp.json().catch(() => ({}));
     ok("generate-land POST succeeded with provinces + states", resp.status() === 200 && body.ok === true && body.flippedProvinces > 0 && body.createdStates > 0, { status: resp.status(), body });
     // The result count survives the reload as the FINAL status (regression guard: load() doneMsg, not "Ready").

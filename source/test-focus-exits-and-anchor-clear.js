@@ -58,12 +58,15 @@ function fnSource(header) {
 
 console.log("\n[one owner for 'is there unsaved focus work']");
 {
-  rec("the question is a named function", /function focusEditorHasUnsavedWork\(\) \{ return Boolean\(dirty && !saveInFlight\); \}/.test(SRC),
+  rec("the question is a named function", /function focusEditorHasUnsavedWork\(\) \{ return Boolean\(\(dirty \|\| pendingUnassign\) && !saveInFlight\); \}/.test(SRC),
     "the expression is written out per caller again");
   // ⭐ DERIVED: every caller must use it. Any surviving copy of the raw expression is a caller that will
-  // drift the next time what counts as unsaved work changes.
-  const raw = (SRC.match(/Boolean\(dirty && !saveInFlight\)/g) || []).length;
-  rec("…and it is the only place that expression appears", raw === 1, `${raw} copies of Boolean(dirty && !saveInFlight)`);
+  // drift the next time what counts as unsaved work changes. Unsaved work is an edit (dirty) or a 🌐 Generic tree
+  // waiting for Save (pendingUnassign): leaving the page loses either.
+  const raw = (SRC.match(/Boolean\(\(dirty \|\| pendingUnassign\) && !saveInFlight\)/g) || []).length;
+  rec("…and it is the only place that expression appears", raw === 1, `${raw} copies of Boolean((dirty || pendingUnassign) && !saveInFlight)`);
+  const old = (SRC.match(/Boolean\(dirty && !saveInFlight\)/g) || []).length;
+  rec("…and no caller still asks the old one, which forgets a 🌐 Generic tree waiting for Save", old === 0, `${old} copies of Boolean(dirty && !saveInFlight)`);
   const narrow = (SRC.match(/typeof dirty !== "undefined" && dirty &&/g) || []).length;
   rec("…and no caller asks the narrower `dirty` on its own", narrow === 0, `${narrow} callers still ask only dirty`);
   rec("the Electron quit hook uses it", /window\.__focusEditorHasUnsavedChanges = focusEditorHasUnsavedWork;/.test(SRC), "the quit dialog asks a different question");
@@ -74,12 +77,15 @@ console.log("\n[one owner for 'is there unsaved focus work']");
 
 console.log("\n[the country dropdown asks before it discards]");
 {
-  const handler = SRC.slice(SRC.indexOf('countryTreeSelectEl.addEventListener("change"'), SRC.indexOf('countryTreeSelectEl.addEventListener("change"') + 1800);
+  // #generic-tree-list — the box is a search box now, and what it picks is opened by openFocusTreeEntry (the change handler,
+  // ?tag= and the session's remembered entry all go through it), so that is where the question lives.
+  const at = SRC.indexOf("async function openFocusTreeEntry(");
+  const handler = at === -1 ? "" : SRC.slice(at, at + 2200);
   rec("the handler was found", handler.length > 400, handler.length);
-  rec("it asks at all", /if \(focusEditorHasUnsavedWork\(\)\) \{/.test(handler), "the most-used exit still discards silently");
+  rec("it asks at all", /if \((?:options\.ask !== false && )?focusEditorHasUnsavedWork\(\)\) \{/.test(handler), "the most-used exit still discards silently");
   // ⚠ app.js is CRLF. A "\n" in a literal anchor matches nothing here, and the check would report the fix
   // missing when it is right there — so the line break is matched as \r?\n, never typed.
-  const putBackAt = handler.search(/syncCountryTreeSelectToLoaded\(\);\r?\n\s*if \(!confirm\(/);
+  const putBackAt = handler.search(/syncCountryTreeSelectToLoaded\(\{ force: true \}\);\r?\n\s*if \(!confirm\(/);
   const confirmAt = handler.indexOf('!confirm("You have unsaved changes in the current tree. Open a different');
   rec("…naming what it is about to do", confirmAt !== -1, "no message, or a different one");
   // ⭐ THE LABEL GOES BACK FIRST. Cancelling has to leave the dropdown naming the tree that is open — the
@@ -87,16 +93,18 @@ console.log("\n[the country dropdown asks before it discards]");
   rec("…putting the label back BEFORE asking", putBackAt !== -1 && putBackAt < confirmAt, { putBackAt, confirmAt });
   // Again: no trailing comment in the anchor — this source is comment-stripped. What matters is that the
   // pick is put BACK after the confirm, since the line above had just reverted the dropdown to the open tree.
-  const reapplyAt = handler.indexOf("countryTreeSelectEl.value = p;");
+  const reapplyAt = handler.indexOf("box.value = FTP.labelOf(entry, focusTreeListRows);");
   rec("…and re-applying the pick once they agree", reapplyAt !== -1 && reapplyAt > confirmAt, { confirmAt, reapplyAt });
-  const loadAt = handler.indexOf("await loadFile();");
+  const loadAt = handler.indexOf("await loadFile({");
   rec("…before the load runs", confirmAt !== -1 && loadAt !== -1 && confirmAt < loadAt, { confirmAt, loadAt });
   rec("CONTROL: it still refuses while a save or load is in flight", /if \(saveInFlight \|\| loadInFlight\) \{/.test(handler), "the in-flight guard went");
   // Counted, not matched on the trailing comment: this source is comment-stripped, so anchoring on
   // "// keep the dropdown showing the loaded country" could never match anything.
   rec("CONTROL: …and still resyncs the label afterwards",
-    (handler.match(/syncCountryTreeSelectToLoaded\(\);/g) || []).length >= 2,
-    (handler.match(/syncCountryTreeSelectToLoaded\(\);/g) || []).length);
+    (handler.match(/syncCountryTreeSelectToLoaded\(\{ force: true \}\);/g) || []).length >= 2,
+    (handler.match(/syncCountryTreeSelectToLoaded\(\{ force: true \}\);/g) || []).length);
+  const change = SRC.slice(SRC.indexOf('countryTreeSelectEl.addEventListener("change"'), SRC.indexOf('countryTreeSelectEl.addEventListener("change"') + 1600);
+  rec("the box's change opens what it picked through it", /openFocusTreeEntry\(hit\.row\.entry\)/.test(change), "the change handler opens the tree some other way");
 }
 
 console.log("\n[clearing an anchor writes the position]");

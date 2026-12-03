@@ -81,6 +81,7 @@ const grabConst = (name) => {
 const NAMES = [
   "findMatchingBrace",
   "maskPdxComments",
+  "findFocusSections", // the one scanner the readers, the stripper and the cleanup share (#second-section-on-one-line)
   "stripAllSubsectionsNamed",
   "collectFocusIdsFromSection",
   "rewriteFocusBlockMutuallyExclusive",

@@ -112,7 +112,7 @@ focus_tree = {
     const loc = fs.readFileSync(path.join(tmp, out.locFile), "utf8");
     check("copy: names carried to the new ids", /\bnikos_army_effort:0 "Army Effort"/.test(loc), loc);
     check("copy: descriptions carried (keyed <id>_desc)", /\bnikos_army_effort_desc:0 "Ground combat is key."/.test(loc), loc);
-    check("copy: loc has a single BOM'd header + leading space", /^﻿l_english:\n /.test(loc), JSON.stringify(loc.slice(0, 20)));
+    check("copy: loc has a single BOM'd header + leading space", /^﻿l_english:\n# Nova: names for [^\n]+\n /.test(loc), JSON.stringify(loc.slice(0, 90)));   // the names marker (#a-names-file-is-not-the-editors) under the header
 
     // --- and the new tree is then assignable through the owner dialog ---
     const rel = path.relative(tmp, out.focusTreePath).split(path.sep).join("/");

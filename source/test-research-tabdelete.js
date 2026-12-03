@@ -36,10 +36,11 @@ ok(/Couldn’t delete the tab/.test(region), "a failed delete is reported, not s
 // ORDERING: the server call must precede the editor mutations, or a failure has already changed things.
 const callIdx = src.indexOf('body: JSON.stringify({ folderKey: deletedFolder');
 const filterIdx = src.indexOf("customTabs = customTabs.filter(t => t.key !== tabKey);");
-const rehomeIdx = src.indexOf('t.folder = "infantry_folder";');
+// The techs go where the server says it moved them (#delete-tab-rehomes-into-a-missing-folder), no longer a typed "infantry_folder".
+const rehomeIdx = src.indexOf("t.folder = rehomedTo;");
 ok(callIdx !== -1 && filterIdx !== -1 && rehomeIdx !== -1, "all three delete steps are present");
 ok(callIdx < filterIdx, "the mod is stripped BEFORE the tab leaves the editor's store");
-ok(callIdx < rehomeIdx, "the mod is stripped BEFORE the techs are reassigned to infantry");
+ok(callIdx < rehomeIdx, "the mod is stripped BEFORE the techs are reassigned to another tab");
 // and the failure path must bail out entirely
 const bail = src.slice(callIdx, filterIdx);
 ok(/return;/.test(bail), "a failed delete returns without touching the editor state");

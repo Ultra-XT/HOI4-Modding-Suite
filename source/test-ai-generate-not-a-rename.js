@@ -56,13 +56,19 @@ const dupChecks = [
   ["events.js", "loadedEventFullId", "A copy is a NEW event"],
   ["ideas.js", "loadedIdeaId", "A copy is a NEW spirit"],
 ];
+const { maskJsLiterals, jsBodyAt } = require("./testlib-strip-comments.js");
 for (const [file, ident, marker] of dupChecks) {
   const src = fs.readFileSync(path.join(__dirname, "public", file), "utf8");
   const at = src.indexOf(marker);
-  // Window sized from the real handlers: events.js has 627 chars of guard clauses between the comment and
-  // the clear, so a 600-char window reported a regression that was not there.
+  // The WHOLE handler the marker sits in, not a window after it. A 600-character window once reported a regression that
+  // was not there (events.js had 627 characters of guard clauses before the clear), and a 1,200 one did it again when
+  // the events Duplicate began asking the load order for free ids first (#duplicate-reuses-an-inherited-event-id). The
+  // body is found by its braces in literal-masked source, so neither a comment nor a string can satisfy the check.
+  const code = maskJsLiterals(src);
+  const start = at === -1 ? -1 : src.lastIndexOf("addEventListener(", at);
+  const body = start === -1 ? null : jsBodyAt(code, start);
   ok(`${file}: the Duplicate handler still clears ${ident}`,
-    at !== -1 && new RegExp(`${ident}\\s*=\\s*null`).test(src.slice(at, at + 1200)), marker);
+    !!body && body[0] < at && at < body[1] && new RegExp(`\\b${ident}\\s*=\\s*null`).test(code.slice(body[0], body[1] + 1)), marker);
 }
 
 // characters.js clears the role record too — a generated character's roles are not the open character's.

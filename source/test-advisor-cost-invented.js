@@ -105,8 +105,11 @@ console.log("\n[the writer was already right] an empty cost emits no line");
 // The invention was purely client-side; the server already omits the key. Asserted so a "fix" on the server
 // side cannot be added later in the belief that this was a two-ended bug.
 const SRV = fs.readFileSync(path.join(__dirname, "server.js"), "utf8");
+// #a-country-spirit-save-keeps-its-traits — the writer no longer forces a COUNTRY spirit's cost (or ledger, or traits)
+// empty, which deleted what the block already said; it leaves those keys out for a country spirit and passes an
+// advisor's cost through as sent. The shape asserted moved with it: still no number invented, on either side.
 rec("the writer passes an empty cost through as empty",
-  /cost: isCountrySpirit \? "" : \(cost \|\| ""\)/.test(SRV), "writer shape changed");
+  /\?\s*\{\s*removal_cost: removalCost \|\| ""\s*\}\s*:\s*\{\s*cost: cost \|\| "",/.test(SRV), "writer shape changed");
 
 console.log("\n[deliberate non-change] companies are a different case");
 rec("the Genesis COMPANY prompt still suggests 150", /cost: political power to assign \(default "150"\)/.test(IJS),

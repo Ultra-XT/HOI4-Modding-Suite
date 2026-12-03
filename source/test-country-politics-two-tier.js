@@ -171,7 +171,9 @@ const srv = createApp().listen(PORT, async () => {
     rec("the save succeeded", r.s === 200 && !r.b.error, r.b || r.s);
     rec("no block was inserted at the top", read(DATED) === datBefore, read(DATED));
     rec("…and the note says where the values actually live",
-      (r.b.notes || []).some((n) => /inside a dated block/i.test(n)), r.b.notes);
+      // "dated or conditional" since #save-details-says-politics-was-not-saved-when-nobody-touched-it: the same refusal
+      // covers a country that sets politics only behind a DLC `if`, as the base game's Brazil does.
+      (r.b.notes || []).some((n) => /inside a dated or conditional block/i.test(n)), r.b.notes);
 
     console.log("\n[control] a country with NOTHING set still gets a block created");
     const FRESH = write("FRS", "Freshland", ["capital = 7", ""]);

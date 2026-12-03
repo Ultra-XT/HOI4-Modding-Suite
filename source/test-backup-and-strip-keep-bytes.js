@@ -71,11 +71,12 @@ console.log("\n[the backup] must be byte-exact, whatever the file's encoding");
   rec("it copies the bytes rather than decoding them", /fs\.copyFileSync\(absPath, backupPath\)/.test(near), near.slice(0, 300));
   rec("…and no utf8 round trip is left in it",
     !/writeFileSync\(backupPath, fs\.readFileSync\(absPath, "utf8"\), "utf8"\)/.test(near), "the round trip is still there");
-  // …and the sibling it now matches. backupExisting stayed in server.js when safeModWrite moved out, so
-  // this half is deliberately read from there — the point of the check is that the TWO agree, and pointing
-  // both halves at one file is how it would start agreeing with itself.
-  const srv = fs.readFileSync(path.join(__dirname, "server.js"), "utf8");
-  rec("backupExisting still does the same", /fs\.copyFileSync\(absPath, bp\)/.test(srv), "the byte-exact sibling changed");
+  // …and the sibling it used to be checked against is gone. backupExisting, Mod Health's fix route's own byte copy, was taken
+  // BEFORE the writer's, so one "Add the BOM" click filed two copies of the same bytes (#a-bom-click-took-two-backups); every path
+  // of that route now backs up through safeModWrite, the function checked above. Read from server.js, comments masked.
+  const srv = require("./testlib-strip-comments.js").stripJsComments(fs.readFileSync(path.join(__dirname, "server.js"), "utf8"));
+  rec("Mod Health's fix route keeps no backup copy of its own beside the writer's",
+    !/\bbackupExisting\b/.test(srv) && !/fs\.copyFileSync\(absPath, bp\)/.test(srv), "a second copy before the writer's is back");
 }
 
 console.log("\n[⭐ end to end] a save must leave a byte-exact backup of a legacy-encoded file");
@@ -97,16 +98,23 @@ console.log("\n[⭐ end to end] a save must leave a byte-exact backup of a legac
     Buffer.compare(beforeRaw, Buffer.from(beforeRaw.toString("utf8"), "utf8")) !== 0, "fixture is plain UTF-8 — nothing to prove");
 
   // Drive a real save through safeModWrite by appending to the same file via the spirit upsert.
-  const PORT = 53151;
-  const srvP = new Promise((r) => { const s = createApp().listen(PORT, () => r(s)); });
+  // Port 0: the OS picks a free one. 53151 sat inside Windows' ephemeral range, and an outbound connection held it for a
+  // whole day of runs (#a-static-port-inside-the-ephemeral-range).
+  const srvP = new Promise((r) => { const s = createApp().listen(0, "127.0.0.1", () => r(s)); });
   srvP.then(async (srv) => {
+    const PORT = srv.address().port;
     try {
       await fetch(`http://127.0.0.1:${PORT}/api/ideas/upsert-definition`, {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           modPath: MOD, ideaId: "nova_legacy_idea", targetRelativeFile: "common/ideas/zz_legacy.txt",
           targetLocalizationPath: "localisation/english/custom_ideas_l_english.yml", desc: "",
-          name: "Legacy", picture: "generic_morale_bonus", modifiers: [{ key: "political_power_gain", value: 0.2 }],
+          name: "Legacy", picture: "generic_morale_bonus",
+          // A real edit, sent as public/ideas.js sends a modifier box: 0.1 -> 0.2. This sent `modifiers`, which the route
+          // never reads, so the Save changed nothing in the file and wrote it anyway; since #a-no-edit-save-writes-nothing a
+          // Save that changes nothing writes nothing and takes no backup, and this block needs the backup to measure it.
+          mode: "edit", selectedEffects: ["modifier = {\npolitical_power_gain = 0.2\n}"],
+          formSections: ["allowed", "equipment_bonus", "visible", "on_add", "modifier", "allowed_civil_war"],
         }),
       }).then((r) => r.json()).catch(() => null);
 
